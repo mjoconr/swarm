@@ -25,7 +25,18 @@ if ! command -v nasm > /dev/null; then
 fi
 
 if [ ! -f "$DEPS/lib/libopus.a" ]; then
-  SRC=$(ls -d ~/.cargo/registry/src/*/audiopus_sys-*/opus | head -1)
+  # A fresh runner has no crate sources until this. The lookup below
+  # reads the registry; it does not download anything itself.
+  cargo fetch --locked
+  registry=${CARGO_HOME:-$HOME/.cargo}/registry/src
+  shopt -s nullglob
+  matches=("$registry"/*/audiopus_sys-*/opus)
+  shopt -u nullglob
+  if [ ${#matches[@]} -eq 0 ]; then
+    echo "audiopus_sys's bundled Opus sources were not found under $registry after cargo fetch --locked" >&2
+    exit 1
+  fi
+  SRC=${matches[0]}
   rm -rf "$DEPS/opus-build" && mkdir -p "$DEPS" && cp -r "$SRC" "$DEPS/opus-build"
   (
     cd "$DEPS/opus-build"
