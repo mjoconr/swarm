@@ -4,9 +4,10 @@
 #
 # The Opus library's own build (inside the audiopus_sys crate) can't
 # cross-compile, so it's built here first — once, into
-# target/windows-deps — and the crate is pointed at it. Without its
-# "hardening" (fortified memcpy and friends), which MinGW only has with an
-# extra library.
+# target/windows-deps — and the crate is pointed at it. Hardening
+# (stack protector, FORTIFY_SOURCE) stays off: MinGW only has the
+# fortified helpers with an extra library this static build doesn't
+# link, and turning it on fails the cross compile.
 # Cargo builds in CARGO_TARGET_DIR if it's set (tools/build-all.sh gives
 # each target one of its own), target/ otherwise.
 set -euo pipefail
@@ -29,6 +30,8 @@ if [ ! -f "$DEPS/lib/libopus.a" ]; then
   (
     cd "$DEPS/opus-build"
     sh autogen.sh > /dev/null
+    # --disable-hardening and the cleared FORTIFY_SOURCE match the note
+    # at the top of this script: MinGW can't link Opus's fortified build.
     CFLAGS="-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" ./configure --host=$HOST --prefix="$DEPS" --enable-static --disable-shared \
       --disable-doc --disable-extra-programs --disable-hardening > /dev/null
     make -j"$(nproc)" > /dev/null
@@ -37,7 +40,7 @@ if [ ! -f "$DEPS/lib/libopus.a" ]; then
   echo "built Opus for Windows into $DEPS"
 fi
 
-OPUS_LIB_DIR="$DEPS/lib" OPUS_STATIC=1 cargo build --release --target x86_64-pc-windows-gnu \
+OPUS_LIB_DIR="$DEPS/lib" OPUS_STATIC=1 cargo build --locked --release --target x86_64-pc-windows-gnu \
   "$(remap_paths x86_64-pc-windows-gnu)" "$@"
 cp "$OUT/x86_64-pc-windows-gnu/release/swarm.exe" target/release/swarm.exe
 echo "target/release/swarm.exe"

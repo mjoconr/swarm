@@ -1,0 +1,170 @@
+# Release builds. A v* tag publishes them; a manual run only builds
+# and uploads the workflow artifacts (and their provenance).
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  linux:
+    name: Linux x86-64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake nasm clang \
+            libasound2-dev libopus-dev libfontconfig-dev libxkbcommon-dev \
+            libudev-dev libinput-dev libgbm-dev libdrm-dev libseat-dev libwayland-dev
+          # Stable rustc links with lld, which does not search GCC's private
+          # directory. openh264 needs libstdc++.
+          sudo ln -sfn "$(g++ -print-file-name=libstdc++.so)" /usr/lib/x86_64-linux-gnu/libstdc++.so
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          . tools/remap.sh
+          mkdir -p dist
+          cargo build --locked --release -p swarm-cli "$(remap_paths x86_64-unknown-linux-gnu)"
+          cp target/release/swarm dist/swarm
+          # Same binary without the Slint window. The terminal UI stays.
+          cargo build --locked --release -p swarm-cli --no-default-features "$(remap_paths x86_64-unknown-linux-gnu)"
+          cp target/release/swarm dist/swarm-headless
+          chmod +x dist/swarm dist/swarm-headless
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/swarm
+            dist/swarm-headless
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            dist/swarm
+            dist/swarm-headless
+
+  windows:
+    name: Windows x86-64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install MinGW build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            nasm cmake pkg-config autoconf automake libtool
+
+      # tools/build-windows.sh passes --locked. Opus hardening stays off;
+      # see the comment in that script.
+      - name: Build
+        run: |
+          set -euo pipefail
+          tools/build-windows.sh
+          mkdir -p dist
+          cp target/release/swarm.exe dist/swarm.exe
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/swarm.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/swarm.exe
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The maintained Intel image. macos-13 (the old Intel runner)
+          # was retired; macos-15-intel is x86_64-apple-darwin.
+          - arch: x86_64
+            runner: macos-15-intel
+          - arch: aarch64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build dependencies
+        run: brew install cmake nasm pkg-config opus
+
+      - name: Build Swarm.app
+        run: |
+          set -euo pipefail
+          app=$(tools/build-macos.sh)
+          mkdir -p dist
+          # ditto keeps the bundle layout a Mac can open.
+          ditto -c -k --keepParent "$app" "dist/Swarm-${{ matrix.arch }}-apple-darwin.zip"
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/Swarm-${{ matrix.arch }}-apple-darwin.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/Swarm-${{ matrix.arch }}-apple-darwin.zip
+
+  publish:
+    name: Publish GitHub Release
+    needs: [linux, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded
+          merge-multiple: true
+
+      - name: SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find downloaded -type f -exec cp -t dist {} +
+          cd dist
+          sha256sum -- * | LC_ALL=C sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/SHA256SUMS
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Built with --locked. SHA256SUMS lists every file. Build provenance attestations are attached to this workflow run." \
+            dist/*

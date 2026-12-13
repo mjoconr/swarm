@@ -1,6 +1,13 @@
 //! The accept loop: every incoming connection goes to its peer's task,
 //! or — for someone not on the peers list — to a stranger responder,
 //! within limits.
+//!
+//! A connection holds a handshake slot from the moment it's taken until
+//! the Noise handshake finishes, fails, times out (`HANDSHAKE_TIMEOUT`),
+//! or the task is dropped. Only so many of those run at once, and only
+//! so many from one address: this is the part that hasn't authenticated
+//! anyone yet, and each one can buffer `PREAUTH_RECEIVE_WINDOW` of unread
+//! bytes.
 
 use crate::lock::Locked;
 use super::{unix_now, Ctx};
@@ -15,6 +22,11 @@ use std::time::Duration;
 /// How many incoming connections may be part-way through their
 /// handshake at once.
 const MAX_HANDSHAKES_IN_PROGRESS: usize = 64;
+/// How many of those one address may hold. A person's own devices (up
+/// to `devicelist::MAX_DEVICES`) can share an address and reconnect
+/// together; a further handshake from that address is turned away, so
+/// one host can't take every slot. IPv4-mapped IPv6 is the same address.
+const MAX_HANDSHAKES_PER_ADDRESS: usize = crate::devicelist::MAX_DEVICES;
 /// How many connections from people not on our peers list are served
 /// at once, in all — and from any one /64 (one household or host).
 /// Peers' connections don't count against either.
@@ -31,9 +43,17 @@ const STRANGER_CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 /// many may be part-way at once, past which new ones are turned away.
 pub(super) async fn accept_loop(ctx: Arc<Ctx>, endpoint: quinn::Endpoint) {
     let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES_IN_PROGRESS));
+    let by_address = HandshakeLimits::default();
     let strangers = StrangerLimits::default();
     let incompatible_noted: Arc<Mutex<HashSet<IpAddr>>> = Arc::default();
     while let Some(incoming) = endpoint.accept().await {
+        // Per address first, so one host can't fill the global table.
+        // Both guards are dropped when the task ends: the handshake
+        // finished, failed, timed out, or the task itself was dropped.
+        let Some(from_here) = by_address.admit(incoming.remote_address()) else {
+            incoming.refuse();
+            continue;
+        };
         let Ok(permit) = handshakes.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
@@ -43,6 +63,9 @@ pub(super) async fn accept_loop(ctx: Arc<Ctx>, endpoint: quinn::Endpoint) {
         let incompatible_noted = incompatible_noted.clone();
         tokio::spawn(async move {
             let accepted = transport::accept_incoming(incoming, ctx.keys()).await;
+            // The slot is for the handshake only, not the connection
+            // that follows (a stranger's can last minutes).
+            drop(from_here);
             drop(permit);
             match accepted {
                 Ok(conn) => route_accepted(&ctx, conn, &strangers),
@@ -57,6 +80,43 @@ pub(super) async fn accept_loop(ctx: Arc<Ctx>, endpoint: quinn::Endpoint) {
         });
     }
     log!(ctx, "stopped accepting connections: the endpoint closed");
+}
+
+/// Unfinished handshakes, counted per address. The slot's `Drop` gives
+/// the count back, including when the task is cancelled mid-handshake.
+#[derive(Clone, Default)]
+struct HandshakeLimits {
+    by_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+struct HandshakeSlot {
+    limits: HandshakeLimits,
+    ip: IpAddr,
+}
+
+impl HandshakeLimits {
+    fn admit(&self, remote: SocketAddr) -> Option<HandshakeSlot> {
+        let ip = transport::canonical(remote).ip();
+        let mut by_ip = self.by_ip.locked();
+        let here = by_ip.get(&ip).copied().unwrap_or(0);
+        if here >= MAX_HANDSHAKES_PER_ADDRESS {
+            return None;
+        }
+        by_ip.insert(ip, here + 1);
+        Some(HandshakeSlot { limits: self.clone(), ip })
+    }
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        let mut by_ip = self.limits.by_ip.locked();
+        if let Some(count) = by_ip.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                by_ip.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// Tracks stranger connections against the caps above.
@@ -229,4 +289,102 @@ fn spawn_stranger_responder(ctx: Arc<Ctx>, mut conn: AuthenticatedConnection, re
             log!(ctx, "connection from {remote} ended: {e}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HandshakeLimits, MAX_HANDSHAKES_IN_PROGRESS, MAX_HANDSHAKES_PER_ADDRESS};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn one_address_shares_its_cap_with_its_ipv4_mapped_form_and_dropping_frees_it() {
+        let limits = HandshakeLimits::default();
+        let v4: SocketAddr = "203.0.113.5:1977".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.5]:1977".parse().unwrap();
+        let other: SocketAddr = "203.0.113.6:9".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
+            held.push(limits.admit(v4).expect("under the cap"));
+        }
+        assert!(limits.admit(mapped).is_none(), "the mapped form is the same address");
+        assert!(limits.admit(other).is_some(), "a different address has its own cap");
+        let budget = crate::transport::PREAUTH_RECEIVE_WINDOW as usize * MAX_HANDSHAKES_IN_PROGRESS;
+        assert!(budget <= 2 * 1024 * 1024, "every unfinished handshake together buffers {budget} bytes");
+        drop(held.pop());
+        assert!(limits.admit(mapped).is_some(), "dropping a slot frees that address");
+        drop(held);
+        assert!(limits.admit(v4).is_some(), "every slot is free once the guards are dropped");
+    }
+
+    /// The accept loop itself: stallers from one address stop at the cap,
+    /// a finished Noise handshake gives its slot back while the connection
+    /// stays up, and dropping a staller does too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_address_cannot_hold_every_handshake_slot() {
+        let identity = Arc::new(crate::identity::Identity::generate());
+        let dir = std::env::temp_dir().join(format!("swarm-handshake-cap-{}-{}", std::process::id(), crate::unix_now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = super::super::NodeConfig {
+            paths: super::super::Paths::new(&dir),
+            port: 0,
+            cover_bits_per_second: None,
+            log: Arc::new(|_| {}),
+        };
+        let (handle, _calls) = super::super::start(identity.clone(), config).await.expect("start");
+        let port = handle.local_addr().unwrap().port();
+        let addr: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+
+        async fn staller(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
+            let ep = crate::transport::bind("[::1]:0".parse().unwrap()).unwrap();
+            let connecting = ep.connect(addr, "::1").unwrap();
+            let conn = tokio::time::timeout(Duration::from_secs(3), connecting).await.expect("staller timed out").expect("staller was refused");
+            (ep, conn)
+        }
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_HANDSHAKES_PER_ADDRESS - 1 {
+            held.push(staller(addr).await);
+        }
+
+        let client_identity = crate::identity::Identity::generate();
+        let client = crate::transport::bind("[::1]:0".parse().unwrap()).unwrap();
+        let dialed = tokio::time::timeout(
+            Duration::from_secs(3),
+            crate::transport::dial(&client, addr, crate::transport::Keys::new_device(&client_identity), identity.public_key_bytes()),
+        )
+        .await
+        .expect("dial timed out")
+        .expect("a finished handshake needs a free slot, then gives it back");
+
+        held.push(staller(addr).await);
+
+        let extra = crate::transport::bind("[::1]:0".parse().unwrap()).unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(2), extra.connect(addr, "::1").unwrap()).await;
+        assert!(
+            matches!(refused, Ok(Err(_)) | Err(_)),
+            "one more handshake from the same address was accepted: {refused:?}"
+        );
+
+        held.pop();
+        let mut freed = false;
+        for _ in 0..40 {
+            let ep = crate::transport::bind("[::1]:0".parse().unwrap()).unwrap();
+            match tokio::time::timeout(Duration::from_secs(1), ep.connect(addr, "::1").unwrap()).await {
+                Ok(Ok(conn)) => {
+                    held.push((ep, conn));
+                    freed = true;
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert!(freed, "dropping a stalled handshake did not free its slot");
+        drop(dialed);
+        handle.shutdown().await;
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
