@@ -1,0 +1,63 @@
+# Tests and the RustSec advisory scan.
+#
+# The weekly run is 22:00 UTC Sunday, which is 08:30 Monday in
+# Australian Central Daylight Time (Adelaide, UTC+10:30).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 22 * * 0"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: cargo test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake nasm clang \
+            libasound2-dev libopus-dev libfontconfig-dev libxkbcommon-dev \
+            libudev-dev libinput-dev libgbm-dev libdrm-dev libseat-dev libwayland-dev
+          # Stable rustc links with lld, which does not search GCC's private
+          # directory. openh264 needs libstdc++.
+          sudo ln -sfn "$(g++ -print-file-name=libstdc++.so)" /usr/lib/x86_64-linux-gnu/libstdc++.so
+
+      - name: Test
+        run: cargo test --locked
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Ignores live in .cargo/audit.toml. The only current one is
+      # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 AVX-512 backend):
+      # stable builds do not compile that backend, and CI does not set
+      # curve25519_dalek_backend. See the comment in that file.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
+      - name: Audit
+        run: cargo audit

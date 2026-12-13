@@ -29,7 +29,10 @@ mod imp {
     pub fn bind(dir: &Path) -> io::Result<Listener> {
         std::fs::create_dir_all(dir)?;
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        // 0700: only this user can open the directory the socket is in.
+        // If that can't be set, stop — carrying on would leave the
+        // control socket where other accounts can reach it.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         let path = dir.join("control.sock");
         let _ = std::fs::remove_file(&path);
         UnixListener::bind(&path).map(Listener)
@@ -257,4 +260,46 @@ pub async fn read_answer<R: tokio::io::AsyncRead + Unpin>(stream: R) -> Option<S
         }
     }
     Some(answer)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn the_control_directory_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("swarm-ipc-{}-{}", std::process::id(), std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let listener = bind(&dir).expect("bind");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(dir.join("control.sock").exists());
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/tmp` is writable by us and owned by root, so making it 0700
+    /// fails. Binding must stop there, rather than creating the socket
+    /// anyway. Skipped as root, where that chmod would succeed.
+    #[test]
+    fn binding_fails_closed_when_the_directory_cannot_be_made_private() {
+        // geteuid has no failure mode and doesn't touch memory we own.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = std::path::Path::new("/tmp");
+        let sock = tmp.join("control.sock");
+        if sock.exists() {
+            return;
+        }
+        let mode_before = std::fs::metadata(tmp).unwrap().permissions().mode();
+        let err = match bind(tmp) {
+            Err(err) => err,
+            Ok(_) => panic!("bind continued after the directory could not be made private"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(!sock.exists(), "the socket was created after permissions could not be set");
+        assert_eq!(std::fs::metadata(tmp).unwrap().permissions().mode(), mode_before);
+    }
 }

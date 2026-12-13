@@ -21,11 +21,23 @@ use std::time::Duration;
 
 pub const DEFAULT_PORT: u16 = 1977;
 
-/// What the other side may send on a connection's stream before this one
-/// has read it (see `shared_transport_config`): the most that can be on
-/// its way at once, whatever asks for more (a file's chunks, see
+/// What the other side may send on one stream before this one has read
+/// it, once the connection is authenticated (see `shared_transport_config`
+/// and `PREAUTH_RECEIVE_WINDOW`). The most that can be on its way at
+/// once, whatever asks for more (a file's chunks, see
 /// `transfer::MAX_WINDOW`).
 pub const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+
+/// Bytes an incoming connection may buffer before Noise has authenticated
+/// the peer. One handshake frame fits (`framing::MAX_FRAME`); anything
+/// more waits until `AuthenticatedConnection::new` opens the connection
+/// window. The per-stream window stays `STREAM_WINDOW` throughout, so an
+/// authenticated transfer is the size it was — the small window only
+/// limits what a stranger can leave unread.
+pub const PREAUTH_RECEIVE_WINDOW: u32 = 16 * 1024;
+
+const _: () = assert!(PREAUTH_RECEIVE_WINDOW as usize >= crate::framing::MAX_FRAME + 2);
+const _: () = assert!((PREAUTH_RECEIVE_WINDOW as usize) < STREAM_WINDOW as usize);
 
 /// QUIC's own connection-idle timeout. Without this, quinn defaults to
 /// no idle timeout at all: a connection whose peer vanished without a
@@ -158,6 +170,11 @@ pub struct AuthenticatedConnection {
 
 impl AuthenticatedConnection {
     fn new(connection: Connection, send: SendStream, recv: RecvStream, session: Session, remote_public_key: [u8; 32]) -> Self {
+        // The listener advertised only `PREAUTH_RECEIVE_WINDOW`, so a
+        // stranger couldn't fill `STREAM_WINDOW` before this handshake.
+        // Open the connection window to quinn's normal maximum; the
+        // per-stream window was already `STREAM_WINDOW`.
+        connection.set_receive_window(quinn::VarInt::MAX);
         AuthenticatedConnection {
             connection,
             send,
@@ -418,7 +435,7 @@ pub fn source_for(to: SocketAddr) -> Option<std::net::IpAddr> {
     Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
 }
 
-fn shared_transport_config() -> Result<Arc<quinn::TransportConfig>> {
+fn shared_transport_config(receive_window: quinn::VarInt) -> Result<Arc<quinn::TransportConfig>> {
     let mut config = quinn::TransportConfig::default();
     config.max_idle_timeout(Some(
         max_idle_timeout().try_into().context("computed idle timeout out of quinn's representable range")?,
@@ -430,6 +447,11 @@ fn shared_transport_config() -> Result<Arc<quinn::TransportConfig>> {
         config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }
     config.stream_receive_window(STREAM_WINDOW.into());
+    // Together with the per-stream window, this is how much unread data
+    // the peer can have on the way. The server starts at
+    // `PREAUTH_RECEIVE_WINDOW`; the client isn't the public listener and
+    // keeps quinn's maximum. See `AuthenticatedConnection::new`.
+    config.receive_window(receive_window);
     config.max_concurrent_bidi_streams(1u32.into());
     config.max_concurrent_uni_streams(0u32.into());
     config.allow_spin(false);
@@ -445,7 +467,7 @@ fn self_signed_server_config() -> Result<quinn::ServerConfig> {
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     let mut server_config = quinn::ServerConfig::with_single_cert(vec![cert_der], key_der)
         .context("building QUIC server config")?;
-    server_config.transport_config(shared_transport_config()?);
+    server_config.transport_config(shared_transport_config(PREAUTH_RECEIVE_WINDOW.into())?);
     Ok(server_config)
 }
 
@@ -457,7 +479,7 @@ fn insecure_client_config() -> Result<quinn::ClientConfig> {
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
         .context("building QUIC client crypto config")?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    client_config.transport_config(shared_transport_config()?);
+    client_config.transport_config(shared_transport_config(quinn::VarInt::MAX)?);
     Ok(client_config)
 }
 
@@ -711,5 +733,111 @@ mod tests {
         let dialed = tokio::time::timeout(Duration::from_secs(2), dial(&client, addr, Keys::new_device(&client_identity), server_key)).await;
         match &dialed { Ok(Ok(_)) => {}, Ok(Err(e)) => panic!("dial failed: {e:#}"), Err(_) => panic!("dial timed out") }
         assert_eq!(done_rx.recv().await.unwrap().remote_public_key, client_identity.x25519_public_key_bytes());
+    }
+
+    async fn udp_received(conn: &quinn::Connection) -> u64 {
+        conn.stats().udp_rx.bytes
+    }
+
+    /// Bytes the connection has taken in, once that count has stopped
+    /// climbing (the peer is blocked on the receive window).
+    async fn received_once_steady(conn: &quinn::Connection) -> u64 {
+        let mut last = 0u64;
+        let mut steady = 0;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = udp_received(conn).await;
+            if now == last && now > 0 {
+                steady += 1;
+                if steady >= 4 {
+                    return now;
+                }
+            } else {
+                steady = 0;
+                last = now;
+            }
+        }
+        last
+    }
+
+    async fn received_at_least(conn: &quinn::Connection, min: u64) -> u64 {
+        for _ in 0..40 {
+            let now = udp_received(conn).await;
+            if now >= min {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        udp_received(conn).await
+    }
+
+    /// A peer who finishes QUIC and then writes, without a Noise
+    /// handshake, is held to `PREAUTH_RECEIVE_WINDOW`. Opening the
+    /// window — what authentication does — lets the rest through.
+    #[tokio::test]
+    async fn an_unauthenticated_peer_cannot_fill_the_stream_window() {
+        let server = bind("[::1]:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let incoming = server.accept().await.expect("accept");
+            let connection = incoming.await.expect("QUIC handshake");
+            let _ = tx.send(connection);
+            std::future::pending::<()>().await
+        });
+
+        let client = bind("[::1]:0".parse().unwrap()).unwrap();
+        let connection = client.connect(addr, "::1").unwrap().await.expect("connect");
+        let (mut send, _recv) = connection.open_bi().await.expect("stream");
+        let server_conn = rx.await.expect("server accepted");
+        let payload = vec![1u8; 256 * 1024];
+        tokio::spawn(async move {
+            let _ = send.write_all(&payload).await;
+        });
+
+        let buffered = received_once_steady(&server_conn).await;
+        assert!(
+            buffered < 64 * 1024,
+            "pre-auth connection buffered {buffered} bytes, far past the {PREAUTH_RECEIVE_WINDOW} byte window"
+        );
+        server_conn.set_receive_window(quinn::VarInt::MAX);
+        let opened = received_at_least(&server_conn, 128 * 1024).await;
+        assert!(opened >= 128 * 1024, "opening the window only let {opened} bytes through");
+    }
+
+    /// After a real Noise handshake the connection window is the full
+    /// one, so an unread transfer isn't stuck at the pre-auth cap.
+    #[tokio::test]
+    async fn authentication_opens_the_receive_window() {
+        use crate::identity::Identity;
+
+        let server_identity = Arc::new(Identity::generate());
+        let server_key = server_identity.public_key_bytes();
+        let server = bind("[::1]:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let incoming = server.accept().await.expect("accept");
+            let conn = accept_incoming(incoming, Keys::new_device(&server_identity)).await.expect("accept incoming");
+            let _ = tx.send(conn);
+            std::future::pending::<()>().await
+        });
+
+        let client_identity = Identity::generate();
+        let client = bind("[::1]:0".parse().unwrap()).unwrap();
+        let dialed = tokio::time::timeout(Duration::from_secs(2), dial(&client, addr, Keys::new_device(&client_identity), server_key))
+            .await
+            .expect("dial timed out")
+            .expect("dial");
+        let accepted = rx.await.expect("server finished the handshake");
+        let payload = vec![9u8; 256 * 1024];
+        let mut send = dialed.send;
+        tokio::spawn(async move {
+            let _ = send.write_all(&payload).await;
+        });
+        // `dialed` still holds the connection; only `send` moved.
+        let _keep = dialed.connection;
+        let got = received_at_least(&accepted.connection, 128 * 1024).await;
+        assert!(got >= 128 * 1024, "authenticated connection buffered only {got} bytes");
     }
 }

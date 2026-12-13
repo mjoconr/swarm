@@ -14,8 +14,9 @@
 //!    sent more than it asked for, and after a dropped connection or a
 //!    restart it carries on from what the part file already holds.
 //! 4. Once it has every byte it checks the SHA-256: a match is renamed into
-//!    place (never over an existing file), a mismatch is deleted. It tells
-//!    the sender it's done.
+//!    place without replacing a name that already exists (the rename itself
+//!    fails if the name was taken, including one created after the check),
+//!    a mismatch is deleted. It tells the sender it's done.
 //!
 //! The name a sender gives is only ever used as a hint (`sanitise_name`):
 //! a received file can't land outside the folder chosen for it, overwrite
@@ -392,17 +393,23 @@ pub fn part_path(t: &Transfer) -> PathBuf {
 }
 
 /// `name` in `dir`, or `name (1).ext`, `name (2).ext`, ... — the first
-/// that isn't taken.
+/// that isn't taken. A hint for callers that only need a free-looking
+/// name; finishing a download uses `place_without_replacing`, which
+/// doesn't trust a check made a moment earlier.
 pub fn unique_destination(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
+    (0..).map(|n| numbered_destination(dir, name, n)).find(|p| !p.exists()).expect("some number is free")
+}
+
+/// The nth name `unique_destination` would consider: 0 is `name` itself.
+fn numbered_destination(dir: &Path, name: &str, n: u32) -> PathBuf {
+    if n == 0 {
+        return dir.join(name);
     }
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
         _ => (name, String::new()),
     };
-    (1..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).expect("some number is free")
+    dir.join(format!("{stem} ({n}){ext}"))
 }
 
 /// A file's size and SHA-256, read through once.
@@ -444,7 +451,7 @@ pub fn received(t: &Transfer) -> u64 {
     match t.state {
         State::Done => t.size,
         _ if t.path.as_os_str().is_empty() => 0,
-        _ => fs::metadata(part_path(t)).map(|m| m.len()).unwrap_or(0),
+        _ => part_len(&part_path(t)).unwrap_or(0),
     }
 }
 
@@ -469,7 +476,7 @@ pub struct PartFile {
 
 impl PartFile {
     pub fn open(t: &Transfer) -> std::io::Result<PartFile> {
-        Ok(PartFile { file: fs::OpenOptions::new().create(true).append(true).open(part_path(t))? })
+        Ok(PartFile { file: open_part(&part_path(t))? })
     }
 
     /// `append`, through the open file. What's there is asked of the file
@@ -550,6 +557,7 @@ fn read_at(file: &fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usiz
 /// read back to hash, which for a big file takes seconds.
 pub fn finish(t: &Transfer, arrived: Option<[u8; 32]>) -> anyhow::Result<PathBuf> {
     let part = part_path(t);
+    ensure_regular_part(&part)?;
     let (size, sha) = match arrived {
         Some(sha) => (fs::metadata(&part)?.len(), sha),
         None => hash_file(&part)?,
@@ -560,9 +568,102 @@ pub fn finish(t: &Transfer, arrived: Option<[u8; 32]>) -> anyhow::Result<PathBuf
         anyhow::bail!("the file that arrived doesn't match what was offered (checksum mismatch; {came}) — discarded");
     }
     let _guard = store::lock();
-    let destination = unique_destination(&t.path, &t.name);
-    fs::rename(&part, &destination)?;
+    let destination = place_without_replacing(&part, &t.path, &t.name)?;
     Ok(destination)
+}
+
+/// The part file's length, without following a symlink left at its name.
+fn part_len(path: &Path) -> std::io::Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "part file is a symlink"));
+    }
+    Ok(meta.len())
+}
+
+/// Refuses to finish a download whose part file is a symlink: renaming
+/// that name would put the link in the downloads folder, and hashing it
+/// would read whatever it points at.
+fn ensure_regular_part(path: &Path) -> anyhow::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("{} is a symlink; refusing to follow it", path.display());
+    }
+    Ok(())
+}
+
+/// Opens the part file for appending, creating it if it isn't there. On
+/// Unix the last component isn't followed (`O_NOFOLLOW`), so a symlink
+/// at that name can't redirect the download onto another file.
+fn open_part(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Moves `part` to a name in `dir` that nothing else has. The rename
+/// refuses to replace an existing name, so a file (or symlink) created
+/// after the name was chosen isn't overwritten; the next name is tried.
+fn place_without_replacing(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    const TOO_MANY: u32 = 100_000;
+    for n in 0..TOO_MANY {
+        let candidate = numbered_destination(dir, name, n);
+        match rename_exclusive(part, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("no free name for {name} in {}", dir.display())))
+}
+
+/// Renames `from` to `to`, failing if `to` already exists.
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let from_c = c_path(from)?;
+        let to_c = c_path(to)?;
+        // Safe: both paths are NUL-terminated and live until this returns.
+        let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from_c.as_ptr(), libc::AT_FDCWD, to_c.as_ptr(), libc::RENAME_NOREPLACE) };
+        return if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let from_c = c_path(from)?;
+        let to_c = c_path(to)?;
+        // Safe: both paths are NUL-terminated and live until this returns.
+        let rc = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
+        return if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+    {
+        // `link` fails with EEXIST when the destination name is taken,
+        // and does not follow a symlink in that final component.
+        let from_c = c_path(from)?;
+        let to_c = c_path(to)?;
+        // Safe: both paths are NUL-terminated and live until this returns.
+        let rc = unsafe { libc::link(from_c.as_ptr(), to_c.as_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return fs::remove_file(from);
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows `rename` already fails when the destination exists.
+        fs::rename(from, to)
+    }
+}
+
+#[cfg(unix)]
+fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a nul byte"))
 }
 
 /// Removes incoming `t`'s part file, if it has one.
@@ -752,6 +853,79 @@ mod tests {
         assert_eq!(unique_destination(&dir, "a.txt"), dir.join("a (2).txt"));
         fs::write(dir.join("noext"), "x").unwrap();
         assert_eq!(unique_destination(&dir, "noext"), dir.join("noext (1)"));
+    }
+
+    fn incoming(dir: &Path, name: &str, data: &[u8]) -> Transfer {
+        Transfer {
+            id: [7; 16],
+            direction: Direction::In,
+            peer: [2; 32],
+            state: State::Active,
+            size: data.len() as u64,
+            sha256: Sha256::digest(data).into(),
+            created: 0,
+            name: name.into(),
+            path: dir.to_path_buf(),
+            note: String::new(),
+            cleared: false,
+            settled: false,
+        }
+    }
+
+    /// The name was taken between the check and the rename: the bytes
+    /// already there stay, and the download lands beside them.
+    #[test]
+    fn finishing_does_not_overwrite_a_file_already_there() {
+        let dir = scratch("noreplace");
+        let data = b"arrived-bytes";
+        let t = incoming(&dir, "x.txt", data);
+        append(&t, 0, data).unwrap();
+        fs::write(dir.join("x.txt"), b"keep-me").unwrap();
+        let placed = finish(&t, None).unwrap();
+        assert_eq!(placed, dir.join("x (1).txt"));
+        assert_eq!(fs::read(dir.join("x.txt")).unwrap(), b"keep-me");
+        assert_eq!(fs::read(&placed).unwrap(), data);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A symlink sitting on the destination name isn't replaced either
+    /// (rename would otherwise swap the link for the downloaded file).
+    #[cfg(unix)]
+    #[test]
+    fn finishing_does_not_replace_a_symlink_at_the_destination() {
+        let dir = scratch("noreplace-link");
+        let data = b"arrived-bytes";
+        let t = incoming(&dir, "x.txt", data);
+        append(&t, 0, data).unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.join("x.txt")).unwrap();
+        let placed = finish(&t, None).unwrap();
+        assert_eq!(placed, dir.join("x (1).txt"));
+        assert!(fs::symlink_metadata(dir.join("x.txt")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&placed).unwrap(), data);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The part file itself being a symlink must not be followed: opening
+    /// it, or finishing it, leaves the target alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_part_file_symlink_is_not_followed() {
+        let dir = scratch("symlink-part");
+        let outside = dir.join("outside");
+        fs::write(&outside, b"secret-contents").unwrap();
+        let t = incoming(&dir, "x.txt", b"hello");
+        std::os::unix::fs::symlink(&outside, part_path(&t)).unwrap();
+        let err = match PartFile::open(&t) {
+            Err(err) => err,
+            Ok(_) => panic!("opened a symlink part file"),
+        };
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        assert_eq!(received(&t), 0, "a symlink's target isn't how far the download got");
+        let why = format!("{:#}", finish(&t, Some(Sha256::digest(b"hello").into())).unwrap_err());
+        assert!(why.contains("symlink"), "{why}");
+        assert!(!dir.join("x.txt").exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"secret-contents");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
