@@ -38,14 +38,13 @@ internet connection at all.
 | Windows 10 and later | `swarm.exe` |
 | Android 8 and later | `swarm.apk` |
 
-On a computer, Swarm is one executable file: no installer, no
-administrator rights, nothing added to the system, and it runs from any
-folder or a USB stick. The window, the terminal interface and the command
-line are all that one file. On Windows it needs nothing else at all; on
-Linux it uses only the sound (ALSA) and Opus libraries that desktop
-distributions already have, and glibc 2.36 or later (Debian 12, Ubuntu
-22.10 and later). Your data lives in a `.swarm` folder in your home
-folder.
+On a computer, Swarm can run as one executable file, from any folder or a
+USB stick, without an installer. The window, the terminal interface and
+the command line are all that one file. On Windows it needs nothing else
+at all; on Linux it uses only the sound (ALSA) and Opus libraries that
+desktop distributions already have, and glibc 2.36 or later (Debian 12,
+Ubuntu 22.10 and later). Your data lives in a `.swarm` folder in your
+home folder.
 
 Swarm uses UDP port 1977 by default.
 
@@ -58,7 +57,12 @@ code, never built programs.
 
 - **Windows** – Swarm isn't signed with a paid code-signing certificate,
   so Windows may say "Windows protected your PC" the first time it runs.
-  Choose **More info**, then **Run anyway**.
+  Choose **More info**, then **Run anyway**. `swarm.exe` runs on its own.
+  `Swarm-x86_64-windows-setup.exe` is an optional unsigned installer: it
+  puts that same file in Program Files and adds a Start Menu shortcut.
+- **macOS** – open `Swarm-x86_64-apple-darwin.dmg` or
+  `Swarm-aarch64-apple-darwin.dmg` and drag Swarm to Applications. The
+  zipped app is published as well.
 - **Android** – Swarm isn't in Google Play. Open `swarm.apk` on the phone
   and allow installing from that app (usually your browser or file
   manager) when Android asks.
@@ -69,6 +73,9 @@ SHA-256 checksum of every file. To check a download is the one published,
 compare its line with what
 `Get-FileHash swarm.exe` (PowerShell on Windows) or `sha256sum swarm`
 (Linux) prints.
+
+Maintainers: [docs/RELEASING.md](docs/RELEASING.md) covers the macOS
+signing secrets and what the Release workflow publishes.
 
 ## Documentation
 

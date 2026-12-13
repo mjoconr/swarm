@@ -21,6 +21,15 @@ permissions:
   contents: read
 
 jobs:
+  signing-gate:
+    name: macOS signing gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret gate
+        run: bash packaging/macos/signing-mode-test.sh
+
   test:
     name: cargo test
     runs-on: ubuntu-24.04
