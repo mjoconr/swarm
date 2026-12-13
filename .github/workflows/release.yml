@@ -1,10 +1,11 @@
-# Release builds. A v* tag publishes them; a manual run only builds
-# and uploads the workflow artifacts (and their provenance).
+# Release builds. A v* tag publishes them. A manual run or a pull request
+# only builds and uploads the workflow artifacts (and their provenance).
 #
 # macOS also produces a drag-install DMG. It is Developer ID signed,
 # notarized and stapled when every signing secret is set, and unsigned
-# (with a warning) when none of them are. A partial set fails the job.
-# The Windows installer is always unsigned. See docs/RELEASING.md.
+# (with a warning) when none of them are. Pull requests never receive the
+# signing secrets. A partial set fails the job. The Windows installer is
+# always unsigned. See docs/RELEASING.md.
 
 name: Release
 
@@ -12,6 +13,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  # Pull requests build the artifacts and do not publish. Signing secrets
+  # are not passed in, so the DMG is unsigned and the job can succeed on a
+  # fork. A v* tag or a manual run is what signs, when the secrets exist.
+  pull_request:
 
 permissions:
   contents: read
@@ -153,11 +158,13 @@ jobs:
       - name: Package zip and DMG
         shell: bash --noprofile --norc -eo pipefail {0}
         env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Pull requests do not receive signing secrets, even from this
+          # repository. false && secret || '' evaluates to an empty string.
+          MACOS_CERT_P12_BASE64: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERT_P12_BASE64 || '' }}
+          MACOS_CERT_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERT_PASSWORD || '' }}
+          APPLE_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.APPLE_APP_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_TEAM_ID || '' }}
         run: packaging/macos/package.sh "${{ steps.app.outputs.app }}" "${{ matrix.arch }}"
 
       - name: Delete temporary keychain

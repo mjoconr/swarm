@@ -115,11 +115,16 @@ non-sandboxed app, so it has no network entitlement. The binary is static
 Rust plus Apple system frameworks (Slint's software renderer), so the
 signature does not disable library validation or allow JIT.
 
-When none of the five secrets are set (a fork, a pull request, or this
-repository before the commands above have been run), the Mac job prints a
-warning and still succeeds. It builds an unsigned DMG, and the app in the
-zip keeps the ad-hoc signature from `tools/build-macos.sh`. Gatekeeper
-will quarantine that build. Secret values are never printed.
+When none of the five secrets are set (a fork, a manual run before the
+commands above have been run, or a tag pushed too early), the Mac job
+prints a warning and still succeeds. It builds an unsigned DMG, and the
+app in the zip keeps the ad-hoc signature from `tools/build-macos.sh`.
+Gatekeeper will quarantine that build. Secret values are never printed.
+
+Pull requests always take that unsigned path. The workflow does not pass
+the signing secrets into a pull request, and it does not publish a
+release from one. The unsigned disk images and the Windows installer are
+uploaded as workflow artifacts.
 
 When some secrets are set and some are missing, the job fails and names
 the missing ones. It does not publish that build as unsigned.
