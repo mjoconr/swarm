@@ -2,10 +2,11 @@
 # only builds and uploads the workflow artifacts (and their provenance).
 #
 # macOS also produces a drag-install DMG. It is Developer ID signed,
-# notarized and stapled when every signing secret is set, and unsigned
-# (with a warning) when none of them are. Pull requests never receive the
-# signing secrets. A partial set fails the job. The Windows installer is
-# always unsigned. See docs/RELEASING.md.
+# notarized and stapled when the certificate secrets and one notarization
+# set are complete (an App Store Connect API key, or else an Apple ID).
+# It is unsigned, with a warning, when none of those secrets are set.
+# Pull requests never receive them. A partial set fails the job. The
+# Windows installer is always unsigned. See docs/RELEASING.md.
 
 name: Release
 
@@ -162,9 +163,12 @@ jobs:
           # repository. false && secret || '' evaluates to an empty string.
           MACOS_CERT_P12_BASE64: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERT_P12_BASE64 || '' }}
           MACOS_CERT_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERT_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_API_KEY_P8: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_KEY_P8 || '' }}
+          APPLE_API_KEY_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_ISSUER || '' }}
           APPLE_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_ID || '' }}
           APPLE_APP_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.APPLE_APP_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_TEAM_ID || '' }}
         run: packaging/macos/package.sh "${{ steps.app.outputs.app }}" "${{ matrix.arch }}"
 
       - name: Delete temporary keychain

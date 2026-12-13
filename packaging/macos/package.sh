@@ -2,10 +2,12 @@
 # Turn a Swarm.app built by tools/build-macos.sh into the release zip and a
 # drag-install DMG.
 #
-# With every signing secret set, the app is re-signed with the Developer ID
-# Application identity (Team ID D4M4UVCKA6), hardened runtime and a secure
-# timestamp, notarized, and stapled. The DMG is signed, notarized and
-# stapled too. Verification failure fails the build.
+# With the Developer ID certificate and one complete notarization set, the
+# app is re-signed with the Developer ID Application identity (Team ID
+# D4M4UVCKA6), hardened runtime and a secure timestamp, notarized, and
+# stapled. Notarization prefers an App Store Connect API key and otherwise
+# uses the Apple ID. The DMG is signed, notarized and stapled too.
+# Verification failure fails the build.
 #
 # With none of the secrets set, this writes an unsigned DMG and a warning.
 # Gatekeeper will quarantine that build. A partial set of secrets fails
@@ -53,8 +55,10 @@ fi
 tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 export SWARM_KEYCHAIN_PATH="$tmp/swarm-signing.keychain-db"
 export SWARM_P12_PATH="$tmp/swarm-signing.p12"
+export SWARM_API_KEY_PATH="$tmp/swarm-api-key.p8"
 keychain=$SWARM_KEYCHAIN_PATH
 p12=$SWARM_P12_PATH
+api_key=$SWARM_API_KEY_PATH
 
 scratch=()
 mounted_device=
@@ -140,6 +144,14 @@ case "$mode_status" in
   10) signing=0 ;;
   *) exit "$mode_status" ;;
 esac
+NOTARIZE_WITH=
+if [[ "$signing" -eq 1 ]]; then
+  NOTARIZE_WITH=$(printf '%s\n' "$mode_output" | sed -n 's/^notarize=//p' | head -1)
+  case "$NOTARIZE_WITH" in
+    api|apple-id) ;;
+    *) fail "signing mode did not choose a notarization method" ;;
+  esac
+fi
 
 import_identity() {
   umask 077
@@ -207,15 +219,50 @@ assert_developer_id_signature() {
   fi
 }
 
-notarize() {
+write_api_key() {
+  umask 077
+  if ! printf '%s' "$APPLE_API_KEY_P8" > "$api_key"; then
+    rm -f "$api_key"
+    fail "Could not write the App Store Connect API key"
+  fi
+  chmod 600 "$api_key"
+  if [[ ! -s "$api_key" ]]; then
+    rm -f "$api_key"
+    fail "APPLE_API_KEY_P8 is empty"
+  fi
+  # Keep a trailing newline for PEM readers. The byte itself is not printed.
+  local last
+  last=$(tail -c 1 "$api_key" || true)
+  if [[ -n "$last" ]]; then
+    printf '\n' >> "$api_key"
+  fi
+  unset last APPLE_API_KEY_P8
+  umask 022
+}
+
+notarytool_submit() {
   local file=$1
   echo "Submitting $(basename "$file") to the Apple notary service"
-  if ! /usr/bin/xcrun notarytool submit "$file" \
-    --apple-id "$APPLE_ID" \
-    --password "@env:APPLE_APP_PASSWORD" \
-    --team-id "$APPLE_TEAM_ID" \
-    --wait \
-    --timeout 30m; then
+  if [[ "$NOTARIZE_WITH" == api ]]; then
+    /usr/bin/xcrun notarytool submit "$file" \
+      --key "$api_key" \
+      --key-id "$APPLE_API_KEY_ID" \
+      --issuer "$APPLE_API_ISSUER" \
+      --wait \
+      --timeout 30m
+  else
+    /usr/bin/xcrun notarytool submit "$file" \
+      --apple-id "$APPLE_ID" \
+      --password "@env:APPLE_APP_PASSWORD" \
+      --team-id "$APPLE_TEAM_ID" \
+      --wait \
+      --timeout 30m
+  fi
+}
+
+notarize() {
+  local file=$1
+  if ! notarytool_submit "$file"; then
     fail "Notarization failed for $(basename "$file")"
   fi
   if ! /usr/bin/xcrun stapler staple "$file"; then
@@ -247,12 +294,7 @@ sign_app() {
   /usr/bin/ditto -c -k --keepParent "$app" "$notary_zip"
   # The ticket covers the app inside the zip. Staple the bundle itself,
   # then throw the upload zip away. The release zip is made afterwards.
-  if ! /usr/bin/xcrun notarytool submit "$notary_zip" \
-    --apple-id "$APPLE_ID" \
-    --password "@env:APPLE_APP_PASSWORD" \
-    --team-id "$APPLE_TEAM_ID" \
-    --wait \
-    --timeout 30m; then
+  if ! notarytool_submit "$notary_zip"; then
     fail "Notarization failed for Swarm.app"
   fi
   if ! /usr/bin/xcrun stapler staple "$app"; then
@@ -369,6 +411,9 @@ rm -f "$zip_path" "$dmg_path"
 
 if [[ "$signing" -eq 1 ]]; then
   import_identity
+  if [[ "$NOTARIZE_WITH" == api ]]; then
+    write_api_key
+  fi
   sign_app
 fi
 
@@ -400,7 +445,8 @@ if [[ "$signing" -eq 1 ]]; then
   printf '%s\n' "$spctl_out"
   grep -q 'accepted' <<< "$spctl_out" || fail "spctl did not accept the DMG"
   grep -q 'Notarized' <<< "$spctl_out" || fail "spctl did not report the DMG as notarized"
-  unset APPLE_APP_PASSWORD APPLE_ID
+  unset APPLE_APP_PASSWORD APPLE_ID APPLE_API_KEY_ID APPLE_API_ISSUER APPLE_API_KEY_P8
+  rm -f "$api_key"
 fi
 
 assert_dmg_layout
