@@ -1,0 +1,416 @@
+#!/bin/bash
+# Turn a Swarm.app built by tools/build-macos.sh into the release zip and a
+# drag-install DMG.
+#
+# With every signing secret set, the app is re-signed with the Developer ID
+# Application identity (Team ID D4M4UVCKA6), hardened runtime and a secure
+# timestamp, notarized, and stapled. The DMG is signed, notarized and
+# stapled too. Verification failure fails the build.
+#
+# With none of the secrets set, this writes an unsigned DMG and a warning.
+# Gatekeeper will quarantine that build. A partial set of secrets fails
+# instead of quietly skipping the signature.
+#
+# Never prints secret values. Do not enable xtrace.
+
+unset SHELLOPTS
+set +x
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+
+if [[ $# -ne 2 ]]; then
+  echo "Usage: packaging/macos/package.sh /path/to/Swarm.app x86_64|aarch64" >&2
+  exit 2
+fi
+
+app=$1
+arch=$2
+if [[ "$app" != /* ]]; then
+  app="$PWD/$app"
+fi
+cd "$root"
+
+fail() {
+  echo "::error::$*"
+  exit 1
+}
+
+if [[ "$(uname -s)" != Darwin ]]; then
+  fail "macOS packages must be built on macOS"
+fi
+
+case "$arch" in
+  x86_64|aarch64) ;;
+  *) fail "architecture must be x86_64 or aarch64" ;;
+esac
+
+if [[ ! -d "$app/Contents/MacOS" || ! -x "$app/Contents/MacOS/swarm" ]]; then
+  fail "Not a Swarm.app bundle: $app"
+fi
+
+tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+export SWARM_KEYCHAIN_PATH="$tmp/swarm-signing.keychain-db"
+export SWARM_P12_PATH="$tmp/swarm-signing.p12"
+keychain=$SWARM_KEYCHAIN_PATH
+p12=$SWARM_P12_PATH
+
+scratch=()
+mounted_device=
+mount=
+device=
+parent_device=
+
+# Detach whatever attach_image mounted. `strict` fails the build if it
+# cannot; the exit trap calls this without that so a failed build still
+# tries to clean up.
+detach_mounted() {
+  local strict=${1:-}
+  local where=${mount:-${mounted_device:-}}
+  if [[ -z "$where" ]]; then
+    return 0
+  fi
+  if /usr/bin/hdiutil detach "$where"; then
+    mounted_device=
+    mount=
+    return 0
+  fi
+  if [[ -n "${parent_device:-}" ]] && /usr/bin/hdiutil detach "$parent_device"; then
+    mounted_device=
+    mount=
+    return 0
+  fi
+  if /usr/bin/hdiutil detach -force "$where"; then
+    mounted_device=
+    mount=
+    return 0
+  fi
+  if [[ "$strict" == strict ]]; then
+    fail "Could not detach $where"
+  fi
+  echo "::warning::Could not detach $where"
+  mounted_device=
+  mount=
+}
+
+best_effort_cleanup() {
+  # Certificate material first, then the disk image.
+  bash "$here/delete-keychain.sh" || true
+  detach_mounted || true
+  local d
+  for d in "${scratch[@]+"${scratch[@]}"}"; do
+    rm -rf "$d"
+  done
+}
+trap best_effort_cleanup EXIT
+
+finish() {
+  trap - EXIT
+  # Delete the keychain before detaching. detach_mounted's failure exits,
+  # and the exit trap is already cleared by then.
+  bash "$here/delete-keychain.sh"
+  detach_mounted strict
+  local d
+  for d in "${scratch[@]+"${scratch[@]}"}"; do
+    rm -rf "$d"
+  done
+}
+
+require_usage() {
+  local key=$1
+  if ! /usr/bin/plutil -extract "$key" raw -o - "$app/Contents/Info.plist" >/dev/null; then
+    fail "Info.plist is missing $key"
+  fi
+}
+
+# cpal / Core Audio and the AVFoundation permission check both use the mic.
+# Camera and screen capture are the other privacy prompts the app raises.
+require_usage NSMicrophoneUsageDescription
+require_usage NSCameraUsageDescription
+require_usage NSScreenCaptureUsageDescription
+
+set +e
+mode_output=$(bash "$here/signing-mode.sh")
+mode_status=$?
+set -e
+printf '%s\n' "$mode_output"
+case "$mode_status" in
+  0) signing=1 ;;
+  10) signing=0 ;;
+  *) exit "$mode_status" ;;
+esac
+
+import_identity() {
+  umask 077
+  if [[ -e "$keychain" ]]; then
+    /usr/bin/security delete-keychain "$keychain" || rm -f "$keychain"
+  fi
+  local keychain_password
+  keychain_password=$(openssl rand -base64 24)
+  if ! printf '%s' "$MACOS_CERT_P12_BASE64" | /usr/bin/base64 -D > "$p12"; then
+    rm -f "$p12"
+    fail "MACOS_CERT_P12_BASE64 is not valid base64"
+  fi
+  if [[ ! -s "$p12" ]]; then
+    rm -f "$p12"
+    fail "Decoded certificate is empty"
+  fi
+  /usr/bin/security create-keychain -p "$keychain_password" "$keychain"
+  /usr/bin/security set-keychain-settings -lut 21600 "$keychain"
+  /usr/bin/security unlock-keychain -p "$keychain_password" "$keychain"
+  if ! /usr/bin/security import "$p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -A -f pkcs12; then
+    fail "Could not import the Developer ID certificate. Check MACOS_CERT_P12_BASE64 and MACOS_CERT_PASSWORD."
+  fi
+  /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+  /usr/bin/security list-keychains -d user -s "$keychain"
+  /usr/bin/security default-keychain -s "$keychain"
+  rm -f "$p12"
+  unset keychain_password MACOS_CERT_PASSWORD MACOS_CERT_P12_BASE64
+  umask 022
+
+  local idents identity subject team
+  idents=$(/usr/bin/security find-identity -p codesigning -v "$keychain" || true)
+  identity=$(printf '%s\n' "$idents" | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -1)
+  if [[ -z "$identity" ]]; then
+    fail "No Developer ID Application identity in the temporary keychain"
+  fi
+  echo "Signing identity: $identity"
+  subject=$(/usr/bin/security find-certificate -c "$identity" -p "$keychain" | openssl x509 -noout -subject)
+  team=$(printf '%s\n' "$subject" | sed -n 's/.*OU[[:space:]]*=[[:space:]]*\([A-Za-z0-9][A-Za-z0-9]*\).*/\1/p' | head -1)
+  if [[ "$team" != "$APPLE_TEAM_ID" ]]; then
+    fail "Developer ID certificate team does not match APPLE_TEAM_ID (certificate team is ${team:-unknown})"
+  fi
+  if [[ "$team" != "D4M4UVCKA6" ]]; then
+    fail "Developer ID certificate team is ${team:-unknown}, expected D4M4UVCKA6"
+  fi
+  CODESIGN_IDENTITY=$identity
+}
+
+assert_developer_id_signature() {
+  local bundle=$1
+  local sig ents
+  if ! sig=$(/usr/bin/codesign -dvv "$bundle" 2>&1); then
+    printf '%s\n' "$sig"
+    fail "codesign -dvv failed for $bundle"
+  fi
+  printf '%s\n' "$sig"
+  grep -q 'flags=.*runtime' <<< "$sig" || fail "$bundle is missing the hardened runtime"
+  grep -q 'Timestamp=' <<< "$sig" || fail "$bundle has no secure timestamp"
+  grep -q 'TeamIdentifier=D4M4UVCKA6' <<< "$sig" || fail "$bundle TeamIdentifier is not D4M4UVCKA6"
+  grep -q 'Authority=Developer ID Application:' <<< "$sig" || fail "$bundle is not signed with Developer ID Application"
+  ents=$(/usr/bin/codesign -d --entitlements :- "$bundle" 2>/dev/null || true)
+  grep -q 'com.apple.security.device.audio-input' <<< "$ents" || fail "$bundle is missing the microphone entitlement"
+  grep -q 'com.apple.security.device.camera' <<< "$ents" || fail "$bundle is missing the camera entitlement"
+  if ! /usr/bin/codesign --verify --deep --strict --verbose=2 "$bundle"; then
+    fail "codesign --verify --deep --strict failed for $bundle"
+  fi
+}
+
+notarize() {
+  local file=$1
+  echo "Submitting $(basename "$file") to the Apple notary service"
+  if ! /usr/bin/xcrun notarytool submit "$file" \
+    --apple-id "$APPLE_ID" \
+    --password "@env:APPLE_APP_PASSWORD" \
+    --team-id "$APPLE_TEAM_ID" \
+    --wait \
+    --timeout 30m; then
+    fail "Notarization failed for $(basename "$file")"
+  fi
+  if ! /usr/bin/xcrun stapler staple "$file"; then
+    fail "stapler could not staple $(basename "$file")"
+  fi
+  if ! /usr/bin/xcrun stapler validate "$file"; then
+    fail "stapler validate failed for $(basename "$file")"
+  fi
+}
+
+sign_app() {
+  /usr/bin/plutil -lint "$here/entitlements.plist" >/dev/null
+  # Drop Finder metadata that codesign rejects, then replace the ad-hoc
+  # signature from tools/build-macos.sh.
+  /usr/bin/xattr -cr "$app"
+  if ! /usr/bin/codesign --force --options runtime --timestamp \
+    --keychain "$keychain" \
+    --entitlements "$here/entitlements.plist" \
+    --sign "$CODESIGN_IDENTITY" \
+    "$app"; then
+    fail "codesign failed for Swarm.app"
+  fi
+  assert_developer_id_signature "$app"
+
+  local notary_dir notary_zip
+  notary_dir=$(mktemp -d "${TMPDIR:-/tmp}/swarm-notary.XXXXXX")
+  scratch+=("$notary_dir")
+  notary_zip=$notary_dir/Swarm-notarize.zip
+  /usr/bin/ditto -c -k --keepParent "$app" "$notary_zip"
+  # The ticket covers the app inside the zip. Staple the bundle itself,
+  # then throw the upload zip away. The release zip is made afterwards.
+  if ! /usr/bin/xcrun notarytool submit "$notary_zip" \
+    --apple-id "$APPLE_ID" \
+    --password "@env:APPLE_APP_PASSWORD" \
+    --team-id "$APPLE_TEAM_ID" \
+    --wait \
+    --timeout 30m; then
+    fail "Notarization failed for Swarm.app"
+  fi
+  if ! /usr/bin/xcrun stapler staple "$app"; then
+    fail "stapler could not staple Swarm.app"
+  fi
+  if ! /usr/bin/xcrun stapler validate "$app"; then
+    fail "stapler validate failed for Swarm.app"
+  fi
+}
+
+# hdiutil -plist lists every partition. The one with a mount-point is the volume.
+attach_image() {
+  local image=$1 mode=$2 plist i mp dev
+  plist=$(mktemp "${TMPDIR:-/tmp}/swarm-attach.XXXXXX")
+  scratch+=("$plist")
+  if [[ "$mode" == readwrite ]]; then
+    /usr/bin/hdiutil attach -plist -readwrite -nobrowse "$image" > "$plist"
+  else
+    /usr/bin/hdiutil attach -plist -readonly -nobrowse "$image" > "$plist"
+  fi
+  mount=
+  device=
+  parent_device=
+  i=0
+  while [[ "$i" -lt 16 ]]; do
+    mp=$(/usr/libexec/PlistBuddy -c "Print :system-entities:$i:mount-point" "$plist" 2>/dev/null || true)
+    dev=$(/usr/libexec/PlistBuddy -c "Print :system-entities:$i:dev-entry" "$plist" 2>/dev/null || true)
+    if [[ -z "$mp" && -z "$dev" ]]; then
+      break
+    fi
+    if [[ -z "$parent_device" && -n "$dev" ]]; then
+      parent_device=$dev
+    fi
+    if [[ -n "$mp" ]]; then
+      mount=$mp
+      device=$dev
+    fi
+    i=$((i + 1))
+  done
+  if [[ -z "$device" || -z "$mount" ]]; then
+    echo "hdiutil attach plist:"
+    cat "$plist"
+    fail "Could not mount $image"
+  fi
+  mounted_device=$device
+}
+
+make_dmg() {
+  local stage rw app_kb size_kb
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/swarm-dmg.XXXXXX")
+  scratch+=("$stage")
+  rw=$stage/swarm-rw.dmg
+  app_kb=$(du -sk "$app" | awk '{ print $1 }')
+  size_kb=$((app_kb + app_kb / 2 + 65536))
+  /usr/bin/hdiutil create -size "${size_kb}k" -fs HFS+ -volname Swarm "$rw" >/dev/null
+  attach_image "$rw" readwrite
+  /usr/bin/ditto "$app" "$mount/Swarm.app"
+  ln -s /Applications "$mount/Applications"
+  sync
+  detach_mounted strict
+  rm -f "$dmg_path" "${dmg_path}.dmg"
+  /usr/bin/hdiutil convert "$rw" -format UDZO -ov -o "$dmg_path" >/dev/null
+  if [[ ! -f "$dmg_path" && -f "${dmg_path}.dmg" ]]; then
+    mv "${dmg_path}.dmg" "$dmg_path"
+  fi
+  if [[ ! -f "$dmg_path" ]]; then
+    fail "hdiutil did not create $dmg_path"
+  fi
+}
+
+assert_dmg_layout() {
+  local link
+  attach_image "$dmg_path" readonly
+  if [[ ! -d "$mount/Swarm.app" ]]; then
+    fail "DMG is missing Swarm.app"
+  fi
+  if [[ ! -L "$mount/Applications" ]]; then
+    fail "DMG is missing the Applications symlink"
+  fi
+  link=$(readlink "$mount/Applications")
+  if [[ "$link" != "/Applications" ]]; then
+    fail "Applications symlink points at ${link:-nothing}, expected /Applications"
+  fi
+  if [[ "$signing" -eq 1 ]]; then
+    assert_developer_id_signature "$mount/Swarm.app"
+    if ! /usr/bin/spctl -a -vvv -t execute "$mount/Swarm.app"; then
+      fail "spctl rejected Swarm.app"
+    fi
+  elif ! /usr/bin/codesign --verify --deep --strict --verbose=2 "$mount/Swarm.app"; then
+    fail "codesign --verify --deep --strict failed for the app inside the unsigned DMG"
+  fi
+  detach_mounted strict
+}
+
+assert_distribution_zip() {
+  local extract=$1
+  if [[ ! -d "$extract/Swarm.app" ]]; then
+    fail "Release zip is missing Swarm.app"
+  fi
+  if [[ "$signing" -eq 1 ]]; then
+    assert_developer_id_signature "$extract/Swarm.app"
+    if ! /usr/bin/xcrun stapler validate "$extract/Swarm.app"; then
+      fail "The app inside the release zip has no stapled notarization ticket"
+    fi
+  elif ! /usr/bin/codesign --verify --deep --strict --verbose=2 "$extract/Swarm.app"; then
+    fail "codesign --verify --deep --strict failed for the app inside the zip"
+  fi
+}
+
+mkdir -p "$root/dist"
+zip_path=$root/dist/Swarm-${arch}-apple-darwin.zip
+dmg_path=$root/dist/Swarm-${arch}-apple-darwin.dmg
+rm -f "$zip_path" "$dmg_path"
+
+if [[ "$signing" -eq 1 ]]; then
+  import_identity
+  sign_app
+fi
+
+/usr/bin/ditto -c -k --keepParent "$app" "$zip_path"
+extract=$(mktemp -d "${TMPDIR:-/tmp}/swarm-zip.XXXXXX")
+scratch+=("$extract")
+/usr/bin/ditto -x -k "$zip_path" "$extract"
+assert_distribution_zip "$extract"
+
+make_dmg
+
+if [[ "$signing" -eq 1 ]]; then
+  if ! /usr/bin/codesign --force --timestamp \
+    --keychain "$keychain" \
+    --sign "$CODESIGN_IDENTITY" \
+    "$dmg_path"; then
+    fail "codesign failed for the DMG"
+  fi
+  if ! /usr/bin/codesign --verify --deep --strict --verbose=2 "$dmg_path"; then
+    fail "codesign --verify --deep --strict failed for the DMG"
+  fi
+  # notarize() staples its argument. The DMG is the installer Gatekeeper
+  # assesses; the app was already stapled above.
+  notarize "$dmg_path"
+  spctl_out=$(/usr/bin/spctl -a -vvv -t install "$dmg_path" 2>&1) || {
+    printf '%s\n' "$spctl_out"
+    fail "spctl -a -vvv -t install rejected the DMG"
+  }
+  printf '%s\n' "$spctl_out"
+  grep -q 'accepted' <<< "$spctl_out" || fail "spctl did not accept the DMG"
+  grep -q 'Notarized' <<< "$spctl_out" || fail "spctl did not report the DMG as notarized"
+  unset APPLE_APP_PASSWORD APPLE_ID
+fi
+
+assert_dmg_layout
+
+if [[ "$signing" -eq 1 ]]; then
+  echo "Signed, notarized and stapled: $zip_path"
+  echo "Signed, notarized and stapled: $dmg_path"
+else
+  echo "Unsigned zip (signing secrets are not set): $zip_path"
+  echo "Unsigned DMG (signing secrets are not set): $dmg_path"
+fi
+
+finish

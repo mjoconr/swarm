@@ -1,5 +1,10 @@
 # Release builds. A v* tag publishes them; a manual run only builds
 # and uploads the workflow artifacts (and their provenance).
+#
+# macOS also produces a drag-install DMG. It is Developer ID signed,
+# notarized and stapled when every signing secret is set, and unsigned
+# (with a warning) when none of them are. A partial set fails the job.
+# The Windows installer is always unsigned. See docs/RELEASING.md.
 
 name: Release
 
@@ -82,6 +87,25 @@ jobs:
           mkdir -p dist
           cp target/release/swarm.exe dist/swarm.exe
 
+      # swarm.exe is linked with -static and crt-static. The installer
+      # ships that one file. Fail if a MinGW or MSVC runtime DLL appears.
+      - name: Reject unpacked runtime DLLs
+        run: |
+          set -euo pipefail
+          dlls=$(x86_64-w64-mingw32-objdump -p dist/swarm.exe | awk '/DLL Name:/ { print $3 }' | sort -u)
+          if [[ -z "$dlls" ]]; then
+            echo "::error::Could not read the DLL import table of dist/swarm.exe"
+            exit 1
+          fi
+          echo "swarm.exe imports:"
+          printf '%s\n' "$dlls"
+          bad=$(printf '%s\n' "$dlls" | grep -Ei '^(libgcc|libstdc\+\+|libwinpthread|libopus|opus\.dll|libssl|libcrypto|vcruntime|msvcp|concrt|vcomp|zlib|libpng)' || true)
+          if [[ -n "$bad" ]]; then
+            echo "::error::swarm.exe imports runtime DLLs that the Windows installer does not ship. Add them to packaging/windows/swarm.iss or restore static linking."
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/swarm.exe
@@ -113,25 +137,75 @@ jobs:
         run: brew install cmake nasm pkg-config opus
 
       - name: Build Swarm.app
+        id: app
         run: |
           set -euo pipefail
           app=$(tools/build-macos.sh)
-          mkdir -p dist
-          # ditto keeps the bundle layout a Mac can open.
-          ditto -c -k --keepParent "$app" "dist/Swarm-${{ matrix.arch }}-apple-darwin.zip"
+          if [[ ! -d "$app" ]]; then
+            echo "::error::tools/build-macos.sh did not print a Swarm.app path"
+            exit 1
+          fi
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+
+      # Secrets are passed through the environment and are never echoed.
+      # Absent secrets (forks, or this repo before they are set) build an
+      # unsigned DMG and succeed. packaging/macos/package.sh owns that gate.
+      - name: Package zip and DMG
+        shell: bash --noprofile --norc -eo pipefail {0}
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: packaging/macos/package.sh "${{ steps.app.outputs.app }}" "${{ matrix.arch }}"
+
+      - name: Delete temporary keychain
+        if: always()
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: packaging/macos/delete-keychain.sh
 
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/Swarm-${{ matrix.arch }}-apple-darwin.zip
+          subject-path: |
+            dist/Swarm-${{ matrix.arch }}-apple-darwin.zip
+            dist/Swarm-${{ matrix.arch }}-apple-darwin.dmg
 
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
-          path: dist/Swarm-${{ matrix.arch }}-apple-darwin.zip
+          path: |
+            dist/Swarm-${{ matrix.arch }}-apple-darwin.zip
+            dist/Swarm-${{ matrix.arch }}-apple-darwin.dmg
+
+  windows-installer:
+    name: Windows installer
+    needs: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64
+          path: packaging/windows/payload
+
+      - name: Build unsigned installer
+        shell: pwsh
+        run: ./packaging/windows/build-installer.ps1
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/Swarm-x86_64-windows-setup.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-setup
+          path: dist/Swarm-x86_64-windows-setup.exe
 
   publish:
     name: Publish GitHub Release
-    needs: [linux, windows, macos]
+    needs: [linux, windows, macos, windows-installer]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -166,5 +240,5 @@ jobs:
           set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" \
             --title "${GITHUB_REF_NAME}" \
-            --notes "Built with --locked. SHA256SUMS lists every file. Build provenance attestations are attached to this workflow run." \
+            --notes "Built with --locked. SHA256SUMS lists every file. Build provenance attestations are attached to this workflow run. macOS disk images (Swarm-x86_64-apple-darwin.dmg and Swarm-aarch64-apple-darwin.dmg) are Developer ID signed, notarized and stapled when the signing secrets are configured; otherwise they are unsigned and the build log says so. The zipped apps are signed the same way. Swarm-x86_64-windows-setup.exe is an unsigned Inno Setup installer." \
             dist/*
