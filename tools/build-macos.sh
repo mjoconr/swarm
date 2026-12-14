@@ -79,8 +79,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+if [[ ! -f assets/icon/macos/swarm.icns ]]; then
+  echo "Missing assets/icon/macos/swarm.icns. Run tools/generate-icons.py." >&2
+  exit 1
+fi
 install -m 755 "$binary" "$app/Contents/MacOS/swarm"
 install -m 644 LICENCE "$app/Contents/Resources/LICENCE"
+install -m 644 assets/icon/macos/swarm.icns "$app/Contents/Resources/swarm.icns"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -89,6 +94,8 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleDisplayName</key>
   <string>Swarm</string>
   <key>CFBundleExecutable</key>
+  <string>swarm</string>
+  <key>CFBundleIconFile</key>
   <string>swarm</string>
   <key>CFBundleIdentifier</key>
   <string>com.cwne88.swarm</string>
