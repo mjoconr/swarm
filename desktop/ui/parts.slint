@@ -9,7 +9,7 @@ import { Button, LineEdit, ListView, ScrollView, CheckBox, ComboBox, Palette, Pr
 // manual (help).
 export enum Pane { mine, peer, channel, request, peers, channels, transfers, settings, first-run, fatal, followed, words, unlock, locked, help }
 // A setting changed in Settings (see `set-setting`).
-export enum Setting { show-times, utc, show-joins, peer-order, theme, text-size, cancel-echo, suppress-noise, steady-level, lock-after, microphone, speaker, camera, video-size, call-details, notify }
+export enum Setting { show-times, utc, show-joins, peer-order, theme, text-size, cancel-echo, suppress-noise, steady-level, lock-after, microphone, speaker, camera, video-size, call-details, notify, updates, login }
 // A file offered: accepted, declined, or left for later.
 export enum Answer { yes, no, later }
 // Someone asking to be added: dismissed (they can ask again), or blocked.
@@ -134,7 +134,7 @@ export struct Detail { label: string, value: string }
 // relay for), and whether it receives connections only (this one's own).
 // answer-index: how its calls are answered here, of App's answer
 // choices (Answering.choices).
-export struct DeviceDetails { shown: bool, name: string, status: string, in-use: string, added: string, address: string, typed: string, key: string, this: bool, relay: bool, receive-only: bool, bandwidth-limit: string, receive-limit: string, linked: bool, calls: string, answer-index: int, control: bool, letter: string, ring: int, limit-index: int, receive-index: int }
+export struct DeviceDetails { shown: bool, name: string, status: string, in-use: string, added: string, address: string, typed: string, key: string, this: bool, relay: bool, receive-only: bool, bandwidth-limit: string, receive-limit: string, linked: bool, calls: string, answer-index: int, control: bool, unattended: bool, letter: string, ring: int, limit-index: int, receive-index: int }
 
 // Name colours, as roles: 0 you, 1 the other person in a one-to-one
 // chat, 2..11 group members in the order added, 12 anyone else; and for the
@@ -1338,6 +1338,8 @@ export struct PeerDetails {
     answer-index: int,
     timer-index: int,
     control: bool,
+    // Calls answered, and the screen shared and controlled, with nothing pressed here.
+    unattended: bool,
     files: string,
     receive: string,
     me: bool,
@@ -1392,6 +1394,19 @@ export struct SettingsShown {
     speaker-index: int,
     camera-index: int,
     zone-text: string,
+    // The passphrase is in this computer's keychain.
+    remembered: bool,
+    // Swarm starts when you log in.
+    login: bool,
+    // Newer releases install themselves. On unless turned off.
+    updates: bool,
+}
+
+// Screen Recording and Accessibility, on a Mac. Hidden elsewhere.
+export struct AccessShown {
+    applies: bool,
+    screen: bool,
+    control: bool,
 }
 
 // Whatever's asking for an answer: a call ringing, a file offered, a
@@ -1461,6 +1476,8 @@ export struct CallShown {
     controlling: string,
     control-state: Controlling,
     can-control: bool,
+    // A contact who can connect, see and control without asking, while the call is on.
+    trusted: string,
     remote-note: string,
     remote-pictured: bool,
     video-info: string,
@@ -1656,6 +1673,10 @@ export global App {
 
     // Settings.
     in property <SettingsShown> settings;
+    // Remember the passphrase, and start at login, are offered (not on a phone).
+    in property <bool> session-offered;
+    // Screen Recording and Accessibility, on a Mac.
+    in property <AccessShown> access;
     // The microphones and speakers to choose from (the system's own
     // first).
     in property <[string]> microphones;
@@ -1780,6 +1801,13 @@ export global App {
     callback scan(bool);
     callback scan-device();
     callback set-setting(Setting, int);
+    // Remember the passphrase, and start at login, as ticked before it's accepted.
+    callback prepare-session(bool, bool);
+    callback forget-passphrase();
+    callback set-unattended(bool);
+    // 0 Screen Recording, 1 Accessibility.
+    callback open-privacy(int);
+    callback recheck-privacy();
     callback first-run(string, string, string);
     callback restore-identity(string, string, string, string);
     callback unlock(string);
@@ -1847,6 +1875,8 @@ export component FirstRunCard inherits VerticalLayout {
     in property <string> suggested;
     // 0 the question, 1 a new user, 2 this device added.
     in-out property <int> step;
+    in-out property <bool> remember;
+    in-out property <bool> login;
     if step == 0: Panel {
         title: "Welcome to Swarm";
         VerticalLayout {
@@ -1882,31 +1912,35 @@ export component FirstRunCard inherits VerticalLayout {
             }
             if step == 1: Labelled { label: "Your name (optional)"; text <=> new-name; }
             if step == 2: Labelled { label: "This device's name (optional)"; text <=> new-name; }
-            Text { text: "Choose a passphrase. You'll type it each time Swarm starts, and everything Swarm keeps on this device is locked with it. Four or five random words, or a sentence of your own, will do."; wrap: word-wrap; color: Dim.text; }
+            Text { text: "Choose a passphrase. Swarm asks for it each time it starts, unless Remember on this computer is ticked. Everything Swarm keeps on this device is locked with it. Four or five random words, or a sentence of your own, will do."; wrap: word-wrap; color: Dim.text; }
             Text { text: "Passphrase"; color: Dim.text; font-size: 12px; }
             LineEdit { text <=> pass; input-type: password; init => { if (step == 1) { self.focus(); } } }
             Text { text: "The same again"; color: Dim.text; font-size: 12px; }
             LineEdit {
                 text <=> pass-again; input-type: password;
                 accepted => {
+                    App.prepare-session(remember, login);
                     if (step == 1) { App.first-run(new-name, pass, pass-again); }
                     else if (App.first-run-code != "" && !App.first-run-busy) { App.join-user(App.first-run-code, new-name, pass, pass-again); }
                 }
             }
             if suggested != "": Text { text: "Suggested: " + suggested + " (put in both fields: write it down somewhere, or choose your own)"; wrap: word-wrap; }
+            if App.session-offered: CheckBox { text: "Remember on this computer"; checked <=> remember; }
+            if App.session-offered: CheckBox { text: "Start Swarm when I log in"; checked <=> login; }
+            if App.session-offered: Text { text: "Remember keeps the passphrase in this computer's keychain, so Swarm opens once you've logged in. Leave both unticked on a computer other people can use."; wrap: word-wrap; color: Dim.text; font-size: 12px; }
             if App.first-run-busy: Text { text: "Asking your other device…"; wrap: word-wrap; color: Dim.text; }
             if App.first-run-error != "": Text { text: App.first-run-error; wrap: word-wrap; color: Roles.status(NoteKind.error); }
             HorizontalLayout {
                 alignment: start; spacing: 8px;
-                if step == 1: Button { text: "Create identity"; primary: true; enabled: pass != ""; clicked => { App.first-run(new-name, pass, pass-again); } }
-                if step == 2: Button { text: "Add this device"; primary: true; enabled: App.first-run-code != "" && pass != "" && !App.first-run-busy; clicked => { App.join-user(App.first-run-code, new-name, pass, pass-again); } }
+                if step == 1: Button { text: "Create identity"; primary: true; enabled: pass != ""; clicked => { App.prepare-session(remember, login); App.first-run(new-name, pass, pass-again); } }
+                if step == 2: Button { text: "Add this device"; primary: true; enabled: App.first-run-code != "" && pass != "" && !App.first-run-busy; clicked => { App.prepare-session(remember, login); App.join-user(App.first-run-code, new-name, pass, pass-again); } }
                 Button { text: "Suggest a passphrase"; clicked => { App.suggest-passphrase(); } }
                 Button { text: "Back"; enabled: !App.first-run-busy; clicked => { if (App.first-run-scanning) { App.scan(false); } step = 0; } }
             }
             if step == 2: Rectangle { height: 6px; }
             if step == 2: Text { text: "Or, with no other device to hand, type your 12 recovery words (the first four letters of each are enough), with the passphrase above:"; wrap: word-wrap; color: Dim.text; }
             if step == 2: LineEdit { text <=> restore-words; input-method-hints: Typing.exact; placeholder-text: "12 words"; }
-            if step == 2: HorizontalLayout { alignment: start; Button { text: "Bring it back"; enabled: restore-words != "" && pass != "" && !App.first-run-busy; clicked => { App.restore-identity(restore-words, new-name, pass, pass-again); } } }
+            if step == 2: HorizontalLayout { alignment: start; Button { text: "Bring it back"; enabled: restore-words != "" && pass != "" && !App.first-run-busy; clicked => { App.prepare-session(remember, login); App.restore-identity(restore-words, new-name, pass, pass-again); } } }
         }
     }
 }
@@ -1932,14 +1966,18 @@ export component UnlockCard inherits VerticalLayout {
     in-out property <string> pass-again;
     in-out property <string> pass-new-again;
     in-out property <string> restore-words;
+    in-out property <bool> remember;
+    in-out property <bool> login;
     Panel {
         title: "Unlock Swarm";
         VerticalLayout {
             spacing: 10px; alignment: start;
             Text { text: "Passphrase"; color: Dim.text; font-size: 12px; }
-            LineEdit { text <=> pass; input-type: password; accepted => { App.unlock(pass); } init => { self.focus(); } }
+            LineEdit { text <=> pass; input-type: password; accepted => { App.prepare-session(remember, login); App.unlock(pass); } init => { self.focus(); } }
+            if App.session-offered: CheckBox { text: "Remember on this computer"; checked <=> remember; }
+            if App.session-offered: CheckBox { text: "Start Swarm when I log in"; checked <=> login; }
             if App.first-run-error != "": Text { text: App.first-run-error; wrap: word-wrap; color: Roles.status(NoteKind.error); }
-            HorizontalLayout { alignment: start; Button { text: "Unlock"; primary: true; enabled: pass != ""; clicked => { App.unlock(pass); } } }
+            HorizontalLayout { alignment: start; Button { text: "Unlock"; primary: true; enabled: pass != ""; clicked => { App.prepare-session(remember, login); App.unlock(pass); } } }
             Rectangle { height: 6px; }
             Text { text: "Forgotten it? Type your 12 recovery words and choose a new passphrase:"; wrap: word-wrap; color: Dim.text; }
             LineEdit { text <=> restore-words; input-method-hints: Typing.exact; placeholder-text: "12 words"; }
@@ -1949,7 +1987,7 @@ export component UnlockCard inherits VerticalLayout {
             LineEdit { text <=> pass-new-again; input-type: password; }
             HorizontalLayout {
                 alignment: start; spacing: 8px;
-                Button { text: "Set the new passphrase"; enabled: restore-words != "" && pass-again != ""; clicked => { App.reset-passphrase(restore-words, pass-again, pass-new-again); } }
+                Button { text: "Set the new passphrase"; enabled: restore-words != "" && pass-again != ""; clicked => { App.prepare-session(remember, login); App.reset-passphrase(restore-words, pass-again, pass-new-again); } }
             }
         }
     }
@@ -2128,8 +2166,9 @@ export component ContactDetails inherits VerticalLayout {
     ChoiceLine { label: "Their calls"; label-width: root.label-width; model: Answering.choices; current: App.pd.answer-index; chosen(i) => { App.set-answer(i); root.done(); } }
     if !root.phone: DetailRow {
         label: "Auto allow control";
-        help: "Lets them see and use your screen as soon as they ask in a call: it's shared with them if it isn't already, with no Allow to press, so nobody need be at this end. For someone you trust to help when you can't see the screen. Take back control, or moving your own mouse, still works as ever.";
-        CheckBox { text: ""; checked: App.pd.control; toggled => { App.set-control(self.checked); root.done(); } }
+        help: "Lets them see and use your screen as soon as they ask in a call: it's shared with them if it isn't already, with no Allow to press. Help without asking also answers their calls, so nothing is pressed here at all. A bar stays on screen while they're connected, with End. Unticking that makes them ring and ask again, and turns this off too.";
+        CheckBox { text: ""; accessible-label: "Auto allow control"; checked: App.pd.control; toggled => { App.set-control(self.checked); root.done(); } }
+        CheckBox { text: "Help without asking"; accessible-label: "Always allow this contact to connect, view and control"; checked: App.pd.unattended; toggled => { App.set-unattended(self.checked); root.done(); } }
         Rectangle { horizontal-stretch: 1; }
     }
     DetailRow {
@@ -2229,6 +2268,12 @@ export component DevicePanel inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
     }
     if !App.dd.this: ChoiceLine { label: "Its calls"; label-width: root.label-width; model: Answering.choices; current: App.dd.answer-index; chosen(i) => { App.set-answer(i); root.done(); } }
+    if !App.dd.this && !Look.phone: DetailRow {
+        label: "Help without asking"; label-width: root.label-width;
+        help: "Answers its calls, and lets it see and use this computer as soon as it asks, with nothing to press here. A bar stays on screen while it's connected. Untick to make it ring and ask again.";
+        CheckBox { text: ""; accessible-label: "Always allow this device to connect, view and control"; checked: App.dd.unattended; toggled => { App.set-unattended(self.checked); root.done(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
     if !App.dd.this && !Look.phone: DetailRow {
         label: "Auto allow control"; label-width: root.label-width;
         help: "Lets it see and use your screen as soon as it asks in a call: it's shared if it isn't already, with no Allow to press, so nobody need be at this end. Take back control, or moving your own mouse, still works as ever.";
@@ -2331,6 +2376,34 @@ export component SettingsPage inherits VerticalLayout {
                 SettingRow {
                     label: "Call details"; help: "While a call's on, how long a round trip takes and what it's sending and receiving; in a video call, the pictures' size and coding, and how long each takes. Under the list on the left; on a phone, over the picture.";
                     CheckBox { text: "shown"; checked: App.settings.call-info; toggled => { App.set-setting(Setting.call-details, self.checked ? 1 : 0); } }
+                }
+                if App.session-offered: SettingRow {
+                    label: "Passphrase on this computer"; help: "Kept in this computer's keychain, so Swarm opens once you've logged in. Forget takes it out. Tick Remember on the unlock screen to put it back.";
+                    if App.settings.remembered: Button { text: "Forget"; clicked => { App.forget-passphrase(); root.done(); } }
+                    if !App.settings.remembered: Text { text: "not remembered"; vertical-alignment: center; color: Dim.text; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if App.session-offered: SettingRow {
+                    label: "Start at login"; help: "Opens Swarm when you log in to this computer. Quitting still quits it, until the next login.";
+                    CheckBox { text: "on"; checked: App.settings.login; toggled => { App.set-setting(Setting.login, self.checked ? 1 : 0); } }
+                }
+                if App.session-offered: SettingRow {
+                    label: "Updates"; help: "Looks for a newer Swarm from this computer's own releases, checks the download, and installs it the next time Swarm starts. Nothing to click. Off, and it stays as it is. If GitHub can't be reached, Swarm carries on.";
+                    CheckBox { text: "installed automatically"; checked: App.settings.updates; toggled => { App.set-setting(Setting.updates, self.checked ? 1 : 0); } }
+                }
+                if App.access.applies: SettingRow {
+                    label: "Screen Recording"; help: "macOS asks this once. Without it, Swarm can't share the screen. Open Settings, turn Swarm on, then Check again. You may have to quit Swarm and open it once after turning it on.";
+                    Text { text: App.access.screen ? "allowed" : "not allowed yet"; vertical-alignment: center; color: App.access.screen ? Palette.foreground : Roles.status(NoteKind.warning); }
+                    Button { text: "Open Settings"; clicked => { App.open-privacy(0); root.done(); } }
+                    Button { text: "Check again"; clicked => { App.recheck-privacy(); root.done(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if App.access.applies: SettingRow {
+                    label: "Accessibility"; help: "macOS asks this once, so a trusted contact can use the mouse and keyboard. Open Settings, turn Swarm on, then Check again.";
+                    Text { text: App.access.control ? "allowed" : "not allowed yet"; vertical-alignment: center; color: App.access.control ? Palette.foreground : Roles.status(NoteKind.warning); }
+                    Button { text: "Open Settings"; clicked => { App.open-privacy(1); root.done(); } }
+                    Button { text: "Check again"; clicked => { App.recheck-privacy(); root.done(); } }
+                    Rectangle { horizontal-stretch: 1; }
                 }
             }
         }

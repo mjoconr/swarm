@@ -178,3 +178,43 @@ unsigned.
 
 The Windows installer does not use a certificate. It is always unsigned.
 SmartScreen can warn, the same way it does for `swarm.exe`.
+`/CURRENTUSER` installs it under the user's own folder
+(`AppData\Local\Programs\Swarm`) so a later silent update does not ask
+for an administrator password. Without that, an update of a Program
+Files install can show the Windows consent prompt.
+
+## Update signatures
+
+The desktop app installs a newer release by itself. It only accepts a
+file from `mjoconr/swarm`, and it checks the file against `SHA256SUMS`
+over HTTPS. Once a public key is built in, it also requires
+`SHA256SUMS.minisig`, a minisign signature of that list. A draft or a
+pre-release is ignored. A tag build stamps `SWARM_RELEASE_VERSION` from
+the tag, so the binary knows which release it is even when
+`Cargo.toml` still says an older patch.
+
+The secret is `SWARM_MINISIGN_SECRET`. It is the whole secret-key file
+from minisign, generated with no password so the workflow can sign
+without a prompt. The matching public key is committed as
+`packaging/update/minisign.pub`. Until that file is a real key, the
+workflow publishes the hash list only, and the app checks the hash
+only. Set the secret and commit the public key before the first release
+that should require a signature. That release has to be signed: the
+binary that contains the public key is what checks the next one.
+
+Install minisign, then, outside this repository:
+
+```
+minisign -G -W -p /path/to/minisign.pub -s "$HOME/swarm-update.key"
+chmod 600 "$HOME/swarm-update.key" /path/to/minisign.pub
+cp /path/to/minisign.pub packaging/update/minisign.pub
+gh secret set SWARM_MINISIGN_SECRET -R mjoconr/swarm < "$HOME/swarm-update.key"
+```
+
+`-W` leaves the secret key without a password. The GitHub secret is
+what protects it. Commit `packaging/update/minisign.pub` only. Do not
+commit `swarm-update.key`. Delete your copy once the secret is stored.
+
+The workflow checks that the signature it just made verifies with the
+committed public key. A secret that doesn't match that file fails the
+release. A pull request never receives the secret.

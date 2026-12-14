@@ -1,0 +1,794 @@
+//! Updates from this fork's GitHub releases (`mjoconr/swarm`), never
+//! from upstream. A check that can't reach GitHub changes nothing.
+//! Drafts and pre-releases are ignored.
+//!
+//! The download is checked against `SHA256SUMS` over HTTPS. When
+//! `packaging/update/minisign.pub` holds a real public key, the release
+//! must also carry `SHA256SUMS.minisig` and that signature must verify.
+//! Until then the hash is the check, and the release workflow says so.
+//!
+//! Installing is quiet. A newer build is downloaded and kept aside, then
+//! put in place the next time Swarm starts or quits, and Swarm is opened
+//! again. Nothing asks for a click. Settings can turn the whole thing off.
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+/// This build's version, `major.minor.patch`. A tag build stamps the tag
+/// (`SWARM_RELEASE_VERSION`); any other build uses the package version.
+pub const FULL_VERSION: &str = env!("SWARM_VERSION");
+
+/// The only repository updates are taken from.
+pub const REPO: &str = "mjoconr/swarm";
+
+const LATEST: &str = "https://api.github.com/repos/mjoconr/swarm/releases/latest";
+const PUBLIC_KEY: &str = include_str!("../../packaging/update/minisign.pub");
+/// A release asset larger than this is refused.
+const MAX_BYTES: usize = 200 * 1024 * 1024;
+
+const UPDATES: &str = "updates";
+
+/// Whether updates are installed. On unless turned off.
+pub fn enabled(settings: &Path) -> bool {
+    swarm_core::settings::get(settings, UPDATES).as_deref() != Some("no")
+}
+
+pub fn set_enabled(settings: &Path, on: bool) -> std::io::Result<()> {
+    swarm_core::settings::set(settings, UPDATES, if on { "yes" } else { "no" })
+}
+
+/// Drops a download that was waiting to be installed.
+pub fn discard_pending() {
+    let _ = std::fs::remove_file(pending_path());
+}
+
+/// `tag` (a release's `v1.2.3`, or `1.2.3`) is newer than `current`.
+/// Anything that isn't three numbers isn't newer.
+pub fn newer(current: &str, tag: &str) -> bool {
+    match (parse_version(current), parse_version(tag)) {
+        (Some(a), Some(b)) => b > a,
+        _ => false,
+    }
+}
+
+fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let text = text.trim().trim_start_matches('v');
+    let (numbers, _) = text.split_once('-').unwrap_or((text, ""));
+    let mut parts = numbers.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Which file on the release this program replaces itself with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Payload {
+    MacZip,
+    WindowsSetup,
+    Linux,
+    LinuxHeadless,
+}
+
+impl Payload {
+    pub fn for_target(os: &str, arch: &str, headless: bool) -> Option<Payload> {
+        match (os, arch, headless) {
+            ("macos", "aarch64" | "x86_64", _) => Some(Payload::MacZip),
+            ("windows", "x86_64", _) => Some(Payload::WindowsSetup),
+            ("linux", "x86_64", true) => Some(Payload::LinuxHeadless),
+            ("linux", "x86_64", false) => Some(Payload::Linux),
+            _ => None,
+        }
+    }
+
+    pub fn asset(self, arch: &str) -> &'static str {
+        match self {
+            Payload::MacZip if arch == "aarch64" => "Swarm-aarch64-apple-darwin.zip",
+            Payload::MacZip => "Swarm-x86_64-apple-darwin.zip",
+            Payload::WindowsSetup => "Swarm-x86_64-windows-setup.exe",
+            Payload::Linux => "swarm",
+            Payload::LinuxHeadless => "swarm-headless",
+        }
+    }
+}
+
+pub fn this_payload() -> Option<Payload> {
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        ""
+    };
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else if cfg!(target_arch = "x86_64") { "x86_64" } else { "" };
+    let headless = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n == "swarm-headless")).unwrap_or(false);
+    Payload::for_target(os, arch, headless)
+}
+
+/// A dev build (`target/` in the path) is never replaced.
+pub fn installable(exe: &Path) -> bool {
+    if std::env::var_os("SWARM_NO_UPDATE").is_some() {
+        return false;
+    }
+    let text = exe.to_string_lossy();
+    !text.contains("/target/") && !text.contains("\\target\\")
+}
+
+/// Something fetched. Tests hand back bytes; the app uses HTTPS.
+pub trait Get {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String>;
+}
+
+/// HTTPS, with redirects only onto GitHub's own hosts.
+pub struct Https;
+
+impl Get for Https {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let mut url = url.to_string();
+        for _ in 0..5 {
+            if !allowed_url(&url) {
+                return Err("refusing a download that isn't from mjoconr/swarm".into());
+            }
+            let response = agent
+                .get(&url)
+                .set("User-Agent", &format!("swarm/{FULL_VERSION} ({REPO})"))
+                .set("Accept", "application/vnd.github+json")
+                .call()
+                .map_err(|e| match e {
+                    ureq::Error::Status(code, _) => format!("GitHub answered {code}"),
+                    ureq::Error::Transport(_) => "GitHub couldn't be reached".into(),
+                })?;
+            let status = response.status();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let location = response.header("location").ok_or_else(|| "GitHub redirected without saying where".to_string())?;
+                url = resolve_redirect(&url, location)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("GitHub answered {status}"));
+            }
+            let mut bytes = Vec::new();
+            response.into_reader().take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_BYTES {
+                return Err("the download is larger than 200 MB".into());
+            }
+            return Ok(bytes);
+        }
+        Err("GitHub redirected too many times".into())
+    }
+}
+
+/// `url` is this fork's API or a release file, or GitHub's own storage
+/// for a release file. Nothing else.
+pub fn allowed_url(url: &str) -> bool {
+    allowed_url_parts(url)
+}
+
+fn allowed_url_parts(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    if rest.contains('@') || rest.chars().any(|c| c.is_control() || c == ' ') {
+        return false;
+    }
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if host.contains(':') {
+        return false;
+    }
+    match host {
+        "api.github.com" => path.starts_with("repos/mjoconr/swarm/"),
+        "github.com" => path.starts_with("mjoconr/swarm/releases/download/"),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" | "github-releases.githubusercontent.com" => !path.is_empty(),
+        _ => false,
+    }
+}
+
+fn resolve_redirect(from: &str, location: &str) -> Result<String, String> {
+    if location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    if let Some(path) = location.strip_prefix('/') {
+        let host = from.strip_prefix("https://").and_then(|r| r.split_once('/').map(|(h, _)| h)).ok_or_else(|| "bad redirect".to_string())?;
+        return Ok(format!("https://{host}/{path}"));
+    }
+    Err("GitHub redirected to a relative address".into())
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// A newer release, and the file this program would install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub version: String,
+    pub asset: String,
+    pub asset_url: String,
+    pub sums_url: String,
+    pub signature_url: Option<String>,
+}
+
+/// What a check found. Unreachable is not a failure of the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Check {
+    Current,
+    Unreachable(String),
+    Offer(Offer),
+    Unsupported,
+}
+
+/// Looks at the latest release. A draft or a pre-release is ignored,
+/// as is a version that isn't newer.
+pub fn check(get: &impl Get, current: &str, payload: Option<Payload>, arch: &str) -> Check {
+    let body = match get.get(LATEST) {
+        Ok(body) => body,
+        Err(e) => return Check::Unreachable(e),
+    };
+    let release: Release = match serde_json::from_slice(&body) {
+        Ok(release) => release,
+        Err(e) => return Check::Unreachable(format!("GitHub's answer wasn't a release: {e}")),
+    };
+    if release.draft || release.prerelease || !newer(current, &release.tag_name) {
+        return Check::Current;
+    }
+    let Some(payload) = payload else { return Check::Unsupported };
+    let name = payload.asset(arch);
+    let Some(asset) = release.assets.iter().find(|a| a.name == name) else {
+        return Check::Unreachable(format!("the release has no {name}"));
+    };
+    let Some(sums) = release.assets.iter().find(|a| a.name == "SHA256SUMS") else {
+        return Check::Unreachable("the release has no SHA256SUMS".into());
+    };
+    if !allowed_url(&asset.browser_download_url) || !allowed_url(&sums.browser_download_url) {
+        return Check::Unreachable("the release pointed somewhere other than mjoconr/swarm".into());
+    }
+    let signature = release.assets.iter().find(|a| a.name == "SHA256SUMS.minisig").filter(|a| allowed_url(&a.browser_download_url));
+    Check::Offer(Offer {
+        version: release.tag_name.trim_start_matches('v').to_string(),
+        asset: name.to_string(),
+        asset_url: asset.browser_download_url.clone(),
+        sums_url: sums.browser_download_url.clone(),
+        signature_url: signature.map(|a| a.browser_download_url.clone()),
+    })
+}
+
+/// The hex hash `sums` gives `name`, if the line is well formed.
+pub fn hash_of<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
+    for line in sums.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (hash, file) = line.split_once(|c: char| c.is_whitespace())?;
+        let file = file.trim().trim_start_matches('*');
+        if file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex(&hasher.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// Whether the shipped public key can check a signature. A placeholder
+/// file cannot, and updates then rely on the hash alone.
+pub fn signature_configured() -> bool {
+    signing_key(PUBLIC_KEY).is_some()
+}
+
+fn signing_key(text: &str) -> Option<minisign_verify::PublicKey> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("untrusted comment:"))?;
+    minisign_verify::PublicKey::from_base64(line).ok()
+}
+
+/// Checks `signature` (a `.minisig` file) over `message`.
+pub fn verify_signature(message: &[u8], signature: &str, public_key: &str) -> Result<(), String> {
+    let key = signing_key(public_key).ok_or_else(|| "no update signing key is built in".to_string())?;
+    let signature = minisign_verify::Signature::decode(signature).map_err(|e| format!("the signature couldn't be read: {e}"))?;
+    key.verify(message, &signature, false).map_err(|e| format!("the signature doesn't match: {e}"))
+}
+
+/// Downloads `offer` and checks it. The bytes are the asset.
+pub fn download_verified(get: &impl Get, offer: &Offer) -> Result<Vec<u8>, String> {
+    let sums = get.get(&offer.sums_url)?;
+    let sums_text = String::from_utf8(sums.clone()).map_err(|_| "SHA256SUMS isn't text".to_string())?;
+    let expected = hash_of(&sums_text, &offer.asset).ok_or_else(|| format!("SHA256SUMS has no line for {}", offer.asset))?;
+    if signature_configured() {
+        let signature = offer.signature_url.as_deref().ok_or_else(|| "the release isn't signed".to_string())?;
+        let signature = get.get(signature)?;
+        let signature = String::from_utf8(signature).map_err(|_| "the signature isn't text".to_string())?;
+        verify_signature(&sums, &signature, PUBLIC_KEY)?;
+    }
+    let bytes = get.get(&offer.asset_url)?;
+    let got = sha256(&bytes);
+    if !got.eq_ignore_ascii_case(expected) {
+        return Err("the download doesn't match SHA256SUMS".into());
+    }
+    Ok(bytes)
+}
+
+/// A staged update waiting to be installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub version: String,
+    pub kind: &'static str,
+    pub payload: PathBuf,
+}
+
+fn updates_dir() -> PathBuf {
+    crate::data_dir().join("updates")
+}
+
+fn pending_path() -> PathBuf {
+    updates_dir().join("pending")
+}
+
+pub fn read_pending(path: &Path) -> Option<Pending> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let version = lines.next()?.trim().to_string();
+    let kind = lines.next()?.trim();
+    let payload = PathBuf::from(lines.next()?.trim());
+    if version.is_empty() || !payload.is_file() && !payload.is_dir() {
+        return None;
+    }
+    let kind = match kind {
+        "mac" => "mac",
+        "windows" => "windows",
+        "linux" => "linux",
+        _ => return None,
+    };
+    Some(Pending { version, kind, payload })
+}
+
+fn write_pending(pending: &Pending) -> Result<(), String> {
+    let path = pending_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = format!("{}\n{}\n{}\n", pending.version, pending.kind, pending.payload.display());
+    std::fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+/// Unzips `bytes` into `dest`, refusing any entry that would leave it.
+pub fn unzip(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("the zip couldn't be read: {e}"))?;
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        let Some(out) = safe_join(dest, &name) else {
+            return Err("the zip contains a path that leaves its folder".into());
+        };
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for part in Path::new(name).components() {
+        match part {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The `.app` this program is running from, if it is one.
+pub fn app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    if macos.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let app = contents.parent()?;
+    if app.extension()? != "app" {
+        return None;
+    }
+    Some(app.to_path_buf())
+}
+
+/// Checks, and if there's a newer signed-or-hashed release, keeps it
+/// aside. `Ok(None)` is current, or GitHub couldn't be reached. `Ok(Some)`
+/// is a line to show. A download that doesn't check is `Err`.
+/// `stage` against GitHub.
+pub fn stage_default() -> Result<Option<String>, String> {
+    stage(&Https)
+}
+
+pub fn stage(get: &impl Get) -> Result<Option<String>, String> {
+    let settings = crate::paths().settings();
+    if !enabled(&settings) {
+        return Ok(None);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !installable(&exe) {
+        return Ok(None);
+    }
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+    match check(get, FULL_VERSION, this_payload(), arch) {
+        Check::Current | Check::Unsupported => Ok(None),
+        Check::Unreachable(why) => {
+            eprintln!("update: {why}");
+            Ok(None)
+        }
+        Check::Offer(offer) => {
+            let bytes = download_verified(get, &offer)?;
+            let dir = updates_dir().join(&offer.version);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let (kind, payload) = match this_payload() {
+                Some(Payload::MacZip) => {
+                    unzip(&bytes, &dir)?;
+                    let app = dir.join("Swarm.app");
+                    if !app.join("Contents/MacOS/swarm").is_file() {
+                        return Err("the zip has no Swarm.app".into());
+                    }
+                    ("mac", app)
+                }
+                Some(Payload::WindowsSetup) => {
+                    let setup = dir.join("Swarm-x86_64-windows-setup.exe");
+                    std::fs::write(&setup, &bytes).map_err(|e| e.to_string())?;
+                    ("windows", setup)
+                }
+                Some(Payload::Linux | Payload::LinuxHeadless) => {
+                    let name = this_payload().unwrap().asset(arch);
+                    let bin = dir.join(name);
+                    std::fs::write(&bin, &bytes).map_err(|e| e.to_string())?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+                    }
+                    ("linux", bin)
+                }
+                None => return Ok(None),
+            };
+            write_pending(&Pending { version: offer.version.clone(), kind, payload })?;
+            Ok(Some(format!("Swarm {} is downloaded. It will install itself the next time it starts, with nothing to click.", offer.version)))
+        }
+    }
+}
+
+/// Called when the program starts, and when it quits. If a staged update
+/// is newer than this build, a helper waits for this process to end,
+/// installs it, and opens Swarm again. This process then exits.
+pub fn install_staged_and_relaunch() {
+    if std::env::var_os("SWARM_NO_UPDATE").is_some() {
+        return;
+    }
+    let settings = crate::paths().settings();
+    if !enabled(&settings) {
+        let _ = std::fs::remove_file(pending_path());
+        return;
+    }
+    let Some(pending) = read_pending(&pending_path()) else { return };
+    if !newer(FULL_VERSION, &pending.version) {
+        let _ = std::fs::remove_file(pending_path());
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    if !installable(&exe) {
+        return;
+    }
+    if spawn_helper(&pending, &exe, std::process::id()).is_ok() {
+        std::process::exit(0);
+    }
+}
+
+fn spawn_helper(pending: &Pending, exe: &Path, pid: u32) -> Result<(), String> {
+    let script = helper_script(pending, exe, pid, &pending_path())?;
+    let path = updates_dir().join(if cfg!(windows) { "install-update.ps1" } else { "install-update.sh" });
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, &script).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("powershell");
+        command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&path);
+        command
+    } else {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg(&path);
+        command
+    };
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    command.spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
+    Ok(())
+}
+
+/// The helper's script. It waits until `pid` has exited, then installs.
+pub fn helper_script(pending: &Pending, exe: &Path, pid: u32, marker: &Path) -> Result<String, String> {
+    match pending.kind {
+        "mac" => {
+            let bundle = app_bundle(exe).ok_or_else(|| "this isn't a Swarm.app, so it can't replace itself".to_string())?;
+            Ok(format!(
+                "#!/bin/sh\nset -eu\npid={pid}\nstaged={}\nbundle={}\nmarker={}\nwhile kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\nold=\"$bundle.previous\"\nrm -rf \"$old\"\nif [ -d \"$bundle\" ]; then mv \"$bundle\" \"$old\"; fi\nif /usr/bin/ditto \"$staged\" \"$bundle\" && /usr/bin/codesign --verify --deep --strict \"$bundle\"; then\n  rm -rf \"$old\"\n  rm -f \"$marker\"\n  /usr/bin/open \"$bundle\"\nelse\n  rm -rf \"$bundle\"\n  if [ -d \"$old\" ]; then mv \"$old\" \"$bundle\"; fi\n  /usr/bin/open \"$bundle\" || true\nfi\n",
+                shell(&pending.payload),
+                shell(&bundle),
+                shell(marker),
+            ))
+        }
+        "windows" => {
+            let per_user = !exe.to_string_lossy().to_ascii_lowercase().contains("program files");
+            let current_user = if per_user { "\n$args += '/CURRENTUSER'" } else { "" };
+            Ok(format!(
+                "$parent = {pid}\n$setup = {}\n$exe = {}\n$marker = {}\nwhile (Get-Process -Id $parent -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}\n$args = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS'){current_user}\n$proc = Start-Process -FilePath $setup -ArgumentList $args -Wait -PassThru\nif ($proc.ExitCode -eq 0) {{ Remove-Item -Force $marker -ErrorAction SilentlyContinue }}\nif (Test-Path $exe) {{ Start-Process $exe }}\n",
+                ps(&pending.payload),
+                ps(exe),
+                ps(marker),
+            ))
+        }
+        "linux" => Ok(format!(
+            "#!/bin/sh\nset -eu\npid={pid}\nsrc={}\ndst={}\nmarker={}\nwhile kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\ncp \"$src\" \"$dst\"\nchmod 755 \"$dst\"\nrm -f \"$marker\"\ncase $(basename \"$dst\") in swarm-headless) ;; *) \"$dst\" >/dev/null 2>&1 & ;; esac\n",
+            shell(&pending.payload),
+            shell(exe),
+            shell(marker),
+        )),
+        _ => Err("the staged update isn't for this system".into()),
+    }
+}
+
+fn shell(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+fn ps(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "''"))
+}
+
+/// `swarm update`. With `check_only`, says whether a newer release
+/// exists and doesn't download it.
+pub fn run_cli(check_only: bool) -> Result<(), String> {
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+    let payload = this_payload();
+    match check(&Https, FULL_VERSION, payload, arch) {
+        Check::Unreachable(why) => Err(why),
+        Check::Unsupported => Err("there's no published build for this computer".into()),
+        Check::Current => {
+            println!("Swarm {FULL_VERSION} is the newest published release");
+            Ok(())
+        }
+        Check::Offer(offer) if check_only => {
+            println!("Swarm {} is published (this is {FULL_VERSION})", offer.version);
+            Ok(())
+        }
+        Check::Offer(_) => match stage(&Https)? {
+            Some(text) => {
+                println!("{text}");
+                let headless = matches!(payload, Some(Payload::LinuxHeadless));
+                if headless {
+                    println!("Restart Swarm to use it. A service is `systemctl restart swarm`, or the name it was given.");
+                    Ok(())
+                } else {
+                    install_staged_and_relaunch();
+                    println!("Couldn't switch to it from here. It will install the next time Swarm starts.");
+                    Ok(())
+                }
+            }
+            None => Ok(()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct MapGet(HashMap<String, Result<Vec<u8>, String>>);
+
+    impl Get for MapGet {
+        fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+            self.0.get(url).cloned().unwrap_or_else(|| Err("no such url".into()))
+        }
+    }
+
+    fn release_json(tag: &str, draft: bool, prerelease: bool, assets: &[(&str, &str)]) -> Vec<u8> {
+        let assets: Vec<String> = assets.iter().map(|(name, url)| format!(r#"{{"name":"{name}","browser_download_url":"{url}"}}"#)).collect();
+        format!(r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{prerelease},"assets":[{}]}}"#, assets.join(",")).into_bytes()
+    }
+
+    #[test]
+    fn only_a_newer_stable_release_of_this_fork_is_offered() {
+        let sums = "https://github.com/mjoconr/swarm/releases/download/v4.0.5/SHA256SUMS";
+        let zip = "https://github.com/mjoconr/swarm/releases/download/v4.0.5/Swarm-aarch64-apple-darwin.zip";
+        let body = release_json("v4.0.5", false, false, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.zip", zip)]);
+        let get = MapGet(HashMap::from([(LATEST.to_string(), Ok(body))]));
+        match check(&get, "4.0.4", Some(Payload::MacZip), "aarch64") {
+            Check::Offer(offer) => {
+                assert_eq!(offer.version, "4.0.5");
+                assert_eq!(offer.asset, "Swarm-aarch64-apple-darwin.zip");
+            }
+            other => panic!("expected an offer, got {other:?}"),
+        }
+        assert!(matches!(check(&get, "4.0.5", Some(Payload::MacZip), "aarch64"), Check::Current));
+        assert!(matches!(check(&get, "4.0.6", Some(Payload::MacZip), "aarch64"), Check::Current));
+        let pre = release_json("v9.0.0", false, true, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.zip", zip)]);
+        let get = MapGet(HashMap::from([(LATEST.to_string(), Ok(pre))]));
+        assert!(matches!(check(&get, "4.0.4", Some(Payload::MacZip), "aarch64"), Check::Current), "a pre-release is ignored");
+        let draft = release_json("v9.0.0", true, false, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.zip", zip)]);
+        let get = MapGet(HashMap::from([(LATEST.to_string(), Ok(draft))]));
+        assert!(matches!(check(&get, "4.0.4", Some(Payload::MacZip), "aarch64"), Check::Current));
+        let elsewhere = release_json("v9.0.0", false, false, &[("SHA256SUMS", "https://evil.example/SHA256SUMS"), ("Swarm-aarch64-apple-darwin.zip", zip)]);
+        let get = MapGet(HashMap::from([(LATEST.to_string(), Ok(elsewhere))]));
+        assert!(matches!(check(&get, "4.0.4", Some(Payload::MacZip), "aarch64"), Check::Unreachable(_)));
+        let get = MapGet(HashMap::from([(LATEST.to_string(), Err("GitHub couldn't be reached".into()))]));
+        assert!(matches!(check(&get, "4.0.4", Some(Payload::MacZip), "aarch64"), Check::Unreachable(_)));
+    }
+
+    #[test]
+    fn the_hash_line_is_read_and_a_bad_download_is_refused() {
+        let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Swarm-x86_64-apple-darwin.zip\n";
+        assert_eq!(hash_of(sums, "Swarm-x86_64-apple-darwin.zip").unwrap().len(), 64);
+        assert!(hash_of(sums, "other").is_none());
+        let bytes = b"hello";
+        let hash = sha256(bytes);
+        let sums = format!("{hash}  swarm\n");
+        assert_eq!(hash_of(&sums, "swarm"), Some(hash.as_str()));
+        let offer = Offer {
+            version: "4.0.5".into(),
+            asset: "swarm".into(),
+            asset_url: "https://github.com/mjoconr/swarm/releases/download/v4.0.5/swarm".into(),
+            sums_url: "https://github.com/mjoconr/swarm/releases/download/v4.0.5/SHA256SUMS".into(),
+            signature_url: None,
+        };
+        let good = MapGet(HashMap::from([(offer.sums_url.clone(), Ok(sums.clone().into_bytes())), (offer.asset_url.clone(), Ok(b"hello".to_vec()))]));
+        if !signature_configured() {
+            assert_eq!(download_verified(&good, &offer).unwrap(), b"hello");
+        }
+        let bad = MapGet(HashMap::from([(offer.sums_url.clone(), Ok(sums.into_bytes())), (offer.asset_url.clone(), Ok(b"tampered".to_vec()))]));
+        if !signature_configured() {
+            let err = match download_verified(&bad, &offer) {
+                Err(err) => err,
+                Ok(_) => panic!("a download that doesn't match the hash must be refused"),
+            };
+            assert!(err.contains("doesn't match"));
+        }
+    }
+
+    #[test]
+    fn a_minisign_signature_over_the_hash_list_is_checked() {
+        let message = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  swarm\n";
+        let minisign::KeyPair { pk, sk } = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let signature = minisign::sign(Some(&pk), &sk, std::io::Cursor::new(message), None, None).unwrap();
+        let public_key = pk.to_box().unwrap().into_string();
+        verify_signature(message, &signature.to_string(), &public_key).unwrap();
+        let err = match verify_signature(b"not the file", &signature.to_string(), &public_key) {
+            Err(err) => err,
+            Ok(()) => panic!("a different file must not verify"),
+        };
+        assert!(err.contains("doesn't match"), "{err}");
+    }
+
+    #[test]
+    fn a_zip_cannot_write_outside_its_folder() {
+        let dir = std::env::temp_dir().join(format!("swarm-unzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("Swarm.app/Contents/MacOS/swarm", options).unwrap();
+            zip.write_all(b"bin").unwrap();
+            zip.start_file("../outside", options).unwrap();
+            zip.write_all(b"nope").unwrap();
+            zip.finish().unwrap();
+        }
+        let err = unzip(cursor.get_ref(), &dir).unwrap_err();
+        assert!(err.contains("leaves its folder"), "{err}");
+        assert!(!dir.join("outside").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_urls_stay_on_this_forks_hosts() {
+        assert!(allowed_url("https://api.github.com/repos/mjoconr/swarm/releases/latest"));
+        assert!(allowed_url("https://github.com/mjoconr/swarm/releases/download/v4.0.5/SHA256SUMS"));
+        assert!(allowed_url("https://objects.githubusercontent.com/abc"));
+        assert!(allowed_url("https://release-assets.githubusercontent.com/abc"));
+        assert!(!allowed_url("https://github.com/CWNE88/swarm/releases/download/v4.0.5/swarm"));
+        assert!(!allowed_url("https://evil.example/swarm"));
+        assert!(!allowed_url("http://github.com/mjoconr/swarm/releases/download/v4.0.5/swarm"));
+        assert!(!allowed_url("https://user@github.com/mjoconr/swarm/releases/download/v1/swarm"));
+    }
+
+    #[test]
+    fn the_helper_waits_and_checks_the_new_app() {
+        let pending = Pending { version: "4.0.5".into(), kind: "mac", payload: PathBuf::from("/tmp/stage/Swarm.app") };
+        let exe = Path::new("/Applications/Swarm.app/Contents/MacOS/swarm");
+        let script = helper_script(&pending, exe, 42, Path::new("/var/lib/swarm/updates/pending")).unwrap();
+        assert!(script.contains("while kill -0"));
+        assert!(script.contains("/usr/bin/ditto"));
+        assert!(script.contains("codesign --verify --deep --strict"));
+        assert!(script.contains("/Applications/Swarm.app"));
+        let linux = Pending { version: "4.0.5".into(), kind: "linux", payload: PathBuf::from("/tmp/swarm.new") };
+        let script = helper_script(&linux, Path::new("/usr/local/bin/swarm-headless"), 7, Path::new("/tmp/pending")).unwrap();
+        assert!(script.contains("swarm-headless"));
+        assert!(script.contains("cp "));
+        let windows = Pending { version: "4.0.5".into(), kind: "windows", payload: PathBuf::from(r"C:\Users\a\setup.exe") };
+        let script = helper_script(&windows, Path::new(r"C:\Program Files\Swarm\swarm.exe"), 9, Path::new(r"C:\pending")).unwrap();
+        assert!(script.contains("/VERYSILENT"));
+        assert!(script.contains("/SUPPRESSMSGBOXES"));
+        assert!(!script.contains("/CURRENTUSER"), "Program Files keeps the admin install");
+        let script = helper_script(&windows, Path::new(r"C:\Users\a\AppData\Local\Programs\Swarm\swarm.exe"), 9, Path::new(r"C:\pending")).unwrap();
+        assert!(script.contains("/CURRENTUSER"));
+        assert_eq!(Payload::for_target("macos", "aarch64", false).unwrap().asset("aarch64"), "Swarm-aarch64-apple-darwin.zip");
+        assert_eq!(Payload::for_target("linux", "x86_64", true).unwrap().asset("x86_64"), "swarm-headless");
+        assert!(Payload::for_target("linux", "aarch64", false).is_none());
+        assert!(newer("4.0.4", "v4.0.5"));
+        assert!(!newer("4.0.5", "v4.0.5-rc.1"));
+        assert!(!installable(Path::new("/src/target/release/swarm")));
+    }
+
+    #[test]
+    fn updates_are_on_unless_turned_off() {
+        let dir = std::env::temp_dir().join(format!("swarm-updates-flag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        swarm_core::store::open_vault(&dir, &swarm_core::store::Keys { seal: [3; 32].into(), names: [4; 32].into() });
+        let path = dir.join("settings");
+        assert!(enabled(&path));
+        set_enabled(&path, false).unwrap();
+        assert!(!enabled(&path));
+        set_enabled(&path, true).unwrap();
+        assert!(enabled(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

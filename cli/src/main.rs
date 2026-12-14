@@ -127,7 +127,19 @@ enum Command {
     },
     /// Unlock a `swarm listen` that's waiting for its passphrase (one
     /// started with nobody at its keyboard, at boot say)
-    Unlock,
+    Unlock {
+        /// Keep the passphrase in this computer's keychain, so the next
+        /// start doesn't ask
+        #[arg(long)]
+        remember: bool,
+    },
+    /// Download a newer Swarm from this fork's releases, check it, and
+    /// install it. With --check, only say whether one is published.
+    Update {
+        /// Say whether a newer release is published, and don't install it
+        #[arg(long)]
+        check: bool,
+    },
     /// Change your passphrase; with --forgotten, set a new one from your
     /// 12 recovery words instead of the old one
     Passphrase {
@@ -504,6 +516,17 @@ enum ContactCommand {
         #[arg(long, default_value_os_t = swarm_app::paths::data_dir().join("peers"))]
         out: PathBuf,
     },
+    /// Let this contact call, see and control this computer with nothing
+    /// pressed here (`on`), or make them ring and ask again (`off`).
+    /// That is their calls answered with video, and control allowed as
+    /// soon as they ask. A bar stays on screen while they're connected.
+    Unattended {
+        name: String,
+        #[arg(value_parser = ["on", "off"])]
+        on: String,
+        #[arg(long, default_value_os_t = swarm_app::paths::data_dir().join("peers"))]
+        out: PathBuf,
+    },
     /// Let this contact control your shared screen as soon as they ask,
     /// with no Allow to press (`on`), or ask each time (`off`): for
     /// someone you trust to help when you can't see the screen. Only
@@ -591,7 +614,8 @@ fn main() -> Result<()> {
             println!("{}", key.trim());
             Ok(())
         }
-        Some(Command::Unlock) => run_unlock(),
+        Some(Command::Unlock { remember }) => run_unlock(remember),
+        Some(Command::Update { check }) => swarm_app::update::run_cli(check).map_err(|e| anyhow::anyhow!(e)),
         Some(Command::Passphrase { identity, forgotten }) => change_passphrase(expand_home(&identity), forgotten),
         Some(Command::Name { name, identity }) => {
             let identity = load_identity(identity)?;
@@ -731,6 +755,7 @@ fn main() -> Result<()> {
             }
             ContactCommand::Answer { name, mode, out } => peer_set_answer(named(&out, name), mode, out),
             ContactCommand::Control { name, on, out } => peer_set_control(named(&out, name), on == "on", out),
+            ContactCommand::Unattended { name, on, out } => peer_set_unattended(named(&out, name), on == "on", out),
             ContactCommand::Receive { name, folder, out } => peer_set_receive(named(&out, name), folder, out),
             ContactCommand::List { path } => peer_list(path),
             ContactCommand::Requests => peer_requests(),
@@ -855,6 +880,7 @@ fn can_open_window() -> bool {
 /// go, so there's just the window.
 #[cfg(feature = "gui")]
 fn run_window(cover: Option<u64>) -> Result<()> {
+    swarm_app::update::install_staged_and_relaunch();
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
@@ -909,7 +935,8 @@ mod tests {
         assert!(keeps_nothing(&Some(Command::VideoCheck), &identity), "no identity: nothing to unlock");
         std::fs::write(&identity, b"sealed").unwrap();
         assert!(!keeps_nothing(&Some(Command::VideoCheck), &identity));
-        assert!(keeps_nothing(&Some(Command::Unlock), &identity));
+        assert!(keeps_nothing(&Some(Command::Unlock { remember: false }), &identity));
+        assert!(!keeps_nothing(&Some(Command::Update { check: true }), &identity), "the updates setting is kept with the identity");
         assert!(keeps_nothing(&Some(Command::Manual { width: None }), &identity), "the manual's built in, not kept");
         assert!(!keeps_nothing(&Some(Command::Transfers), &identity));
         std::fs::remove_dir_all(&dir).unwrap();
