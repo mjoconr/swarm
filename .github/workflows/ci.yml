@@ -76,7 +76,8 @@ jobs:
   # Unsigned arm64 iOS simulator build. Signing secrets are not read.
   # The team id is used only by tools/build-ios.sh when
   # IOS_CODE_SIGN_IDENTITY is set, which this job does not set.
-  # See docs/IOS.md.
+  # See docs/IOS.md. This job has its own runner, so it keeps going
+  # when cargo test fails.
   ios-simulator:
     name: iOS simulator
     runs-on: macos-15
