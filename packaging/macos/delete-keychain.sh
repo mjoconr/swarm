@@ -3,7 +3,7 @@
 # key file, if present. Safe to run when signing was skipped. Never
 # prints secret material.
 
-unset SHELLOPTS
+# SHELLOPTS is readonly. set +x disables xtrace.
 set +x
 set -euo pipefail
 

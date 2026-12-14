@@ -15,7 +15,7 @@
 #
 # Never prints secret values. Do not enable xtrace.
 
-unset SHELLOPTS
+# SHELLOPTS is readonly. set +x disables xtrace.
 set +x
 set -euo pipefail
 
@@ -365,6 +365,73 @@ make_dmg() {
   fi
 }
 
+# Print the spctl path, or return 1 when this Mac has none.
+# GitHub-hosted macos-15 (image 20261207) and macos-15-intel do not ship
+# /usr/bin/spctl.
+spctl_path() {
+  if [[ -x /usr/bin/spctl ]]; then
+    printf '%s\n' /usr/bin/spctl
+    return 0
+  fi
+  local found
+  found=$(command -v spctl 2>/dev/null || true)
+  if [[ -n "$found" && -x "$found" ]]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  return 1
+}
+
+# Execute assessment of a signed app. codesign --verify has already run.
+# A missing spctl skips this and warns; it does not fail the build.
+assess_signed_app() {
+  local bundle=$1 bin
+  if bin=$(spctl_path); then
+    if ! "$bin" -a -vvv -t execute "$bundle"; then
+      fail "spctl rejected Swarm.app"
+    fi
+  else
+    echo "::warning title=spctl missing::spctl is not installed, so the Gatekeeper execute assessment of Swarm.app was skipped. codesign --verify --deep --strict succeeded."
+  fi
+}
+
+# Install assessment of the notarized DMG.
+# With spctl, the assessment must report the image accepted and Notarized.
+# Without it, codesign --verify --deep --strict has already run, and
+# stapler validate is required. syspolicy_check is optional either way.
+assess_signed_dmg() {
+  local bin out policy
+  if bin=$(spctl_path); then
+    out=$("$bin" -a -vvv -t install "$dmg_path" 2>&1) || {
+      printf '%s\n' "$out"
+      fail "spctl -a -vvv -t install rejected the DMG"
+    }
+    printf '%s\n' "$out"
+    grep -q 'accepted' <<< "$out" || fail "spctl did not accept the DMG"
+    grep -q 'Notarized' <<< "$out" || fail "spctl did not report the DMG as notarized"
+  else
+    echo "::warning title=spctl missing::spctl is not installed (no /usr/bin/spctl), so Gatekeeper assessment of the DMG was skipped. codesign --verify --deep --strict already succeeded. Requiring xcrun stapler validate."
+    if ! /usr/bin/xcrun stapler validate "$dmg_path"; then
+      fail "stapler validate failed for the DMG"
+    fi
+  fi
+  if [[ -x /usr/bin/syspolicy_check ]]; then
+    policy=/usr/bin/syspolicy_check
+  elif [[ -x /usr/sbin/syspolicy_check ]]; then
+    policy=/usr/sbin/syspolicy_check
+  else
+    policy=$(command -v syspolicy_check 2>/dev/null || true)
+  fi
+  if [[ -z "$policy" || ! -x "$policy" ]]; then
+    return 0
+  fi
+  if "$policy" distribution "$dmg_path"; then
+    echo "syspolicy_check distribution accepted the DMG (not required)"
+  else
+    echo "::warning title=syspolicy_check::syspolicy_check distribution did not accept the DMG. This check is optional and does not fail the build."
+  fi
+}
+
 assert_dmg_layout() {
   local link
   attach_image "$dmg_path" readonly
@@ -380,9 +447,7 @@ assert_dmg_layout() {
   fi
   if [[ "$signing" -eq 1 ]]; then
     assert_developer_id_signature "$mount/Swarm.app"
-    if ! /usr/bin/spctl -a -vvv -t execute "$mount/Swarm.app"; then
-      fail "spctl rejected Swarm.app"
-    fi
+    assess_signed_app "$mount/Swarm.app"
   elif ! /usr/bin/codesign --verify --deep --strict --verbose=2 "$mount/Swarm.app"; then
     fail "codesign --verify --deep --strict failed for the app inside the unsigned DMG"
   fi
@@ -435,16 +500,10 @@ if [[ "$signing" -eq 1 ]]; then
   if ! /usr/bin/codesign --verify --deep --strict --verbose=2 "$dmg_path"; then
     fail "codesign --verify --deep --strict failed for the DMG"
   fi
-  # notarize() staples its argument. The DMG is the installer Gatekeeper
-  # assesses; the app was already stapled above.
+  # notarize() staples the DMG and validates that ticket. The app was
+  # already stapled above. assess_signed_dmg is the Gatekeeper check.
   notarize "$dmg_path"
-  spctl_out=$(/usr/bin/spctl -a -vvv -t install "$dmg_path" 2>&1) || {
-    printf '%s\n' "$spctl_out"
-    fail "spctl -a -vvv -t install rejected the DMG"
-  }
-  printf '%s\n' "$spctl_out"
-  grep -q 'accepted' <<< "$spctl_out" || fail "spctl did not accept the DMG"
-  grep -q 'Notarized' <<< "$spctl_out" || fail "spctl did not report the DMG as notarized"
+  assess_signed_dmg
   unset APPLE_APP_PASSWORD APPLE_ID APPLE_API_KEY_ID APPLE_API_ISSUER APPLE_API_KEY_P8
   rm -f "$api_key"
 fi
