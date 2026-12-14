@@ -1,0 +1,43 @@
+# XcodeGen spec for opening Swarm in Xcode. The CI build does not need
+# this file: tools/build-ios.sh assembles the simulator app on its own.
+#
+#   brew install xcodegen
+#   cd ios && xcodegen generate && open Swarm.xcodeproj
+#
+# Signing is off. A later device build sets CODE_SIGNING_ALLOWED=YES and
+# DEVELOPMENT_TEAM (D4M4UVCKA6 when that is the team and no other is
+# given). Keep deploymentTarget in step with MIN_OS in tools/build-ios.sh
+# and MinimumOSVersion in Info.plist. The bundle id is
+# PRODUCT_BUNDLE_IDENTIFIER, which the build script reads as
+# SWARM_IOS_BUNDLE_ID when it assembles the app itself (default
+# net.pineview.swarm).
+name: Swarm
+options:
+  bundleIdPrefix: net.pineview
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: net.pineview.swarm
+    PRODUCT_NAME: Swarm
+    MARKETING_VERSION: "4.0.0"
+    CURRENT_PROJECT_VERSION: "4"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  Swarm:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    info:
+      path: Info.plist
+    sources: []
+    postCompileScripts:
+      - name: Build the Rust app
+        script: |
+          "$SRCROOT/../tools/build-ios.sh" --xcode
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)

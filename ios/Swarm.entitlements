@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Local discovery (mDNS on UDP 5353). Apple grants
+	     com.apple.developer.networking.multicast per team, and the
+	     provisioning profile has to carry it. tools/build-ios.sh embeds
+	     this file only when SWARM_IOS_MULTICAST_ENTITLEMENT=1 and the
+	     app is being signed. A profile that lacks the entitlement
+	     refuses to install if the entitlement is present early. -->
+	<key>com.apple.developer.networking.multicast</key>
+	<true/>
+</dict>
+</plist>

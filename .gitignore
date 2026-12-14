@@ -13,3 +13,5 @@
 *.pcapng
 *.keystore
 .~lock.*
+# XcodeGen output from ios/project.yml. The project is generated, not kept.
+/ios/*.xcodeproj/

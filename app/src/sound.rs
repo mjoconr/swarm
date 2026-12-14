@@ -167,7 +167,16 @@ pub fn play_lazily(sound: impl FnOnce() -> Sound + Send + 'static) {
 }
 
 /// Plays `sound` on the default speaker, waiting until it's done.
+#[cfg_attr(target_os = "ios", allow(unreachable_code))]
 fn play_now(sound: &Sound) -> Result<()> {
+    // TODO(ios): play through an AVAudioSession. Phase 1 is silent.
+    // Message sounds on a phone go through notifications instead, once
+    // those exist; this is the computer path and Settings' preview.
+    #[cfg(target_os = "ios")]
+    {
+        let _ = sound;
+        bail!("TODO(ios): sounds are not played yet");
+    }
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     let device = host.default_output_device().context("no speaker")?;

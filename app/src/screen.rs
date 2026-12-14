@@ -138,7 +138,12 @@ impl Screen {
         {
             Screen::start(macos::MacScreen::open)
         }
-        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+        #[cfg(target_os = "ios")]
+        {
+            // TODO(ios): ReplayKit, if sharing the phone's screen is in scope.
+            anyhow::bail!("TODO(ios): sharing the screen is not wired up yet")
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "ios")))]
         {
             anyhow::bail!("sharing the screen isn't supported on this system yet")
         }

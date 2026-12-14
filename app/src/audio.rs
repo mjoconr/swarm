@@ -197,7 +197,18 @@ pub fn listen(mic_tx: mpsc::UnboundedSender<Vec<f32>>) -> Result<AudioHandle> {
     open(mic_tx, None)
 }
 
+#[cfg_attr(target_os = "ios", allow(unreachable_code))]
 fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::UnboundedReceiver<Vec<f32>>>) -> Result<AudioHandle> {
+    // TODO(ios): an AVAudioSession in playAndRecord (voice chat, Bluetooth
+    // allowed) before Core Audio, and the interruptions iOS posts when a
+    // real phone call or Siri takes the audio. Opening cpal with no
+    // session records silence or fails. Phase 1 leaves calls silent: the
+    // call ends cleanly and the window shows this.
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (mic_tx, speaker_rx);
+        return Err(anyhow!("TODO(ios): call audio is not wired up yet"));
+    }
     let listening = speaker_rx.is_none();
     set_voice(crate::prefs::voice(&crate::paths().settings()));
     let stop = Arc::new(AtomicBool::new(false));
