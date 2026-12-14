@@ -99,7 +99,8 @@ build_opus() {
   (
     cd "$deps/opus-build"
     if command -v brew >/dev/null 2>&1; then
-      local libtool_bin
+      # A subshell, so this does not leak. macOS /bin/bash is 3.2, which
+      # rejects `local` here.
       libtool_bin=$(brew --prefix libtool 2>/dev/null || true)/bin
       if [[ -d $libtool_bin ]]; then
         export PATH="$libtool_bin:$PATH"
