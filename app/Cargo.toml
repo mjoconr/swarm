@@ -45,7 +45,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# Raw deflate, for a release zip. Not the `zip` crate: its extractor has
+# open advisories, and this only needs to unpack store and deflate.
+flate2 = "1"
 minisign-verify = "0.2"
 # The passphrase, remembered on this computer: the login keychain, the
 # Windows credential store, or the Secret Service. Not the kernel

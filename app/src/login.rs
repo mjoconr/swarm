@@ -145,7 +145,6 @@ fn unload_agent(plist: &Path) {
 
 #[cfg(windows)]
 fn set_run(on: bool, exe: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
     };
@@ -155,7 +154,7 @@ fn set_run(on: bool, exe: &Path) -> io::Result<()> {
     // SAFETY: the key name is NUL-terminated, and the handle is closed below.
     let created = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut key, std::ptr::null_mut()) };
     if created != 0 {
-        return Err(io::Error::from_raw_os_error(created));
+        return Err(io::Error::from_raw_os_error(created as i32));
     }
     let result = if on {
         let value: Vec<u16> = windows_run_value(exe).encode_utf16().chain([0]).collect();
@@ -167,7 +166,7 @@ fn set_run(on: bool, exe: &Path) -> io::Result<()> {
     if result == 0 || (!on && result == 2) {
         Ok(())
     } else {
-        Err(io::Error::from_raw_os_error(result))
+        Err(io::Error::from_raw_os_error(result as i32))
     }
 }
 

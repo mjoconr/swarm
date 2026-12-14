@@ -382,28 +382,90 @@ fn write_pending(pending: &Pending) -> Result<(), String> {
     std::fs::write(&path, text).map_err(|e| e.to_string())
 }
 
-/// Unzips `bytes` into `dest`, refusing any entry that would leave it.
+/// Unzips `bytes` into `dest`. Store and deflate only. A name that would
+/// leave `dest` is refused, and nothing in the archive is followed as a
+/// link: each entry is written as an ordinary file.
 pub fn unzip(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("the zip couldn't be read: {e}"))?;
+    let eocd = find_eocd(bytes)?;
+    let count = u16_at(bytes, eocd + 10) as usize;
+    let cd_size = u32_at(bytes, eocd + 12) as usize;
+    let cd_at = u32_at(bytes, eocd + 16) as usize;
+    let cd = bytes.get(cd_at..cd_at + cd_size).ok_or_else(|| "the zip's directory is outside the file".to_string())?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
-        let Some(out) = safe_join(dest, &name) else {
-            return Err("the zip contains a path that leaves its folder".into());
-        };
-        if entry.is_dir() {
+    let mut at = 0;
+    for _ in 0..count {
+        if cd.get(at..at + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+            return Err("the zip's directory is damaged".into());
+        }
+        let method = u16_at(cd, at + 10);
+        let comp_size = u32_at(cd, at + 20) as usize;
+        let name_len = u16_at(cd, at + 28) as usize;
+        let extra_len = u16_at(cd, at + 30) as usize;
+        let comment_len = u16_at(cd, at + 32) as usize;
+        let local_at = u32_at(cd, at + 42) as usize;
+        let name_bytes = cd.get(at + 46..at + 46 + name_len).ok_or_else(|| "a zip name is outside the file".to_string())?;
+        let name = std::str::from_utf8(name_bytes).map_err(|_| "a zip name isn't text".to_string())?;
+        at += 46 + name_len + extra_len + comment_len;
+        let local = bytes.get(local_at..).ok_or_else(|| "a zip entry is outside the file".to_string())?;
+        if local.get(..4) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
+            return Err("a zip entry is damaged".into());
+        }
+        let data_at = 30 + u16_at(local, 26) as usize + u16_at(local, 28) as usize;
+        let compressed = local.get(data_at..data_at + comp_size).ok_or_else(|| "a zip entry's data is outside the file".to_string())?;
+        if name.ends_with('/') {
+            if name == "/" {
+                continue;
+            }
+            let Some(out) = safe_join(dest, name.trim_end_matches('/')) else {
+                return Err("the zip contains a path that leaves its folder".into());
+            };
             std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
             continue;
         }
+        let Some(out) = safe_join(dest, name) else {
+            return Err("the zip contains a path that leaves its folder".into());
+        };
+        let plain = match method {
+            0 => compressed.to_vec(),
+            8 => inflate(compressed)?,
+            other => return Err(format!("a zip entry uses a compression this program doesn't read ({other})")),
+        };
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let mut file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+        std::fs::write(&out, plain).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = flate2::read::DeflateDecoder::new(data);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).map_err(|e| format!("a zip entry couldn't be unpacked: {e}"))?;
+    Ok(out)
+}
+
+fn find_eocd(bytes: &[u8]) -> Result<usize, String> {
+    let start = bytes.len().saturating_sub(22 + 65535);
+    let mut at = bytes.len().saturating_sub(22);
+    loop {
+        if bytes.get(at..at + 4) == Some(&[0x50, 0x4b, 0x05, 0x06]) {
+            return Ok(at);
+        }
+        if at == start {
+            break;
+        }
+        at -= 1;
+    }
+    Err("that isn't a zip".into())
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes.get(at..at + 2).unwrap_or(&[0, 0]).try_into().unwrap_or([0, 0]))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes.get(at..at + 4).unwrap_or(&[0, 0, 0, 0]).try_into().unwrap_or([0, 0, 0, 0]))
 }
 
 fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
@@ -720,21 +782,72 @@ mod tests {
     fn a_zip_cannot_write_outside_its_folder() {
         let dir = std::env::temp_dir().join(format!("swarm-unzip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        use std::io::Write;
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut zip = zip::ZipWriter::new(&mut cursor);
-            let options = zip::write::SimpleFileOptions::default();
-            zip.start_file("Swarm.app/Contents/MacOS/swarm", options).unwrap();
-            zip.write_all(b"bin").unwrap();
-            zip.start_file("../outside", options).unwrap();
-            zip.write_all(b"nope").unwrap();
-            zip.finish().unwrap();
-        }
-        let err = unzip(cursor.get_ref(), &dir).unwrap_err();
+        let bytes = zip_stored(&[("Swarm.app/Contents/MacOS/swarm", b"bin", false), ("../outside", b"nope", false)]);
+        let err = unzip(&bytes, &dir).unwrap_err();
         assert!(err.contains("leaves its folder"), "{err}");
         assert!(!dir.join("outside").exists());
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write;
+        encoder.write_all(b"hello app").unwrap();
+        let compressed = encoder.finish().unwrap();
+        let bytes = zip_stored(&[("Swarm.app/Contents/MacOS/swarm", compressed.as_slice(), true)]);
+        unzip(&bytes, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("Swarm.app/Contents/MacOS/swarm")).unwrap(), b"hello app");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A zip of stored or deflated files, including a name this program
+    /// must refuse. Enough of the format for the unpacker, not a general one.
+    fn zip_stored(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let mut local = Vec::new();
+        let mut central = Vec::new();
+        for (name, data, deflate) in files {
+            let offset = local.len() as u32;
+            let method: u16 = if *deflate { 8 } else { 0 };
+            let name_bytes = name.as_bytes();
+            local.extend_from_slice(&0x04034b50u32.to_le_bytes());
+            local.extend_from_slice(&20u16.to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes());
+            local.extend_from_slice(&method.to_le_bytes());
+            local.extend_from_slice(&[0u8; 4]);
+            local.extend_from_slice(&0u32.to_le_bytes());
+            local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes());
+            local.extend_from_slice(name_bytes);
+            local.extend_from_slice(data);
+            central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&[0u8; 4]);
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let mut out = local;
+        let cd_at = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_at.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
     }
 
     #[test]
