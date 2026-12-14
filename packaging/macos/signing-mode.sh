@@ -14,7 +14,7 @@
 #
 # Do not enable xtrace (it would print secret values).
 
-unset SHELLOPTS
+# SHELLOPTS is readonly. set +x disables xtrace.
 set +x
 set -euo pipefail
 set -f

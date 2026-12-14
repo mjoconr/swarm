@@ -133,9 +133,14 @@ Mac build:
    `xcrun stapler staple`. The `.p8` is removed after that.
 4. Puts that signed app in the zip.
 5. Builds the DMG, signs it, notarizes it, and staples it.
-6. Runs `spctl -a -vvv -t install` on the DMG and
-   `codesign --verify --deep --strict` on the app and the DMG. If either
-   check fails, the job fails.
+6. Runs `codesign --verify --deep --strict` on the app and the DMG, and
+   `xcrun stapler validate` on the stapled DMG. When `spctl` is installed
+   it also runs `spctl -a -vvv -t install` and fails unless that assessment
+   says the DMG was accepted and notarized. GitHub-hosted macOS runners
+   have no `spctl`; the job warns and relies on the codesign and stapler
+   checks. `syspolicy_check distribution` runs when that tool is present,
+   and its result does not fail the job. If codesign, stapler, or a
+   present `spctl` check fails, the job fails.
 
 The entitlements are the hardened-runtime ones this app needs, not the
 App Sandbox:
