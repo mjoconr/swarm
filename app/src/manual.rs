@@ -62,7 +62,8 @@ pub fn get() -> &'static Manual {
     })
 }
 
-/// "Version" and when this build was made.
+/// "Version", the full release (or the Cargo version), and when this
+/// build was made: "Version 4.0.5 (built YYYY-MM-DD HH:MM)".
 pub fn version() -> String {
     format!("Version {}", crate::VERSION)
 }
