@@ -21,7 +21,8 @@
 # carry the entitlement will not install an app that claims it.
 #
 # Minimum iOS is 16. Keep it in step with ios/Info.plist and
-# ios/project.yml. See docs/IOS.md.
+# ios/project.yml. Installing on a phone from Xcode is docs/IOS-DEVICE.md.
+# See docs/IOS.md for the design.
 set -euo pipefail
 
 MIN_OS=16.0

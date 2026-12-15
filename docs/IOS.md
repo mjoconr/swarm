@@ -11,7 +11,8 @@ after iOS suspends it.
 Android is the model. `android/` is a thin wrapper around the same
 window and the same controller. `ios/` is that wrapper for UIKit.
 `tools/build-ios.sh` is the build, the way `tools/build-android.sh` is
-for the APK.
+for the APK. To put it on your own iPhone from Xcode, follow
+[IOS-DEVICE.md](IOS-DEVICE.md).
 
 ## What this slice does
 
