@@ -81,7 +81,18 @@ javac -encoding UTF-8 --release 11 -nowarn -classpath "$PLATFORM" -d "$APP/class
 # A development build is debuggable: `adb shell run-as com.cwne88.swarm …`
 # runs as the app, with only what Android lets it do.
 if [ -n "${SWARM_DEV_APK:-}" ]; then DEBUG=--debug-mode; else DEBUG=; fi
-"$TOOLS"aapt2 link $DEBUG -o "$APP/unsigned.apk" --manifest android/AndroidManifest.xml -I "$PLATFORM"
+# versionName is the tag on a release build (SWARM_RELEASE_VERSION=v4.0.5)
+# and the Cargo version otherwise. versionCode stays as the manifest has
+# it: Android orders installs by that integer, not by the name.
+. tools/release-version.sh
+version=$(release_version android/Cargo.toml)
+manifest=$APP/AndroidManifest.xml
+sed "s/android:versionName=\"[^\"]*\"/android:versionName=\"$version\"/" android/AndroidManifest.xml > "$manifest"
+if ! grep -q "android:versionName=\"$version\"" "$manifest"; then
+  echo "Could not set Android versionName to $version" >&2
+  exit 1
+fi
+"$TOOLS"aapt2 link $DEBUG -o "$APP/unsigned.apk" --manifest "$manifest" -I "$PLATFORM"
 (cd "$APP/apk" && zip -qr "$APP/unsigned.apk" classes.dex lib)
 "$TOOLS"zipalign -p -f 4 "$APP/unsigned.apk" "$APP/aligned.apk"
 if [ -n "${SWARM_DEV_APK:-}" ]; then

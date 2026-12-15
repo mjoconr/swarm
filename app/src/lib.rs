@@ -4,13 +4,15 @@
 //! what the person does; none of them decides what to show on its own,
 //! so they all show the same thing.
 
-/// When this build was made (local time, to the minute; see
-/// `build.rs`): the top of the Help tab, and `swarm --version`.
+/// When this build was made (local time, to the minute; see `build.rs`).
+/// The Help tab, the manual and `swarm --version` show it with the version.
 pub const BUILT: &str = env!("SWARM_BUILT");
 
-/// Swarm's version, one whole number rising with each release, and when
-/// this build was made: "1 (built YYYY-MM-DD HH:MM)".
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), " (built ", env!("SWARM_BUILT"), ")");
+/// Swarm's version and when this build was made.
+/// A tag build is that tag: "4.0.5 (built YYYY-MM-DD HH:MM)".
+/// Any other build is the Cargo package version. The updater compares
+/// `update::FULL_VERSION`, which is this version without the date.
+pub const VERSION: &str = concat!(env!("SWARM_VERSION"), " (built ", env!("SWARM_BUILT"), ")");
 
 pub mod actions;
 pub mod addrs;
@@ -74,3 +76,42 @@ pub use swarm_media::{h264, h265, jpeg};
 pub use swarm_media::{nv_sys, va_sys, video_nv, video_va};
 
 pub use paths::{data_dir, dirs_home, expand_home, paths, unix_now};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shown_version_is_the_full_stamp_and_the_build_date() {
+        assert_eq!(VERSION, format!("{} (built {})", update::FULL_VERSION, BUILT));
+        assert_eq!(manual::version(), format!("Version {VERSION}"));
+        assert_eq!(update::FULL_VERSION, env!("SWARM_VERSION"));
+        // The updater compares the bare stamp. The date around it is not a release.
+        assert!(!update::FULL_VERSION.contains(' '));
+        assert!(!update::newer(update::FULL_VERSION, VERSION));
+        match &manual::get().sections[0].blocks[0] {
+            manual::Block::Para(text) => assert_eq!(text, &manual::version()),
+            other => panic!("the manual should open with the version, not {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod version_stamp {
+    include!("../version_stamp.rs");
+
+    #[test]
+    fn a_tag_is_kept_and_anything_else_is_the_cargo_version() {
+        assert_eq!(stamped_version(Some("v4.0.5"), "4.0.0"), "4.0.5");
+        assert_eq!(stamped_version(Some("4.0.5"), "4.0.0"), "4.0.5");
+        assert_eq!(stamped_version(Some("  v4.0.5\n"), "4.0.0"), "4.0.5");
+        assert_eq!(stamped_version(Some("v4.0.5-rc1"), "4.0.0"), "4.0.5-rc1");
+        assert_eq!(stamped_version(Some("v4"), "4.0.0"), "4");
+        assert_eq!(stamped_version(None, "4.0.0"), "4.0.0");
+        assert_eq!(stamped_version(Some(""), "4.0.0"), "4.0.0");
+        assert_eq!(stamped_version(Some("   "), "4.0.0"), "4.0.0");
+        assert_eq!(stamped_version(Some("v"), "4.0.0"), "4.0.0");
+        assert_eq!(stamped_version(Some("not-a-version"), "4.0.0"), "4.0.0");
+        assert_eq!(stamped_version(Some("V4.0.5"), "4.0.0"), "4.0.0");
+    }
+}
