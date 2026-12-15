@@ -90,7 +90,7 @@ to be on the same Wi-Fi.
 
 ## The icon
 
-The home-screen icon is the honeycomb and padlock, in
-`assets/icon/ios`. That catalog is the one from the app-icon branch.
-It had not been merged to main when this branch took it, so the
-desktop, Android and Windows icons from that branch are not here.
+The home-screen icon is the shared honeycomb and padlock, the asset
+catalog at `assets/icon/ios` on main. The Xcode project points at that
+catalog. It is the same artwork as the desktop, Android and Windows
+icons (`assets/icon/swarm.svg`), not a second drawing.
