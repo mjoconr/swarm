@@ -125,10 +125,13 @@ prepare_x86_64_apple_cross() {
   fi
 
   jobs=$(sysctl -n hw.ncpu)
+  # CFLAGS is already set, so configure will not add its usual -O2.
+  # Without it Opus warns that the codec will be very slow.
   (
     cd "$deps/opus-build"
     sh autogen.sh
-    sh configure --host=x86_64-apple-darwin --prefix="$deps" \
+    CFLAGS="-O2 ${CFLAGS}" CXXFLAGS="-O2 ${CXXFLAGS}" \
+      sh configure --host=x86_64-apple-darwin --prefix="$deps" \
       --enable-static --disable-shared \
       --disable-doc --disable-extra-programs
     make -j"$jobs"
