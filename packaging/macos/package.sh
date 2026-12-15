@@ -134,6 +134,14 @@ require_usage NSMicrophoneUsageDescription
 require_usage NSCameraUsageDescription
 require_usage NSScreenCaptureUsageDescription
 
+icon_name=$(/usr/bin/plutil -extract CFBundleIconFile raw -o - "$app/Contents/Info.plist" 2>/dev/null || true)
+if [[ "$icon_name" != "swarm" ]]; then
+  fail "Info.plist CFBundleIconFile is ${icon_name:-missing}, expected swarm"
+fi
+if [[ ! -f "$app/Contents/Resources/swarm.icns" ]]; then
+  fail "Swarm.app is missing Contents/Resources/swarm.icns"
+fi
+
 set +e
 mode_output=$(bash "$here/signing-mode.sh")
 mode_status=$?
@@ -353,6 +361,17 @@ make_dmg() {
   attach_image "$rw" readwrite
   /usr/bin/ditto "$app" "$mount/Swarm.app"
   ln -s /Applications "$mount/Applications"
+  # The volume icon is the same icns as the app. The custom-icon bit is
+  # what makes Finder use .VolumeIcon.icns. SetFile is in the command
+  # line tools; without it, the xattr is the same bit (kHasCustomIcon).
+  cp "$app/Contents/Resources/swarm.icns" "$mount/.VolumeIcon.icns"
+  if [[ -x /usr/bin/SetFile ]]; then
+    /usr/bin/SetFile -a C "$mount"
+  elif ! xattr -wx com.apple.FinderInfo \
+    "0000000000000000040000000000000000000000000000000000000000000000" \
+    "$mount"; then
+    echo "::warning::Could not mark the disk image's volume icon. Swarm.app still carries Contents/Resources/swarm.icns."
+  fi
   sync
   detach_mounted strict
   rm -f "$dmg_path" "${dmg_path}.dmg"

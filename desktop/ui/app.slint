@@ -7,6 +7,8 @@ export { App, Row, ChatLine, Member, CallMember, PostItem, TransferItem, Hint, D
 // so it's there whatever's in front (see `control_bar` in `src/lib.rs`).
 // Take back control ends it.
 export component ControlBar inherits Window {
+    // Title-bar and taskbar icon, where the platform shows one.
+    icon: @image-url("../../assets/icon/window.png");
     in property <string> text;
     in property <bool> take-back;
     in property <bool> end-call;
@@ -26,6 +28,9 @@ export component ControlBar inherits Window {
 }
 
 export component AppWindow inherits Window {
+    // Title-bar and taskbar icon, where the platform shows one. The macOS
+    // dock uses the bundle icon instead (Contents/Resources/swarm.icns).
+    icon: @image-url("../../assets/icon/window.png");
     title: "Swarm";
     preferred-width: 1200px;
     preferred-height: 780px;
