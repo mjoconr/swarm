@@ -17,9 +17,10 @@ signing secrets below are set if the disk images should be notarized.
 | `Swarm-x86_64-apple-darwin.zip`, `Swarm-aarch64-apple-darwin.zip` | `Swarm.app` for that Mac architecture |
 | `Swarm-x86_64-apple-darwin.dmg`, `Swarm-aarch64-apple-darwin.dmg` | Drag-install disk image: `Swarm.app` and a link to Applications |
 
-There is one disk image per architecture because the two Mac builds run
-on different runners. The app inside the zip is signed with the same
-identity as the disk image when signing is configured.
+There is one disk image per architecture. Both Mac builds run on the
+Apple Silicon runner; the x86_64 app is cross-compiled there, and the
+artifact names are unchanged. The app inside the zip is signed with the
+same identity as the disk image when signing is configured.
 
 ## macOS signing secrets
 
