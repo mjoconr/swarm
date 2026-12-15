@@ -432,4 +432,14 @@ async fn control_without_asking_is_per_contact_and_per_device_and_off_unless_set
     assert!(swarm_app::devices::auto_control(&node, &other.key));
     assert_eq!(actions::device_control(&node, &this, Some(true)).kind, swarm_app::notes::Kind::Error);
     assert!(!swarm_app::devices::auto_control(&node, &this.key));
+    let note = actions::set_unattended(&bob, true);
+    assert_eq!(note.kind, swarm_app::notes::Kind::Warning);
+    assert!(swarm_core::settings::unattended(&settings, &bob.public_key));
+    assert_eq!(swarm_core::settings::auto_answer(&settings, &bob.public_key), swarm_core::settings::AutoAnswer::VoiceAndVideo);
+    assert!(swarm_core::settings::auto_control(&settings, &bob.public_key));
+    assert!(!swarm_core::settings::unattended(&settings, &carol.public_key));
+    actions::set_unattended(&bob, false);
+    assert!(!swarm_core::settings::unattended(&settings, &bob.public_key));
+    assert!(!swarm_core::settings::auto_control(&settings, &bob.public_key));
+    assert_eq!(swarm_core::settings::auto_answer(&settings, &bob.public_key), swarm_core::settings::AutoAnswer::Off);
 }

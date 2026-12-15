@@ -292,14 +292,24 @@ pub(crate) mod control_bar {
         static BAR: RefCell<Option<ControlBar>> = const { RefCell::new(None) };
     }
 
-    /// Shows `text` on the bar, or (`None`) hides it. On the window's
+    /// What's on the bar: the words, whether Take back control shows,
+    /// whether End shows, and whether someone is controlling (the bar
+    /// is then red; only connected, it's amber).
+    pub(crate) struct Notice {
+        pub text: String,
+        pub take_back: bool,
+        pub end: bool,
+        pub controlling: bool,
+    }
+
+    /// Shows `notice` on the bar, or (`None`) hides it. On the window's
     /// thread.
-    pub(crate) fn show(text: Option<String>) {
+    pub(crate) fn show(notice: Option<Notice>) {
         if !ON_DESKTOP.load(Ordering::Relaxed) {
             return;
         }
-        BAR.with_borrow_mut(|bar| match text {
-            Some(text) => {
+        BAR.with_borrow_mut(|bar| match notice {
+            Some(notice) => {
                 if bar.is_none() {
                     let Ok(new) = ControlBar::new() else { return };
                     new.on_stop(|| {
@@ -307,7 +317,12 @@ pub(crate) mod control_bar {
                             let _ = tx.send(Action::StopControl);
                         }
                     });
-                    new.set_text(text.clone().into());
+                    new.on_end(|| {
+                        if let Some(tx) = ACTIONS.get() {
+                            let _ = tx.send(Action::HangUp);
+                        }
+                    });
+                    new.set_text(notice.text.clone().into());
                     if new.show().is_err() {
                         return;
                     }
@@ -323,7 +338,10 @@ pub(crate) mod control_bar {
                     *bar = Some(new);
                 }
                 if let Some(bar) = bar.as_ref() {
-                    bar.set_text(text.into());
+                    bar.set_text(notice.text.into());
+                    bar.set_take_back(notice.take_back);
+                    bar.set_end_call(notice.end);
+                    bar.set_controlling(notice.controlling);
                 }
             }
             None => {
@@ -605,6 +623,11 @@ fn wire(ui: &App, tx: mpsc::UnboundedSender<Action>) {
     on!(on_sound, |what| Action::Sound(what));
     on!(on_ringtone, |what| Action::Ringtone(what));
     on!(on_set_setting, |which, value| Action::SetSetting(which, value));
+    on!(on_prepare_session, |remember, login| Action::PrepareSession(remember, login));
+    on!(on_forget_passphrase, | | Action::ForgetPassphrase);
+    on!(on_set_unattended, |on| Action::SetUnattended(on));
+    on!(on_open_privacy, |which| Action::OpenPrivacy(which));
+    on!(on_recheck_privacy, | | Action::RecheckPrivacy);
     on!(on_first_run, |name, pass, again| Action::FirstRun(name.to_string(), pass.to_string(), again.to_string()));
     on!(on_restore_identity, |words, name, pass, again| Action::RestoreIdentity(words.to_string(), name.to_string(), pass.to_string(), again.to_string()));
     on!(on_join_user, |code, name, pass, again| Action::JoinUser(code.to_string(), name.to_string(), pass.to_string(), again.to_string()));

@@ -8,15 +8,20 @@ export { App, Row, ChatLine, Member, CallMember, PostItem, TransferItem, Hint, D
 // Take back control ends it.
 export component ControlBar inherits Window {
     in property <string> text;
+    in property <bool> take-back;
+    in property <bool> end-call;
+    in property <bool> controlling;
     callback stop();
+    callback end();
     title: "Swarm";
     always-on-top: true;
     no-frame: true;
-    background: #c0392b;
+    background: root.controlling ? #c0392b : #8a5a00;
     HorizontalLayout {
         padding-left: 12px; padding-right: 4px; padding-top: 4px; padding-bottom: 4px; spacing: 12px;
         Text { vertical-alignment: center; text: root.text; color: #ffffff; font-weight: 700; }
-        CallButton { on-dark: true; tone: 1; text: "Take back control"; clicked => { root.stop(); } }
+        if root.take-back: CallButton { on-dark: true; tone: 1; text: "Take back control"; clicked => { root.stop(); } }
+        if root.end-call: CallButton { on-dark: true; tone: 1; text: "End"; clicked => { root.end(); } }
     }
 }
 
@@ -277,7 +282,9 @@ export component AppWindow inherits Window {
                 if App.call.live: Text { text: App.call.muted ? "microphone off" : "microphone on"; color: App.call.muted ? Roles.status(NoteKind.warning) : Dim.text; font-weight: App.call.muted ? 700 : 400; vertical-alignment: center; }
                 if App.call.live: Text { text: App.call.local-on ? "camera on" : "camera off"; color: Dim.text; vertical-alignment: center; }
                 if App.call.controlled-by != "": Text { text: App.call.controlled-by + (App.call.control-paused ? " is paused while you use your mouse" : " is controlling your screen"); color: Roles.status(NoteKind.error); font-weight: 700; vertical-alignment: center; }
+                if App.call.controlled-by == "" && App.call.trusted != "": Text { text: App.call.trusted + " is connected to this computer"; color: Roles.status(NoteKind.warning); font-weight: 700; vertical-alignment: center; }
                 if App.call.controlled-by != "": Button { text: "Take back control"; clicked => { App.stop-control(); focus-keys(); } }
+                if App.call.trusted != "": Button { text: "End"; clicked => { App.hang-up(); focus-keys(); } }
                 if App.top.progress-what != "": HorizontalLayout {
                     spacing: 6px; horizontal-stretch: 0;
                     ProgressIndicator { width: 80px; height: 6px; y: (parent.height - self.height) / 2; progress: App.top.progress; }

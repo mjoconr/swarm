@@ -157,6 +157,12 @@ impl Active {
 
     /// `key`'s name as shown: in a conference, as it shows members; else
     /// the link's.
+    /// Who, in this call, may connect and control without asking, as
+    /// shown. A bar stays up while they're connected.
+    pub fn trusted_name(&self, settings: &std::path::Path) -> Option<String> {
+        self.links.iter().find(|link| swarm_core::settings::unattended(settings, &link.key)).map(|link| link.shown.clone())
+    }
+
     pub fn name_of(&self, key: &[u8; 32]) -> String {
         if let Some(conference) = &self.conference {
             return conference.shown(key);
@@ -1051,13 +1057,26 @@ impl CallVideo {
     /// the desktop asks the user first: `Ok(false)` while it's still
     /// asking (see `screen_opened`). `Err` says why it can't be.
     pub fn share_screen(&mut self) -> std::result::Result<bool, String> {
+        self.begin_share(false)
+    }
+
+    /// As `share_screen`, but on a Mac it doesn't show the system picker
+    /// when Screen Recording isn't allowed yet (see
+    /// `screen::open_without_prompt`). Used when a trusted contact is
+    /// let in without asking.
+    pub fn share_screen_without_prompt(&mut self) -> std::result::Result<bool, String> {
+        self.begin_share(true)
+    }
+
+    fn begin_share(&mut self, quiet: bool) -> std::result::Result<bool, String> {
         if self.screen.is_some() {
             return Ok(true);
         }
         if self.opening_screen.is_none() {
             let (opened_tx, opened_rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = opened_tx.send(Screen::open().map_err(|e| format!("{e:#}")));
+                let open = if quiet { Screen::open_without_prompt() } else { Screen::open() };
+                let _ = opened_tx.send(open.map_err(|e| format!("{e:#}")));
             });
             self.opening_screen = Some(opened_rx);
         }
@@ -2029,7 +2048,10 @@ impl Calls {
         let name = self.active.as_ref()?.name_of(&key);
         let mut shared_now = false;
         if self.active.as_ref()?.sharing_size().is_none() {
-            let shared = self.video_for_screen(node, sidebar).and_then(|()| self.active.as_mut().and_then(|a| a.video.as_mut()).ok_or_else(|| "no video".to_string())?.share_screen());
+            let shared = self.video_for_screen(node, sidebar).and_then(|()| {
+                let video = self.active.as_mut().and_then(|a| a.video.as_mut()).ok_or_else(|| "no video".to_string())?;
+                if unasked { video.share_screen_without_prompt() } else { video.share_screen() }
+            });
             let active = self.active.as_mut()?;
             match shared {
                 Ok(true) => shared_now = true,

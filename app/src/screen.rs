@@ -117,6 +117,18 @@ impl Screen {
     /// Blocks briefly while the first picture's taken, so a screen that
     /// can't be captured fails here rather than sharing nothing.
     pub fn open() -> Result<Screen> {
+        Self::open_inner(false)
+    }
+
+    /// Like `open`, but on a Mac it never shows the system picker. If
+    /// Screen Recording isn't allowed yet, it fails and says how to
+    /// allow it, so a trusted contact's call doesn't put a dialog in
+    /// front of someone who isn't going to click it.
+    pub fn open_without_prompt() -> Result<Screen> {
+        Self::open_inner(true)
+    }
+
+    fn open_inner(#[allow(unused_variables)] quiet: bool) -> Result<Screen> {
         if std::env::var("SWARM_SCREEN").is_ok_and(|v| v == "test") {
             return Screen::start(|| Ok(TestScreen::new()));
         }
@@ -136,6 +148,9 @@ impl Screen {
         }
         #[cfg(target_os = "macos")]
         {
+            if quiet && !crate::privacy::screen_recording() {
+                anyhow::bail!("{}", crate::privacy::SCREEN_DENIED);
+            }
             Screen::start(macos::MacScreen::open)
         }
         #[cfg(target_os = "ios")]

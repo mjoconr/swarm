@@ -179,7 +179,7 @@ pub(crate) fn keeps_nothing(command: &Option<Command>, identity: &std::path::Pat
     match command {
         Some(Command::VideoCheck) => !identity.exists(),
         Some(Command::ScreenCheck | Command::Manual { .. }) => true,
-        None | Some(Command::Keygen { .. } | Command::Pubkey { .. } | Command::Unlock | Command::Passphrase { .. } | Command::Listen { .. }) => true,
+        None | Some(Command::Keygen { .. } | Command::Pubkey { .. } | Command::Unlock { .. } | Command::Passphrase { .. } | Command::Listen { .. }) => true,
         Some(_) => false,
     }
 }
@@ -192,6 +192,19 @@ pub(crate) fn load_identity(path: PathBuf) -> Result<Identity> {
     }
     if !path.exists() {
         anyhow::bail!("there's no identity at {} — run `swarm` (or `swarm keygen --out {}`) to make one", path.display(), path.display());
+    }
+    if let Some(pass) = swarm_app::secret::load() {
+        match swarm_app::launch::unlock(&path, &pass) {
+            Ok(identity) => {
+                UNLOCKED.locked().push((path, zeroize::Zeroizing::new(identity.private_key_bytes())));
+                return Ok(identity);
+            }
+            Err(UnlockFailed::WrongPassphrase) => {
+                let _ = swarm_app::secret::forget();
+                eprintln!("the passphrase remembered on this computer no longer opens Swarm");
+            }
+            Err(UnlockFailed::Other(e)) => return Err(e),
+        }
     }
     for _ in 0..3 {
         let Some(pass) = read_passphrase(&format!("Passphrase for {}: ", path.display())) else { anyhow::bail!("no passphrase given") };
@@ -219,14 +232,20 @@ pub(crate) fn keys_of<'a>(user: &'a Identity, device: &'a Identity) -> swarm_cor
 }
 
 /// `swarm unlock`: hands the passphrase to a `swarm listen` waiting for
-/// it, until it's taken.
-pub(crate) fn run_unlock() -> Result<()> {
+/// it, until it's taken. With `remember`, it's kept in this computer's
+/// keychain so the next start doesn't ask.
+pub(crate) fn run_unlock(remember: bool) -> Result<()> {
     loop {
         let Some(pass) = read_passphrase("Passphrase: ") else { anyhow::bail!("no passphrase given") };
         let answer = swarm_app::control::ask_blocking(&format!("UNLOCK\n{pass}\n")).context("no swarm is waiting to be unlocked here")?;
         match answer.trim_end() {
             "OK" => {
-                println!("unlocked");
+                if remember {
+                    swarm_app::secret::save(&pass).map_err(|e| anyhow::anyhow!("remembering the passphrase: {e}"))?;
+                    println!("unlocked, and the passphrase is remembered on this computer");
+                } else {
+                    println!("unlocked");
+                }
                 return Ok(());
             }
             other => {
@@ -247,7 +266,10 @@ pub(crate) fn change_passphrase(path: PathBuf, forgotten: bool) -> Result<()> {
             let Some(words) = prompt("Your 12 recovery words: ") else { anyhow::bail!("no words given") };
             let Some(pass) = ask_new_passphrase() else { anyhow::bail!("no passphrase given") };
             match swarm_app::launch::reset_passphrase(&path, &words, &pass) {
-                Ok(_) => break,
+                Ok(_) => {
+                    swarm_app::secret::replace_if_remembered(&pass);
+                    break;
+                }
                 Err(e) => println!("{e:#}"),
             }
         }
@@ -255,6 +277,7 @@ pub(crate) fn change_passphrase(path: PathBuf, forgotten: bool) -> Result<()> {
         let identity = load_identity(path.clone())?;
         let Some(pass) = ask_new_passphrase() else { anyhow::bail!("no passphrase given") };
         swarm_app::launch::change_passphrase(&path, &identity, &pass)?;
+        swarm_app::secret::replace_if_remembered(&pass);
     }
     println!("passphrase changed");
     Ok(())

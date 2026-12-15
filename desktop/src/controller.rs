@@ -149,6 +149,18 @@ pub enum Action {
     /// A setting, and its value: on (1) or off (0), or the place chosen
     /// in its list.
     SetSetting(Setting, i32),
+    /// Remember the passphrase, and start at login, ticked before it's accepted.
+    PrepareSession(bool, bool),
+    /// Take the passphrase out of this computer's keychain.
+    ForgetPassphrase,
+    /// Let the selected contact or device connect, see and control without asking.
+    SetUnattended(bool),
+    /// Open a macOS privacy pane: 0 the screen, 1 accessibility.
+    OpenPrivacy(i32),
+    /// Read Screen Recording and Accessibility again.
+    RecheckPrivacy,
+    /// A line for the status line, from something that isn't a button.
+    Say(swarm_app::notes::Note),
     /// Make an identity: a name (or ""), the passphrase, and it again.
     FirstRun(String, String, String),
     /// Bring an identity back: its 12 words, a name (or ""), the
@@ -364,9 +376,19 @@ const SCAN_EVERY: Duration = Duration::from_millis(100);
 /// brought back from its words) the first time. `None` if the window's
 /// closed first. While adding this device, the camera can read the
 /// other's code: its pictures go to `frame`, mirrored or not.
-async fn unlock_or_make(identity_path: &std::path::Path, actions: &mut mpsc::UnboundedReceiver<Action>, push: &impl Fn(Snapshot), frame: &impl Fn(Arc<swarm_core::video::Picture>, bool)) -> Option<Identity> {
+async fn unlock_or_make(identity_path: &std::path::Path, actions: &mut mpsc::UnboundedReceiver<Action>, push: &impl Fn(Snapshot), frame: &impl Fn(Arc<swarm_core::video::Picture>, bool)) -> Option<(Identity, Option<String>)> {
     use swarm_app::launch::{self, UnlockFailed};
     let mut showing = if launch::has_identity(identity_path) { Before::Unlock(String::new()) } else { Before::FirstRun(String::new()) };
+    let mut session = (false, false);
+    let mut startup_note = None;
+    if launch::has_identity(identity_path) {
+        let path = identity_path.to_path_buf();
+        match tokio::task::spawn_blocking(move || swarm_app::secret::open_saved(&path)).await {
+            Ok(Ok(Some(identity))) => return Some((identity, None)),
+            Ok(Err(why)) => showing = Before::Unlock(why),
+            _ => {}
+        }
+    }
     let mut suggested = String::new();
     let mut made: Option<Identity> = None;
     let mut scanner: Option<swarm_app::camera::Camera> = None;
@@ -427,9 +449,11 @@ async fn unlock_or_make(identity_path: &std::path::Path, actions: &mut mpsc::Unb
                 if let Err(why) = launch::check_new_passphrase(&pass, &again) {
                     showing = Before::FirstRun(why);
                 } else {
+                    let kept = pass.clone();
                     match slow(Box::new(move || launch::create_identity(&path, &pass).map_err(|e| format!("{e:#}")))).await {
                         Ok(identity) => {
                             named(&identity, &name);
+                            startup_note = swarm_app::secret::keep(&kept, session.0, session.1);
                             showing = Before::Words(identity.recovery_words().iter().map(|w| w.to_string()).collect());
                             made = Some(identity);
                         }
@@ -441,13 +465,16 @@ async fn unlock_or_make(identity_path: &std::path::Path, actions: &mut mpsc::Unb
                 let checked = Identity::from_words(&words).map_err(|e| e.to_string()).and_then(|identity| launch::check_new_passphrase(&pass, &again).map(|()| identity));
                 match checked {
                     Err(why) => showing = Before::FirstRun(why),
-                    Ok(identity) => match slow(Box::new(move || launch::save_new_identity(&path, identity, &pass).map_err(|e| format!("{e:#}")))).await {
-                        Ok(identity) => {
-                            named(&identity, &name);
-                            return Some(identity);
+                    Ok(identity) => {
+                        let kept = pass.clone();
+                        match slow(Box::new(move || launch::save_new_identity(&path, identity, &pass).map_err(|e| format!("{e:#}")))).await {
+                            Ok(identity) => {
+                                named(&identity, &name);
+                                return Some((identity, swarm_app::secret::keep(&kept, session.0, session.1)));
+                            }
+                            Err(e) => showing = Before::Fatal(format!("couldn't save your identity: {e}")),
                         }
-                        Err(e) => showing = Before::Fatal(format!("couldn't save your identity: {e}")),
-                    },
+                    }
                 }
             }
             Action::JoinUser(code, name, pass, again) if matches!(showing, Before::FirstRun(_)) => {
@@ -463,23 +490,29 @@ async fn unlock_or_make(identity_path: &std::path::Path, actions: &mut mpsc::Unb
                         let device = Identity::generate();
                         match joining::join(&code, &device, &name).await {
                             Err(e) => showing = Before::FirstRun(format!("{e:#}")),
-                            Ok(joined) => match slow(Box::new(move || launch::save_joined_identity(&path, joined, &device, &pass).map_err(|e| format!("{e:#}")))).await {
-                                Ok(identity) => return Some(identity),
-                                Err(e) => showing = Before::Fatal(format!("couldn't save your identity: {e}")),
-                            },
+                            Ok(joined) => {
+                                let kept = pass.clone();
+                                match slow(Box::new(move || launch::save_joined_identity(&path, joined, &device, &pass).map_err(|e| format!("{e:#}")))).await {
+                                    Ok(identity) => return Some((identity, swarm_app::secret::keep(&kept, session.0, session.1))),
+                                    Err(e) => showing = Before::Fatal(format!("couldn't save your identity: {e}")),
+                                }
+                            }
                         }
                     }
                 }
             }
             Action::WordsWritten => {
                 if let Some(identity) = made.take() {
-                    return Some(identity);
+                    return Some((identity, startup_note.take()));
                 }
             }
+            Action::PrepareSession(remember, login) => session = (remember, login),
             Action::Unlock(pass) if matches!(showing, Before::Unlock(_)) => {
+                let remember = session;
+                let kept = pass.clone();
                 let tried = tokio::task::spawn_blocking(move || launch::unlock(&path, &pass)).await;
                 match tried {
-                    Ok(Ok(identity)) => return Some(identity),
+                    Ok(Ok(identity)) => return Some((identity, swarm_app::secret::keep(&kept, remember.0, remember.1))),
                     Ok(Err(UnlockFailed::WrongPassphrase)) => showing = Before::Unlock("that isn't the passphrase".into()),
                     Ok(Err(UnlockFailed::Other(e))) => showing = Before::Fatal(format!("{e:#} — it's been left as it is")),
                     Err(e) => showing = Before::Fatal(e.to_string()),
@@ -489,8 +522,13 @@ async fn unlock_or_make(identity_path: &std::path::Path, actions: &mut mpsc::Unb
                 if let Err(why) = launch::check_new_passphrase(&pass, &again) {
                     showing = Before::Unlock(why);
                 } else {
+                    let remember = session;
+                    let kept = pass.clone();
                     match slow(Box::new(move || launch::reset_passphrase(&path, &words, &pass).map_err(|e| format!("{e:#}")))).await {
-                        Ok(identity) => return Some(identity),
+                        Ok(identity) => {
+                            let _ = swarm_app::secret::forget();
+                            return Some((identity, swarm_app::secret::keep(&kept, remember.0, remember.1)));
+                        }
                         Err(why) => showing = Before::Unlock(why),
                     }
                 }
@@ -547,7 +585,25 @@ pub async fn run(ui: crate::Ui, mut actions: mpsc::UnboundedReceiver<Action>, co
     let frame = |picture: Arc<swarm_core::video::Picture>, mirror: bool| {
         ui.show(move |app, window| snapshot::first_run_preview(app, window, &picture, mirror));
     };
-    let Some(identity) = unlock_or_make(&identity_path, &mut actions, &push, &frame).await else { return };
+    let Some((identity, startup_note)) = unlock_or_make(&identity_path, &mut actions, &push, &frame).await else { return };
+    if let Some(note) = startup_note {
+        if let Some(tx) = crate::ACTIONS.get() {
+            let _ = tx.send(Action::Say(swarm_app::notes::Note::warning(note)));
+        }
+    }
+    tokio::spawn(async move {
+        let outcome = tokio::task::spawn_blocking(swarm_app::update::stage_default).await;
+        let note = match outcome {
+            Ok(Ok(Some(text))) => Some(swarm_app::notes::Note::info(text)),
+            Ok(Err(why)) => Some(swarm_app::notes::Note::error(format!("Swarm found an update but didn't install it: {why}"))),
+            _ => None,
+        };
+        if let Some(note) = note {
+            if let Some(tx) = crate::ACTIONS.get() {
+                let _ = tx.send(Action::Say(note));
+            }
+        }
+    });
     let log: swarm_core::node::Logger = match std::env::var_os("SWARM_LOG").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
         Some(file) => {
             let file = std::sync::Mutex::new(file);
@@ -684,6 +740,7 @@ pub async fn run(ui: crate::Ui, mut actions: mpsc::UnboundedReceiver<Action>, co
                     swarm_app::discovery::goodbye();
                     node.shutdown().await;
                     let _ = done.send(());
+                    swarm_app::update::install_staged_and_relaunch();
                     return;
                 }
                 Some(Action::Snapshot(reply)) => {
@@ -1355,6 +1412,25 @@ impl State {
                 }
                 self.refresh();
             }
+            Action::SetUnattended(on) => {
+                match self.selected_entry().cloned() {
+                    Some(Entry::Peer(row)) => self.say(actions::set_unattended(&row, on)),
+                    Some(Entry::Device(device)) if !device.this => self.say(actions::device_unattended(&node, &device, on)),
+                    _ => return,
+                }
+                self.refresh();
+            }
+            Action::ForgetPassphrase => match swarm_app::secret::forget() {
+                Ok(()) => self.say(Note::info("the passphrase is no longer remembered on this computer")),
+                Err(e) => self.say(Note::error(format!("couldn't forget the passphrase: {e}"))),
+            },
+            Action::OpenPrivacy(which) => {
+                swarm_app::privacy::open(if which == 0 { swarm_app::privacy::Pane::Screen } else { swarm_app::privacy::Pane::Accessibility });
+                self.say(Note::info("System Settings is open. Turn Swarm on, then Check again."));
+            }
+            Action::RecheckPrivacy => self.refresh(),
+            Action::Say(note) => self.say(note),
+            Action::PrepareSession(..) => {}
             Action::SetControl(on) => {
                 match self.selected_entry().cloned() {
                     Some(Entry::Peer(row)) => self.say(actions::set_auto_control(&row, Some(on))),
@@ -1496,6 +1572,19 @@ impl State {
                     Setting::VideoSize => self.prefs.set_video_width(&path, swarm_app::prefs::VIDEO_WIDTHS[at(swarm_app::prefs::VIDEO_WIDTHS.len())]),
                     Setting::CallDetails => self.prefs.set_call_info(&path, value != 0),
                     Setting::Notify => self.prefs.set_notify(&path, swarm_app::prefs::Notify::from_index(value)),
+                    Setting::Updates => {
+                        if value == 0 {
+                            swarm_app::update::discard_pending();
+                        }
+                        swarm_app::update::set_enabled(&path, value != 0)
+                    }
+                    Setting::Login => {
+                        let result = if value != 0 { swarm_app::login::enable() } else { swarm_app::login::disable() };
+                        match result {
+                            Ok(()) => Ok(()),
+                            Err(e) => Err(std::io::Error::other(e)),
+                        }
+                    }
                 };
                 if let Err(e) = saved {
                     self.say(Note::error(format!("couldn't save that setting: {e}")));
