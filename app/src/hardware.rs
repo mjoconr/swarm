@@ -24,6 +24,10 @@ pub fn init() {
         swarm_core::video::provide_hardware(Box::new(swarm_media::video_mf::MediaFoundation));
         #[cfg(target_os = "android")]
         swarm_core::video::provide_hardware(Box::new(swarm_media::video_android::MediaCodec));
+        #[cfg(target_os = "ios")]
+        {
+            *NONE_BECAUSE.locked() = swarm_media::video_ios::WHY.to_string();
+        }
         #[cfg(target_os = "linux")]
         match swarm_media::video_nv::Nvidia::find() {
             Ok(nvidia) => swarm_core::video::provide_hardware(Box::new(nvidia)),

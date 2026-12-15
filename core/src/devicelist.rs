@@ -41,7 +41,7 @@ pub fn default_name() -> String {
     if validate_name(&name).is_ok() { name } else { "this device".to_string() }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn host_name() -> Option<String> {
     let mut name: [libc::c_char; 256] = [0; 256];
     if unsafe { libc::gethostname(name.as_mut_ptr(), name.len()) } != 0 {
@@ -56,7 +56,7 @@ fn host_name() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
 fn host_name() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/hostname").or_else(|_| std::fs::read_to_string("/etc/hostname")).ok()
 }

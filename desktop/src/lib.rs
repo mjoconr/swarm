@@ -131,7 +131,7 @@ use tokio::sync::{mpsc, oneshot};
 pub fn run(cover: Option<u64>) -> anyhow::Result<()> {
     control_bar::ON_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
     let ui = AppWindow::new()?;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     wheel_sizes_text(&ui);
     run_in(ui, cover, true)
 }
@@ -145,7 +145,7 @@ pub fn run(cover: Option<u64>) -> anyhow::Result<()> {
 /// were wrong on the user's GNOME desktop, from the start and again once
 /// the wheel had scrolled something. Elsewhere (Wayland, Windows) winit's
 /// ModifiersChanged, which comes from the compositor or Windows itself.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wheel_sizes_text(ui: &AppWindow) {
     use slint::winit_030::winit::event::{MouseScrollDelta, WindowEvent};
     use slint::winit_030::{EventResult, WinitWindowAccessor};
@@ -184,13 +184,13 @@ fn wheel_sizes_text(ui: &AppWindow) {
 }
 
 /// Asks the X server which keys are held, for a window on X11.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct HeldKeys {
     #[cfg(target_os = "linux")]
     x11: swarm_app::remote_x11::HeldKeys,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl HeldKeys {
     /// For `window`, if it's on X11 and the server answers.
     fn of(window: &slint::Window) -> Option<HeldKeys> {
@@ -228,14 +228,14 @@ impl HeldKeys {
 /// touchpad's (or a smooth wheel's) pixels, one each `WheelSteps::PIXELS`
 /// of them, up larger. Never more than one step an event, so one fast
 /// flick doesn't go from smallest to largest.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Default)]
 struct WheelSteps {
     /// Turned towards the next step, not yet a step.
     part: f64,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl WheelSteps {
     const PIXELS: f64 = 60.0;
 
@@ -471,6 +471,22 @@ pub fn run_android(app: slint::android::AndroidApp) -> anyhow::Result<()> {
     run_in(PhoneWindow::new()?, None, false)
 }
 
+/// The phone's window on iOS (ios/): the same layout as Android, in the
+/// foreground. iOS sets HOME to the app's container; Swarm's folder is
+/// `.swarm` there (see `swarm_app::paths`). The log is that folder's
+/// `log`, which Xcode's console does not keep once the app has quit.
+#[cfg(target_os = "ios")]
+pub fn run_ios() -> anyhow::Result<()> {
+    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        let log = std::path::PathBuf::from(home).join(".swarm").join("log");
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::env::set_var("SWARM_LOG", &log);
+    }
+    run_in(PhoneWindow::new()?, None, false)
+}
+
 /// The window the controller drives, whichever it is: what it shows is
 /// handed over on the window's own thread.
 #[derive(Clone)]
@@ -506,7 +522,7 @@ pub(crate) fn dialog_parent(ui: &Ui) -> swarm_app::filedialog::Parent {
     rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default()
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn parent_of(window: &slint::Window) -> swarm_app::filedialog::Parent {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use swarm_app::filedialog::Parent;
@@ -518,7 +534,7 @@ fn parent_of(window: &slint::Window) -> swarm_app::filedialog::Parent {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn parent_of(_window: &slint::Window) -> swarm_app::filedialog::Parent {
     swarm_app::filedialog::Parent::None
 }

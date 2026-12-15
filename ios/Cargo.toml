@@ -1,0 +1,18 @@
+[package]
+name = "swarm-ios"
+version = "4.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+# swarm on iPhone: the executable Xcode (or tools/build-ios.sh) puts in
+# the app bundle. On any other system this package builds an empty
+# program, so `cargo test` still compiles the workspace.
+
+[[bin]]
+name = "swarm-ios"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+swarm-desktop = { path = "../desktop" }
+swarm-app = { path = "../app" }
+anyhow = "1"

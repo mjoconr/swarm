@@ -1,6 +1,7 @@
 //! Webcam capture for the TUI's camera preview (`w`) and video calls:
 //! V4L2 on Linux, Media Foundation on Windows, AVFoundation on macOS,
-//! and Camera2 on Android. Like audio, capture belongs to the front end — core
+//! and Camera2 on Android. iOS (`camera_ios`) lists none yet.
+//! Like audio, capture belongs to the front end — core
 //! will only ever see frames handed to it.
 //!
 //! A thread of its own reads the camera and keeps only the newest frame
@@ -25,6 +26,9 @@ mod android;
 #[cfg(target_os = "macos")]
 #[path = "camera_macos.rs"]
 mod avfoundation;
+#[cfg(target_os = "ios")]
+#[path = "camera_ios.rs"]
+mod ios;
 
 use anyhow::Result;
 #[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
@@ -181,7 +185,12 @@ fn look_for_cameras() -> Vec<Found> {
     numbered(avfoundation::cameras())
 }
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos")))]
+#[cfg(target_os = "ios")]
+fn look_for_cameras() -> Vec<Found> {
+    numbered(ios::cameras())
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos", target_os = "ios")))]
 fn look_for_cameras() -> Vec<Found> {
     Vec::new()
 }
@@ -443,6 +452,9 @@ impl Camera {
     pub fn open_at(want: Size) -> Result<Camera> {
         let choice = std::env::var("SWARM_CAMERA").ok().filter(|s| !s.is_empty());
         let in_settings = || chosen().and_then(|name| found().into_iter().find(|camera| camera.name == name));
+        // iOS (and any other target with no camera yet) never calls this.
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+        let _ = &in_settings;
         match choice.as_deref() {
             Some("test") => Ok(Camera::start_test_pattern(want, false)),
             Some("test-busy") => Ok(Camera::start_test_pattern(want, true)),
@@ -470,7 +482,9 @@ impl Camera {
                 Some(camera) => Ok(camera),
                 None => Camera::start_avfoundation(None, want),
             },
-            #[cfg(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos")))]
+            #[cfg(target_os = "ios")]
+            _ => bail!("TODO(ios): no camera yet. AVFoundation isn't wired up. SWARM_CAMERA=test shows a test pattern"),
+            #[cfg(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos", target_os = "ios")))]
             _ => bail!("cameras aren't supported on this system yet — SWARM_CAMERA=test shows a test pattern"),
             #[cfg(target_os = "linux")]
             None => {

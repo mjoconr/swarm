@@ -150,7 +150,7 @@ fn open_here(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 fn open_here(url: &str) -> anyhow::Result<()> {
     let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
     let mut child = std::process::Command::new(opener)
@@ -168,6 +168,13 @@ fn open_here(url: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "android")]
 fn open_here(_url: &str) -> anyhow::Result<()> {
     anyhow::bail!("no browser hook set")
+}
+
+/// TODO(ios): `UIApplication.shared.open`. The app sets `set_phone`
+/// before the window opens; this is the fallback if it didn't.
+#[cfg(target_os = "ios")]
+fn open_here(_url: &str) -> anyhow::Result<()> {
+    anyhow::bail!("TODO(ios): opening a link is not wired up yet")
 }
 
 #[cfg(test)]

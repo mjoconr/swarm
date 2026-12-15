@@ -30,10 +30,12 @@ pub fn expand_home(path: &Path) -> PathBuf {
 ///   on Windows (not the roaming AppData: a user's keys stay on the
 ///   machine), `~/Library/Application Support/Swarm` on macOS.
 ///
-/// On Android, the app's own storage (`HOME` there) holds `.swarm`.
+/// On Android and iOS, the app's own storage (`HOME` there) holds `.swarm`.
 pub fn data_dir() -> PathBuf {
     let os = if cfg!(target_os = "android") {
         System::Android
+    } else if cfg!(target_os = "ios") {
+        System::Ios
     } else if cfg!(windows) {
         System::Windows
     } else if cfg!(target_os = "macos") {
@@ -47,6 +49,7 @@ pub fn data_dir() -> PathBuf {
 #[derive(Clone, Copy, PartialEq)]
 enum System {
     Android,
+    Ios,
     Windows,
     Mac,
     Unix,
@@ -61,7 +64,7 @@ fn choose_data_dir(os: System, var: impl Fn(&str) -> Option<std::ffi::OsString>,
         return dir.strip_prefix("~").ok().and_then(in_home).unwrap_or(dir);
     }
     let old = in_home(Path::new(".swarm")).unwrap_or_else(|| PathBuf::from(".swarm"));
-    if os == System::Android || exists(&old) {
+    if os == System::Android || os == System::Ios || exists(&old) {
         return old;
     }
     let absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
@@ -121,6 +124,7 @@ mod tests {
             assert_eq!(choose_data_dir(os, env(&[("LOCALAPPDATA", "/c/x")]), home(), old), PathBuf::from("/home/ann/.swarm"));
         }
         assert_eq!(choose_data_dir(System::Android, env(&[]), home(), none), PathBuf::from("/home/ann/.swarm"), "the app's own storage, as ever");
+        assert_eq!(choose_data_dir(System::Ios, env(&[]), home(), none), PathBuf::from("/home/ann/.swarm"), "the app's container, the same way");
         // Said: wherever that is, even with ~/.swarm there.
         assert_eq!(choose_data_dir(System::Unix, env(&[("SWARM_HOME", "/srv/swarm")]), home(), old), PathBuf::from("/srv/swarm"));
         assert_eq!(choose_data_dir(System::Unix, env(&[("SWARM_HOME", "~/elsewhere")]), home(), none), PathBuf::from("/home/ann/elsewhere"));

@@ -284,7 +284,7 @@ fn windows_addresses() -> Vec<(IpAddr, u32)> {
     found
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn look_up_ipv6() -> Vec<(Ipv6Addr, u32)> {
     use socket2::{Domain, Protocol, Socket, Type};
     use std::os::fd::AsRawFd;
@@ -310,7 +310,7 @@ fn look_up_ipv6() -> Vec<(Ipv6Addr, u32)> {
             continue;
         }
         let addr = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in6>() };
-        if !macos_stable_ipv6(socket.as_raw_fd(), entry, addr) {
+        if !apple_stable_ipv6(socket.as_raw_fd(), entry, addr) {
             continue;
         }
         let mut bytes = addr.sin6_addr.s6_addr;
@@ -332,8 +332,10 @@ fn look_up_ipv6() -> Vec<(Ipv6Addr, u32)> {
 
 /// Darwin's getifaddrs has interface flags, but only SIOCGIFAFLAG_IN6
 /// reports whether the particular IPv6 address is temporary or ready.
-#[cfg(target_os = "macos")]
-fn macos_stable_ipv6(fd: libc::c_int, entry: &libc::ifaddrs, addr: &libc::sockaddr_in6) -> bool {
+/// The request is sized for macOS. If the ioctl fails on iOS the address
+/// is kept, so the phone still has one to give out.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn apple_stable_ipv6(fd: libc::c_int, entry: &libc::ifaddrs, addr: &libc::sockaddr_in6) -> bool {
     // Darwin's <netinet6/in6_var.h>. icmp6_ifstat is the biggest union
     // member in in6_ifreq (34 uint64_t counters on both macOS targets).
     #[repr(C)]
@@ -365,12 +367,16 @@ fn macos_stable_ipv6(fd: libc::c_int, entry: &libc::ifaddrs, addr: &libc::sockad
     unsafe {
         libc::strncpy(request.name.as_mut_ptr(), entry.ifa_name, request.name.len() - 1);
         request.data.addr = *addr;
-        libc::ioctl(fd, GET_FLAGS, &mut request as *mut AddressRequest) == 0
-            && request.data.flags & (TENTATIVE | DUPLICATED | DETACHED | DEPRECATED | TEMPORARY | OPTIMISTIC) == 0
+        if libc::ioctl(fd, GET_FLAGS, &mut request as *mut AddressRequest) != 0 {
+            // TODO(ios): confirm `in6_ifreq`'s size against the iOS SDK.
+            // A failed query keeps the address (temporary ones included).
+            return cfg!(target_os = "ios");
+        }
+        request.data.flags & (TENTATIVE | DUPLICATED | DETACHED | DEPRECATED | TEMPORARY | OPTIMISTIC) == 0
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
 fn look_up_ipv6() -> Vec<(Ipv6Addr, u32)> {
     Vec::new()
 }
@@ -400,7 +406,7 @@ fn neighbour_links() -> Option<Vec<u32>> {
     fresh(&LINKS, look_up_links)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 fn look_up_links() -> Option<Vec<u32>> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -422,13 +428,13 @@ fn look_up_links() -> Option<Vec<u32>> {
     Some(found)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 fn look_up_links() -> Option<Vec<u32>> {
     None
 }
 
 /// Whether an interface with these flags (`IFF_*`) can have neighbours.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 fn is_neighbour_link(flags: u32) -> bool {
     let has = |flag: libc::c_int| flags & flag as u32 != 0;
     has(libc::IFF_UP) && has(libc::IFF_RUNNING) && has(libc::IFF_MULTICAST) && !has(libc::IFF_LOOPBACK) && !has(libc::IFF_POINTOPOINT)
@@ -466,7 +472,7 @@ pub fn link_scopes() -> Vec<u32> {
 /// Every IPv4 address on an interface that's up and has a link, loopback
 /// (and, on Android, the carrier's tunnels and mobile data) aside, from
 /// `getifaddrs`.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 fn look_up_ipv4() -> Vec<Ipv4Addr> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -493,7 +499,7 @@ fn look_up_ipv4() -> Vec<Ipv4Addr> {
     found
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
 fn look_up_ipv4() -> Vec<Ipv4Addr> {
     Vec::new()
 }
@@ -600,7 +606,7 @@ pub fn seen_from_outside(node: &swarm_core::node::NodeHandle, peers: &std::colle
 mod tests {
     /// The phone's interfaces as `ip link` showed them: only Wi-Fi (and a
     /// hotspot's, flagged as Wi-Fi is) has neighbours.
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
     #[test]
     fn only_a_link_with_neighbours_is_one_for_link_local_addresses() {
         use libc::{IFF_BROADCAST, IFF_LOOPBACK, IFF_MULTICAST, IFF_NOARP, IFF_POINTOPOINT, IFF_RUNNING, IFF_UP};

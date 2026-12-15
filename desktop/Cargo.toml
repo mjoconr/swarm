@@ -24,7 +24,7 @@ base64 = "0.22"
 # what a field asks of the keyboard (Slint's own window hook).
 i-slint-core = "=1.18.1"
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # The window handle: the X11 window of the bar shown while being
 # controlled, to keep it over the rest (`control_bar`). The window's own
 # events (winit's) before Slint has them: Ctrl and the wheel make the text
@@ -41,6 +41,14 @@ i-slint-common = { version = "=1.18.1", features = ["fontconfig-dlopen"] }
 # window, drawn with OpenGL ES.
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-femtovg", "renderer-software"] }
+
+# iPhone (ios/): winit's UIKit window, drawn by Skia on Metal. Fonts
+# come from Core Text. See docs/IOS.md.
+[target.'cfg(target_os = "ios")'.dependencies]
+# `renderer-software` is the in-memory window (`offscreen`), the same
+# reason the Android target has it. Winit still opens the phone on Skia
+# when Skia is compiled in.
+slint = { version = "1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "renderer-software"] }
 
 [build-dependencies]
 slint-build = "1"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "media", "app", "desktop", "cli", "android"]
+members = ["core", "media", "app", "desktop", "cli", "android", "ios"]
 
 # The echo canceller runs on every 10ms of a call's audio: unoptimised,
 # it's slower than the audio, so debug builds (and their tests) build it

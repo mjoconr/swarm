@@ -1,0 +1,53 @@
+# XcodeGen spec for opening Swarm in Xcode. The CI build does not need
+# this file: tools/build-ios.sh assembles the simulator app on its own.
+#
+#   brew install xcodegen
+#   cd ios && xcodegen generate && open Swarm.xcodeproj
+#
+# Signing is automatic, for team D4M4UVCKA6 and bundle id
+# net.pineview.swarm, so a phone install from Xcode can be signed.
+# tools/build-ios.sh, which CI runs, stays unsigned unless
+# IOS_CODE_SIGN_IDENTITY is set. Keep deploymentTarget in step with
+# MIN_OS in tools/build-ios.sh and MinimumOSVersion in Info.plist.
+name: Swarm
+options:
+  bundleIdPrefix: net.pineview
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: net.pineview.swarm
+    PRODUCT_NAME: Swarm
+    # Cargo fallback shown in the target. The built Info.plist is rewritten
+    # from SWARM_RELEASE_VERSION (or this version) by --stamp-version.
+    MARKETING_VERSION: "4.0.0"
+    CURRENT_PROJECT_VERSION: "4.0.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    DEVELOPMENT_TEAM: D4M4UVCKA6
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGNING_ALLOWED: YES
+    "CODE_SIGN_IDENTITY[sdk=iphoneos*]": "Apple Development"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  Swarm:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    info:
+      path: Info.plist
+    sources:
+      - path: ../assets/icon/ios/Assets.xcassets
+        buildPhase: resources
+    postCompileScripts:
+      - name: Build the Rust app
+        script: |
+          "$SRCROOT/../tools/build-ios.sh" --xcode
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)
+    postBuildScripts:
+      - name: Stamp the release version
+        basedOnDependencyAnalysis: false
+        script: |
+          "$SRCROOT/../tools/build-ios.sh" --stamp-version
