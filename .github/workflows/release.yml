@@ -209,6 +209,8 @@ jobs:
 
       - name: Build unsigned installer
         shell: pwsh
+        env:
+          SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: ./packaging/windows/build-installer.ps1
 
       - uses: actions/attest-build-provenance@v2

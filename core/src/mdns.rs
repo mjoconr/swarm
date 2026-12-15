@@ -407,6 +407,22 @@ mod tests {
         }
     }
 
+    /// A name with spaces, an apostrophe or letters outside ASCII is
+    /// what the TXT record says, and what is heard.
+    #[test]
+    fn a_name_with_spaces_an_apostrophe_or_other_letters_is_heard() {
+        for name in ["Mike O Connor", "O'Connor", "Zoë Ångström", "山田 太郎"] {
+            let mut a = advert();
+            a.name = name.into();
+            a.instance = format!("{name} ({})", token(&[1; 32]));
+            let heard = heard(&answer(&a, TTL));
+            assert_eq!(heard.len(), 1, "{name}");
+            assert_eq!(heard[0].name, name);
+            assert_eq!(heard[0].instance, a.instance);
+            assert_eq!(heard[0].key, a.key);
+        }
+    }
+
     #[test]
     fn an_answer_is_heard_as_it_was_said() {
         let a = advert();

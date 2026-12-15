@@ -421,6 +421,33 @@ mod tests {
         assert!(own_device_addresses(&bare, &key()).unwrap_err().contains("no IP"));
     }
 
+    /// A name with spaces, an apostrophe or letters outside ASCII survives
+    /// the contact code (including one an older client wrote with the
+    /// space still in it, or with lowercase escapes) and can be saved.
+    /// Saving is what failed: the code came apart, then the peers file
+    /// refused the name.
+    #[test]
+    fn a_name_with_spaces_from_a_contact_code_can_be_saved() {
+        use swarm_core::peers::Peer;
+        for name in ["Mike O Connor", "O'Connor", "Zoë Ångström", "山田 太郎"] {
+            let text = line(&key(), &["home.example:5000".into()], &["203.0.113.7".parse().unwrap()], name);
+            assert!(!text.contains(' '), "one line, the name escaped: {text}");
+            let back = parse(&text).expect("a contact line");
+            assert_eq!(back.name, *name);
+            assert_eq!(read(&photographed(&text, 4, Format::Rgb)).expect("read from a picture").name, *name);
+            assert!(swarm_core::peers::validate_name(&back.name).is_ok(), "Save takes {name}");
+            let peer = Peer { name: back.name.clone(), address: back.address_text(), public_key: back.key, cover_bits_per_second: None, cover_required: false };
+            let saved = swarm_core::peers::parse(&format!("{}\n", swarm_core::peers::format_line(&peer))).unwrap();
+            assert_eq!(saved[0].name, *name);
+            assert_eq!(swarm_core::peers::find(&saved, name).unwrap().public_key, key());
+        }
+        let key_text = STANDARD.encode(key());
+        let older = format!("swarm:{key_text}?a=203.0.113.7&n=Mike O Connor");
+        assert_eq!(parse(&older).unwrap().name, "Mike O Connor", "a code from before escapes");
+        let lower = format!("swarm:{key_text}?n=o%27connor");
+        assert_eq!(parse(&lower).unwrap().name, "o'connor", "lowercase escapes");
+    }
+
     #[test]
     fn a_pasted_code_is_read_and_checked_against_the_contact_edited() {
         let line = line(&key(), &[], &["203.0.113.7".parse().unwrap()], "Ann");

@@ -1586,6 +1586,8 @@ mod tests {
         use i_slint_backend_testing::ElementHandle;
         let (ui, _) = chat_window("");
         let app = ui.global::<App>();
+        let added = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        app.on_add_peer({ let added = added.clone(); move |name, address, key, _| added.borrow_mut().extend([name.to_string(), address.to_string(), key.to_string()]) });
         app.set_view(Pane::Peers);
         typed(ui.window(), "a");
         redraw();
@@ -1596,12 +1598,14 @@ mod tests {
         redraw();
         assert!(labelled(&ui, "That isn't a swarm: code. A code starts swarm: and is one line.").is_some());
         code.set_accessible_value("");
-        let line = swarm_app::contact::line(&[9; 32], &[], &["203.0.113.7".parse().unwrap()], "Ann");
+        let line = swarm_app::contact::line(&[9; 32], &[], &["203.0.113.7".parse().unwrap()], "Mike O'Connor");
         code.set_accessible_value(&line);
         redraw();
-        assert_eq!(ui.get_form_filled(), format!("Ann|203.0.113.7|{}", base64::engine::general_purpose::STANDARD.encode([9u8; 32])));
+        let key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        assert_eq!(ui.get_form_filled(), format!("Mike O'Connor|203.0.113.7|{key}"));
         assert!(labelled(&ui, "Filled in from it: check, then Save.").is_some());
-        press(ui.window(), &[slint::platform::Key::Escape.into()]);
+        click(ui.window(), middle(&labelled(&ui, "Save").expect("Save")));
+        assert_eq!(*added.borrow(), ["Mike O'Connor", "203.0.113.7", &key]);
 
         let bob = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         app.set_pd(crate::PeerDetails { shown: true, name: "Bobby".into(), address: "198.51.100.1".into(), key: bob.as_str().into(), ..app.get_pd() });
@@ -1618,6 +1622,43 @@ mod tests {
         redraw();
         assert_eq!(*renamed.borrow(), ["Bobby"], "the name field starts with their name");
         assert_eq!(all_labelled(&ui, "Edit").len(), 2, "back as it was");
+    }
+
+    /// The phone's Add a contact fills the name from a pasted code, spaces
+    /// and an apostrophe included, and Save keeps that name.
+    #[test]
+    fn on_the_phone_a_pasted_code_keeps_a_name_with_spaces() {
+        use base64::Engine as _;
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen { window: window.clone() })).unwrap();
+        let ui = PhoneWindow::new().unwrap();
+        window.set_size(slint::PhysicalSize::new(412, 915));
+        ui.show().unwrap();
+        wire_keys(&ui);
+        let draw = || {
+            let size = window.size();
+            window.request_redraw();
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut vec![slint::platform::software_renderer::Rgb565Pixel::default(); (size.width * size.height) as usize], size.width as usize);
+            });
+        };
+        let app = ui.global::<App>();
+        let added = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        app.on_add_peer({ let added = added.clone(); move |name, address, key, _| added.borrow_mut().extend([name.to_string(), address.to_string(), key.to_string()]) });
+        app.set_view(Pane::Peers);
+        app.set_rows(std::rc::Rc::new(slint::VecModel::from(vec![Row { kind: RowKind::Add, mark: "contact".into(), name: "Add a contact".into(), ..Default::default() }])).into());
+        draw();
+        click(ui.window(), middle(&labelled(&ui, "Add a contact").expect("Add a contact")));
+        draw();
+        assert!(labelled(&ui, "Their code (paste a swarm: code)").is_some());
+        let line = swarm_app::contact::line(&[4; 32], &[], &["203.0.113.7".parse().unwrap()], "Zoë Ångström");
+        ui.invoke_paste_code(line.into());
+        draw();
+        let key = base64::engine::general_purpose::STANDARD.encode([4u8; 32]);
+        assert_eq!(ui.get_form_filled(), format!("Zoë Ångström|203.0.113.7|{key}"));
+        click(ui.window(), middle(&labelled(&ui, "Save").expect("Save")));
+        assert_eq!(*added.borrow(), ["Zoë Ångström", "203.0.113.7", &key]);
     }
 
     /// Whether something with this label (a button's text, say) is on the window.
