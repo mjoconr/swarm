@@ -129,12 +129,16 @@ pub struct Snapshot {
     pub call_details: Vec<Detail>,
     pub preview_shown: bool,
     pub preview_info: String,
+    /// Remember the passphrase, and start at login, are offered.
+    pub session_offered: bool,
+    /// Screen Recording and Accessibility, on a Mac.
+    pub access: crate::AccessShown,
 }
 
 impl Snapshot {
     /// The first-run screen: no identity yet.
     pub fn first_run() -> Snapshot {
-        Snapshot { view: Pane::FirstRun, text_size: 100, settings: crate::SettingsShown { text_size: 1, ..Default::default() }, ..Default::default() }
+        Snapshot { view: Pane::FirstRun, text_size: 100, session_offered: !cfg!(target_os = "android"), settings: crate::SettingsShown { text_size: 1, ..Default::default() }, ..Default::default() }
     }
 
     /// The first-run screen again, saying why the words typed weren't
@@ -145,7 +149,7 @@ impl Snapshot {
 
     /// Asking for the passphrase, and why the last one didn't open it.
     pub fn unlock(why: String) -> Snapshot {
-        Snapshot { view: Pane::Unlock, first_run_error: why, text_size: 100, settings: crate::SettingsShown { text_size: 1, ..Default::default() }, ..Default::default() }
+        Snapshot { view: Pane::Unlock, first_run_error: why, text_size: 100, session_offered: !cfg!(target_os = "android"), settings: crate::SettingsShown { text_size: 1, ..Default::default() }, ..Default::default() }
     }
 
     /// A new identity's 12 recovery words, shown once.
@@ -408,7 +412,15 @@ pub fn build(state: &mut State) -> Snapshot {
                 swarm_app::prefs::PeerOrder::Recent => 2,
             },
             zone_text: time::zone_name().into(),
+            remembered: swarm_app::secret::remembered(),
+            login: swarm_app::login::enabled(),
+            updates: swarm_app::update::enabled(&paths().settings()),
             ..Default::default()
+        },
+        session_offered: !cfg!(target_os = "android"),
+        access: {
+            let access = swarm_app::privacy::access();
+            crate::AccessShown { applies: access.applies, screen: access.screen, control: access.control }
         },
         detected_address: swarm_app::addrs::detected_address(),
         global_addresses: swarm_app::addrs::global_addresses().into_iter().map(|a| a.to_string()).collect(),
@@ -466,6 +478,9 @@ pub fn build(state: &mut State) -> Snapshot {
             Some(swarm_app::remote::Watching::Paused) => Controlling::Paused,
         };
         snap.call.can_control = control.can_ask;
+        if let Some(name) = call.trusted_name(&state.node.paths().settings()) {
+            snap.call.trusted = name.into();
+        }
         if let (Some(video), Some((remote, name))) = (&call.video, call.shown_remote()) {
             snap.call.video_shown = true;
             snap.call.local_on = video.camera.is_some();
@@ -639,6 +654,7 @@ pub fn build(state: &mut State) -> Snapshot {
             snap.pd.calls = row.auto_answer_text().to_string().into();
             snap.pd.answer_index = answer_index(row.auto_answer);
             snap.pd.control = row.auto_control;
+            snap.pd.unattended = swarm_core::settings::unattended(&row.folder.settings(), &row.public_key);
             snap.pd.timer_index = swarm_core::disappearing::CHOICES.iter().position(|c| *c == timer).unwrap_or(0) as i32;
             snap.pd.files = swarm_app::peerbook::receive_text(&row.folder, &row.public_key).into();
             snap.pd.saving = swarm_core::settings::receive_to(&row.folder.settings(), &row.public_key).is_some();
@@ -689,6 +705,7 @@ pub fn build(state: &mut State) -> Snapshot {
                 calls: swarm_app::sidebar::auto_answer_text(swarm_app::devices::auto_answer(&node, &d.key)).into(),
                 answer_index: answer_index(swarm_app::devices::auto_answer(&node, &d.key)),
                 control: swarm_app::devices::auto_control(&node, &d.key),
+                unattended: swarm_core::settings::unattended(&node.paths().settings(), &d.key),
             };
         }
         Some(Entry::Channel(row)) => {
@@ -1116,6 +1133,8 @@ pub fn apply(app: &App, window: &slint::Window, snap: Snapshot) {
     app.set_members_width(snap.members_width as f32);
     app.set_theme(snap.theme);
     app.set_settings(snap.settings.clone());
+    app.set_session_offered(snap.session_offered);
+    app.set_access(snap.access.clone());
     scale(window, snap.text_size);
     app.set_peer(snap.peer.clone());
     app.set_peer_avatar(avatar_image(&snap.peer_avatar));
@@ -1153,7 +1172,24 @@ pub fn apply(app: &App, window: &slint::Window, snap: Snapshot) {
     }
     app.set_ask(snap.ask.clone());
     let control = &snap.control;
-    crate::control_bar::show(control.controller.as_ref().map(|(name, paused)| if *paused { format!("{name} is paused while you use your mouse") } else { format!("{name} is controlling your screen") }));
+    let notice = if let Some((name, paused)) = control.controller.as_ref() {
+        Some(crate::control_bar::Notice {
+            text: if *paused { format!("{name} is paused while you use your mouse") } else { format!("{name} is controlling your screen") },
+            take_back: true,
+            end: !snap.call.trusted.is_empty(),
+            controlling: true,
+        })
+    } else if !snap.call.trusted.is_empty() {
+        Some(crate::control_bar::Notice {
+            text: format!("{} is connected to this computer", snap.call.trusted),
+            take_back: false,
+            end: true,
+            controlling: false,
+        })
+    } else {
+        None
+    };
+    crate::control_bar::show(notice);
     app.set_remote_avatar(avatar_image(&snap.remote_avatar));
     app.set_preview_shown(snap.preview_shown);
     app.set_preview_info(snap.preview_info.into());

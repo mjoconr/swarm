@@ -21,10 +21,10 @@
 //!   which: see `Injector::local_input_at`).
 //!
 //! What's done on the screen goes through an `Injector`: X11's
-//! (`remote_x11`), Wayland's portal (`remote_wayland`) or Windows'
-//! (`remote_win`), or `SWARM_INPUT=log:<file>`, which writes each
-//! thing done to a file, for labs. A desktop with none says why, and
-//! whoever asks is told that.
+//! (`remote_x11`), Wayland's portal (`remote_wayland`), Windows'
+//! (`remote_win`) or macOS's (`remote_macos`), or
+//! `SWARM_INPUT=log:<file>`, which writes each thing done to a file,
+//! for labs. A desktop with none says why, and whoever asks is told that.
 
 use swarm_core::lock::Locked;
 use crate::notes::Note;
@@ -79,8 +79,9 @@ pub trait Injector: Send {
 pub type Opener = Arc<dyn Fn() -> Result<Box<dyn Injector>, String> + Send + Sync>;
 
 /// This desktop's injector: X11's (`remote_x11`), Wayland's
-/// (`remote_wayland`) or Windows' (`remote_win`), or with
-/// `SWARM_INPUT=log:<file>`, what would be done written to a file.
+/// (`remote_wayland`), Windows' (`remote_win`) or macOS's
+/// (`remote_macos`), or with `SWARM_INPUT=log:<file>`, what would be
+/// done written to a file.
 pub fn open_injector() -> Result<Box<dyn Injector>, String> {
     if let Some(path) = std::env::var("SWARM_INPUT").ok().and_then(|v| v.strip_prefix("log:").map(str::to_string)) {
         return LogInjector::open(&path).map(|i| Box::new(i) as Box<dyn Injector>).map_err(|e| format!("couldn't open {path}: {e}"));
@@ -99,7 +100,11 @@ pub fn open_injector() -> Result<Box<dyn Injector>, String> {
     {
         crate::remote_win::WinInjector::open().map(|i| Box::new(i) as Box<dyn Injector>).map_err(|e| format!("{e:#}"))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::remote_macos::MacInjector::open().map(|i| Box::new(i) as Box<dyn Injector>).map_err(|e| format!("{e:#}"))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     Err("controlling this desktop isn't supported yet".to_string())
 }
 

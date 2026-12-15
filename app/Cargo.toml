@@ -38,6 +38,23 @@ zxcvbn = "3"
 rand = "0.8"
 # mDNS sockets on port 5353, shared with the system's own (`discovery`).
 socket2 = { version = "0.6", features = ["all"] }
+# Updates: GitHub's release JSON, the file's hash, and a minisign
+# signature over the hash list. ureq's `tls` is rustls, so this doesn't
+# need OpenSSL.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# Raw deflate, for a release zip. Not the `zip` crate: its extractor has
+# open advisories, and this only needs to unpack store and deflate.
+flate2 = "1"
+minisign-verify = "0.2"
+# The passphrase, remembered on this computer: the login keychain, the
+# Windows credential store, or the Secret Service. Not the kernel
+# keyring, which doesn't follow a login.
+# async-secret-service talks to the Secret Service through zbus. The
+# sync feature links libdbus, which the release build doesn't install.
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust"] }
 
 # Android: to ask how many channels the microphone really opened with
 # and to open it as a call's (the same version cpal uses; API 28 is the
@@ -66,8 +83,11 @@ libloading = "0.8"
 # calls for this device's addresses, local time and the console.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_Media_KernelStreaming", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "Win32_System_Com_StructuredStorage", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Time", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Time", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Registry"] }
 
 # Timing each stage of a video call's pictures (`examples/video_stages.rs`).
 [dev-dependencies]
 openh264 = "0.9.8"
+# Signs a throwaway file so the update check's verifier is tested
+# against minisign's own signer, not a copy of the verifier.
+minisign = "0.7"

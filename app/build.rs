@@ -4,12 +4,16 @@
 //! was last built.
 
 fn main() {
-    for dir in ["src", "manual", "Cargo.toml", "../core/src", "../cli/src", "../desktop/src", "../desktop/ui", "../android/src"] {
+    for dir in ["src", "manual", "Cargo.toml", "../core/src", "../cli/src", "../desktop/src", "../desktop/ui", "../android/src", "../packaging/update/minisign.pub"] {
         println!("cargo:rerun-if-changed={dir}");
     }
     let local = std::process::Command::new("date").arg("+%Y-%m-%d %H:%M").output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     let built = local.filter(|s| !s.is_empty()).unwrap_or_else(utc_now);
     println!("cargo:rustc-env=SWARM_BUILT={built}");
+    println!("cargo:rerun-if-env-changed=SWARM_RELEASE_VERSION");
+    let stamped = std::env::var("SWARM_RELEASE_VERSION").ok().map(|v| v.trim().trim_start_matches('v').to_string()).filter(|v| v.split('.').next().is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
+    let version = stamped.unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into()));
+    println!("cargo:rustc-env=SWARM_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
         let target = std::env::var("TARGET").expect("Cargo target");
@@ -19,8 +23,8 @@ fn main() {
             "macosx",
             &["-target", &target, &version],
             "swarm_macos",
-            &["camera_macos", "filedialog_macos", "screen_macos"],
-            &["AppKit", "AVFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "ScreenCaptureKit"],
+            &["camera_macos", "filedialog_macos", "screen_macos", "privacy_macos", "remote_macos"],
+            &["AppKit", "AVFoundation", "ApplicationServices", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "ScreenCaptureKit"],
         );
     }
 }

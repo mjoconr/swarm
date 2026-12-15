@@ -117,6 +117,37 @@ pub fn device_control(node: &NodeHandle, device: &DeviceInfo, on: Option<bool>) 
     }
 }
 
+/// Lets `row` call, see and control this computer with nothing pressed
+/// here (`on`), or makes them ring and ask again. That is their calls
+/// answered with video, and control allowed as soon as they ask.
+pub fn set_unattended(row: &PeerRow, on: bool) -> Note {
+    let path = row.folder.settings();
+    match swarm_core::settings::set_unattended(&path, &row.public_key, on) {
+        Ok(()) => unattended_note(&row.label, on),
+        Err(e) => Note::error(format!("couldn't save that: {e:#}")),
+    }
+}
+
+/// The same for another of your devices.
+pub fn device_unattended(node: &NodeHandle, device: &DeviceInfo, on: bool) -> Note {
+    if device.this {
+        return Note::error("that's this device — it can't control its own screen");
+    }
+    let path = node.paths().settings();
+    match swarm_core::settings::set_unattended(&path, &device.key, on) {
+        Ok(()) => unattended_note(&crate::devices::label(device), on),
+        Err(e) => Note::error(format!("couldn't save that: {e:#}")),
+    }
+}
+
+fn unattended_note(label: &str, on: bool) -> Note {
+    if on {
+        Note::warning(format!("{label} can call, see and control this computer without asking. A bar stays on screen while they're connected. Untick to make them ask again."))
+    } else {
+        Note::info(format!("{label} has to ask again: calls ring, and control waits for Allow"))
+    }
+}
+
 fn control_note(label: &str, on: bool) -> Note {
     if on {
         Note::warning(format!("{label} may now control your shared screen without asking"))

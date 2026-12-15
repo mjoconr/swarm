@@ -32,9 +32,11 @@ pub mod ipc;
 pub mod jobs;
 pub mod launch;
 pub mod links;
+pub mod login;
 pub mod manual;
 pub mod meter;
 pub mod audio_devices;
+pub mod mac_keys;
 pub mod names;
 pub mod notes;
 pub mod notify;
@@ -45,9 +47,12 @@ mod portal;
 #[cfg(target_os = "linux")]
 pub mod portal_helper;
 pub mod prefs;
+pub mod privacy;
 pub mod progress;
 pub mod prompts;
 pub mod remote;
+#[cfg(target_os = "macos")]
+pub mod remote_macos;
 #[cfg(target_os = "linux")]
 pub mod remote_wayland;
 #[cfg(target_os = "linux")]
@@ -56,11 +61,13 @@ pub mod remote_x11;
 pub mod remote_win;
 pub mod ringtone;
 pub mod screen;
+pub mod secret;
 pub mod sound;
 pub mod sidebar;
 pub mod text;
 pub mod talking;
 pub mod time;
+pub mod update;
 
 pub use swarm_media::{h264, h265, jpeg};
 #[cfg(target_os = "linux")]
