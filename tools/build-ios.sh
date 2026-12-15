@@ -23,6 +23,12 @@
 # Minimum iOS is 16. Keep it in step with ios/Info.plist and
 # ios/project.yml. Installing on a phone from Xcode is docs/IOS-DEVICE.md.
 # See docs/IOS.md for the design.
+#
+# The version in the built Info.plist is SWARM_RELEASE_VERSION when that
+# is major.minor.patch (a release tag, with or without a leading v), and
+# ios/Cargo.toml otherwise. The same rule as the Mac bundle and the APK.
+# `tools/build-ios.sh --stamp-version` writes it into the app Xcode just
+# built. See tools/release-version.sh.
 set -euo pipefail
 
 MIN_OS=16.0
@@ -48,9 +54,38 @@ if [[ ${1:-} == --device ]]; then
   mode=device
 elif [[ ${1:-} == --xcode ]]; then
   mode=xcode
+elif [[ ${1:-} == --stamp-version ]]; then
+  mode=stamp
 elif [[ -n ${1:-} ]]; then
-  echo "Usage: $0 [--device | --xcode]" >&2
+  echo "Usage: $0 [--device | --xcode | --stamp-version]" >&2
   exit 2
+fi
+
+# A release tag (SWARM_RELEASE_VERSION=v4.0.7) is the bundle version.
+# Anything else is the Cargo version. Both strings are three numbers:
+# Apple rejects anything else, and this is what the built Info.plist shows.
+ios_version() {
+  # shellcheck disable=SC1091
+  . "$ROOT/tools/release-version.sh"
+  local version
+  version=$(release_version ios/Cargo.toml)
+  if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Refusing an iOS version Apple would reject: ${version:-empty}" >&2
+    return 1
+  fi
+  printf '%s\n' "$version"
+}
+
+if [[ $mode == stamp ]]; then
+  plist="${TARGET_BUILD_DIR:?--stamp-version needs TARGET_BUILD_DIR}/${INFOPLIST_PATH:?--stamp-version needs INFOPLIST_PATH}"
+  if [[ ! -f $plist ]]; then
+    echo "No built Info.plist at $plist" >&2
+    exit 1
+  fi
+  version=$(ios_version)
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$plist"
+  exit 0
 fi
 
 # Opus's own build (inside audiopus_sys) links whatever pkg-config finds.
@@ -172,9 +207,10 @@ check_ios_binary() {
 }
 
 write_plist() {
-  local dest=$1 executable=$2
-  BUNDLE_ID=$BUNDLE_ID EXECUTABLE_NAME=$executable MARKETING_VERSION=4.0.0 \
-    CURRENT_PROJECT_VERSION=4 PRODUCT_NAME=Swarm OUT=$dest python3 -c '
+  local dest=$1 executable=$2 version
+  version=$(ios_version)
+  BUNDLE_ID=$BUNDLE_ID EXECUTABLE_NAME=$executable MARKETING_VERSION=$version \
+    CURRENT_PROJECT_VERSION=$version PRODUCT_NAME=Swarm OUT=$dest python3 -c '
 import os
 from pathlib import Path
 text = Path("ios/Info.plist").read_text()

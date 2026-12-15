@@ -52,13 +52,17 @@ else
   fail "a tag does not need the Cargo.toml"
 fi
 
-# The Mac bundle, the installer, and the APK all ask this script (or, on
-# Windows, the same three-number rule) for the version they show.
+# The Mac bundle, the installer, the APK and the iPhone app all ask this
+# script (or, on Windows, the same three-number rule) for the version they show.
 grep -q 'release_version cli/Cargo.toml' "$root/tools/build-macos.sh" || fail "build-macos.sh does not stamp the bundle version"
 grep -q 'CFBundleShortVersionString' "$root/tools/build-macos.sh" || fail "Info.plist lost CFBundleShortVersionString"
 grep -q 'CFBundleVersion' "$root/tools/build-macos.sh" || fail "Info.plist lost CFBundleVersion"
 grep -q 'release_version android/Cargo.toml' "$root/tools/build-android.sh" || fail "build-android.sh does not stamp versionName"
 grep -q 'android:versionName=' "$root/tools/build-android.sh" || fail "build-android.sh does not write versionName"
+grep -q 'release_version ios/Cargo.toml' "$root/tools/build-ios.sh" || fail "build-ios.sh does not stamp the bundle version"
+grep -q 'CFBundleShortVersionString' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost CFBundleShortVersionString"
+grep -q 'CFBundleVersion' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost CFBundleVersion"
+grep -q -- '--stamp-version' "$root/ios/project.yml" || fail "Xcode does not stamp the iPhone version"
 
 iss=$root/packaging/windows/swarm.iss
 grep -q 'AppVersion={#MyAppVersion}' "$iss" || fail "AppVersion is not MyAppVersion"

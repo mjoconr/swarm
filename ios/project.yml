@@ -18,8 +18,10 @@ settings:
   base:
     PRODUCT_BUNDLE_IDENTIFIER: net.pineview.swarm
     PRODUCT_NAME: Swarm
+    # Cargo fallback shown in the target. The built Info.plist is rewritten
+    # from SWARM_RELEASE_VERSION (or this version) by --stamp-version.
     MARKETING_VERSION: "4.0.0"
-    CURRENT_PROJECT_VERSION: "4"
+    CURRENT_PROJECT_VERSION: "4.0.0"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     TARGETED_DEVICE_FAMILY: "1,2"
     DEVELOPMENT_TEAM: D4M4UVCKA6
@@ -44,3 +46,8 @@ targets:
           "$SRCROOT/../tools/build-ios.sh" --xcode
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)
+    postBuildScripts:
+      - name: Stamp the release version
+        basedOnDependencyAnalysis: false
+        script: |
+          "$SRCROOT/../tools/build-ios.sh" --stamp-version
