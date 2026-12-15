@@ -37,6 +37,11 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
+; /CURRENTUSER installs under the user's own folder, so a later silent
+; update does not ask for an administrator password.
+PrivilegesRequiredOverridesAllowed=commandline
+CloseApplications=yes
+RestartApplications=no
 MinVersion=10.0
 ; The wizard icon. The installed app and the uninstaller use the icon
 ; embedded in swarm.exe (cli/build.rs).

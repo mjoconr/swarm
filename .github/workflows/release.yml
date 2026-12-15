@@ -44,6 +44,8 @@ jobs:
           sudo ln -sfn "$(g++ -print-file-name=libstdc++.so)" /usr/lib/x86_64-linux-gnu/libstdc++.so
 
       - name: Build
+        env:
+          SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           set -euo pipefail
           . tools/remap.sh
@@ -87,6 +89,8 @@ jobs:
       # tools/build-windows.sh passes --locked. Opus hardening stays off;
       # see the comment in that script.
       - name: Build
+        env:
+          SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           set -euo pipefail
           tools/build-windows.sh
@@ -144,6 +148,8 @@ jobs:
 
       - name: Build Swarm.app
         id: app
+        env:
+          SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           set -euo pipefail
           app=$(tools/build-macos.sh)
@@ -240,9 +246,20 @@ jobs:
           sha256sum -- * | LC_ALL=C sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Sign SHA256SUMS
+        env:
+          SWARM_MINISIGN_SECRET: ${{ secrets.SWARM_MINISIGN_SECRET }}
+        run: packaging/update/sign.sh
+
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/SHA256SUMS
+
+      - name: Attest update signature
+        if: hashFiles('dist/SHA256SUMS.minisig') != ''
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/SHA256SUMS.minisig
 
       - name: Publish
         env:
@@ -251,5 +268,5 @@ jobs:
           set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" \
             --title "${GITHUB_REF_NAME}" \
-            --notes "Built with --locked. SHA256SUMS lists every file. Build provenance attestations are attached to this workflow run. macOS disk images (Swarm-x86_64-apple-darwin.dmg and Swarm-aarch64-apple-darwin.dmg) are Developer ID signed, notarized and stapled when the signing secrets are configured; otherwise they are unsigned and the build log says so. The zipped apps are signed the same way. Swarm-x86_64-windows-setup.exe is an unsigned Inno Setup installer." \
+            --notes "Built with --locked. SHA256SUMS lists every file. When SWARM_MINISIGN_SECRET is set, SHA256SUMS.minisig is a minisign signature of that list, checked by the app before it installs an update. Build provenance attestations are attached to this workflow run. macOS disk images (Swarm-x86_64-apple-darwin.dmg and Swarm-aarch64-apple-darwin.dmg) are Developer ID signed, notarized and stapled when the signing secrets are configured; otherwise they are unsigned and the build log says so. The zipped apps are signed the same way. Swarm-x86_64-windows-setup.exe is an unsigned Inno Setup installer." \
             dist/*

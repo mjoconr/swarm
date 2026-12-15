@@ -97,7 +97,15 @@ pub(crate) fn run_listen(identity_path: PathBuf, peers_path: PathBuf, port: u16,
     use std::io::IsTerminal;
     ensure_single_instance(port)?;
     let rt = tokio::runtime::Runtime::new()?;
-    let identity = if io::stdin().is_terminal() {
+    let identity = if let Some(pass) = swarm_app::secret::load() {
+        match swarm_app::launch::unlock(&identity_path, &pass) {
+            Ok(identity) => identity,
+            Err(_) => {
+                let _ = swarm_app::secret::forget();
+                anyhow::bail!("the passphrase remembered on this computer no longer opens Swarm");
+            }
+        }
+    } else if io::stdin().is_terminal() {
         load_identity(identity_path)?
     } else {
         if !identity_path.exists() {
@@ -180,6 +188,17 @@ pub(crate) fn peer_set_receive(name: String, folder: String, peers_path: PathBuf
     let folder = folder.canonicalize()?;
     swarm_core::settings::set_receive_to(&paths().settings(), &peer.public_key, Some(&folder))?;
     println!("files from {name} are saved to {} without asking", folder.display());
+    Ok(())
+}
+
+pub(crate) fn peer_set_unattended(name: String, on: bool, peers_path: PathBuf) -> Result<()> {
+    let peer = find_peer(&peers_path, &name)?;
+    swarm_core::settings::set_unattended(&paths().settings(), &peer.public_key, on)?;
+    if on {
+        println!("{name} can call, see and control this computer without asking");
+    } else {
+        println!("{name} has to ask again: calls ring, and control waits for an answer");
+    }
     Ok(())
 }
 

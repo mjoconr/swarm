@@ -148,6 +148,26 @@ pub fn set_auto_control(path: &Path, peer: &[u8; 32], on: bool) -> std::io::Resu
     set(path, &auto_control_key(peer), if on { "yes" } else { "no" })
 }
 
+/// Whether `peer` may connect, see this screen and control it with
+/// nothing pressed here. That is the two settings already used for
+/// that, both on: their calls are answered with video when they offer
+/// it, and control is allowed as soon as they ask (the screen shared
+/// for it if it isn't). Off unless both are. Turning it off turns both
+/// off, so they ring and ask again.
+pub fn unattended(path: &Path, peer: &[u8; 32]) -> bool {
+    auto_control(path, peer) && auto_answer(path, peer) == AutoAnswer::VoiceAndVideo
+}
+
+pub fn set_unattended(path: &Path, peer: &[u8; 32], on: bool) -> std::io::Result<()> {
+    if on {
+        set_auto_answer(path, peer, AutoAnswer::VoiceAndVideo)?;
+        set_auto_control(path, peer, true)
+    } else {
+        set_auto_answer(path, peer, AutoAnswer::Off)?;
+        set_auto_control(path, peer, false)
+    }
+}
+
 fn contact_limit_key(peer: &[u8; 32]) -> String {
     format!("limit.{}", URL_SAFE_NO_PAD.encode(peer))
 }
@@ -285,6 +305,26 @@ mod tests {
         assert!(auto_control(&path, &stays));
         assert!(receive_to(&path, &stays).is_some() && named_after_them(&path, &stays));
         assert_eq!(get(&path, "downloads").as_deref(), Some("/home/me"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unattended_is_both_settings_and_turning_it_off_clears_both() {
+        let path = std::env::temp_dir().join(format!("swarm-settings-unattended-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (a, b) = ([3u8; 32], [4u8; 32]);
+        assert!(!unattended(&path, &a));
+        set_unattended(&path, &a, true).unwrap();
+        assert!(unattended(&path, &a));
+        assert_eq!(auto_answer(&path, &a), AutoAnswer::VoiceAndVideo);
+        assert!(auto_control(&path, &a));
+        assert!(!unattended(&path, &b), "no one else");
+        set_auto_answer(&path, &a, AutoAnswer::Voice).unwrap();
+        assert!(!unattended(&path, &a), "voice alone is not the whole thing");
+        set_unattended(&path, &a, true).unwrap();
+        set_unattended(&path, &a, false).unwrap();
+        assert_eq!(auto_answer(&path, &a), AutoAnswer::Off);
+        assert!(!auto_control(&path, &a));
         let _ = std::fs::remove_file(&path);
     }
 
