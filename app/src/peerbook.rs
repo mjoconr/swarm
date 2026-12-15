@@ -55,8 +55,8 @@ fn on_file(path: &Path, name: &str) -> Option<Peer> {
 /// once it's known (a short form of their key until then), following it
 /// when they change it, until they're renamed by hand.
 pub fn add(path: &Path, name: &str, address: &str, key: &str, node: Option<&NodeHandle>) -> Result<String> {
-    let shown = name;
-    let Target { peers: path, folder, name, node } = target(path, name, node);
+    let shown = name.trim();
+    let Target { peers: path, folder, name, node } = target(path, shown, node);
     let (path, name, node) = (path.as_path(), name.as_str(), node.as_ref());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -93,8 +93,9 @@ pub fn add(path: &Path, name: &str, address: &str, key: &str, node: Option<&Node
 /// it, as one added without a name is. Message history stays with them:
 /// it's filed under their key, not their name.
 pub fn update(path: &Path, name: &str, new_name: &str, address: &str, key: &str, node: Option<&NodeHandle>) -> Result<String> {
-    let Target { peers: path, folder, name, node } = target(path, name, node);
+    let Target { peers: path, folder, name, node } = target(path, name.trim(), node);
     let new_name = if folder.dir() == crate::paths().dir() { new_name } else { untagged(new_name) };
+    let new_name = new_name.trim();
     let (path, name, node) = (path.as_path(), name.as_str(), node.as_ref());
     let public_key = decode_key(key)?;
     let old = on_file(path, name);

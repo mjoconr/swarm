@@ -7,6 +7,10 @@
 //! A literal `require` 5th field means this rate is also *required* of
 //! the peer's direction — see `Peer::cover_required`.
 //!
+//! Fields are separated by spaces, unless the name itself has spaces
+//! (`Mike O Connor`), when tabs separate them instead. A line with no
+//! tab is the older form and is read the same way it always was.
+//!
 //! No separate port column: a peer listening on `transport::DEFAULT_PORT`
 //! (1977, same idea as SSH always being port 22 — one less thing to pass
 //! around in an invite) is just given as a bare address. A peer who's
@@ -320,7 +324,7 @@ pub fn parse(input: &str) -> Result<Vec<Peer>, PeersError> {
             continue;
         }
         let line_no = idx + 1;
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = fields_of(line);
         if !(3..=5).contains(&fields.len()) || fields.get(4).is_some_and(|f| *f != "require") {
             return Err(PeersError::Parse {
                 line: line_no,
@@ -349,14 +353,22 @@ pub fn parse(input: &str) -> Result<Vec<Peer>, PeersError> {
     Ok(peers)
 }
 
-/// A name has to fit the file's one-line, whitespace-separated format —
-/// a space would shift every field after it, and a leading `#` would
-/// turn the whole line into a comment.
+/// The fields of one peers-file line. A tab separates fields when the
+/// name has spaces (`Mike O Connor\t2001:db8::1\t<key>`), so the spaces
+/// stay part of the name. A line with no tab is the older
+/// space-separated form, whose names have none.
+fn fields_of(line: &str) -> Vec<&str> {
+    if line.contains('\t') { line.split('\t').map(str::trim).collect() } else { line.split_whitespace().collect() }
+}
+
+/// A name has to fit one field of the peers file: spaces are fine (the
+/// line uses tabs around them), a tab or any other control character
+/// isn't, and a leading `#` would turn the whole line into a comment.
 pub fn validate_name(name: &str) -> Result<(), PeersError> {
-    let problem = if name.is_empty() {
+    let problem = if name.is_empty() || name.trim().is_empty() {
         Some("a contact's name can't be empty")
-    } else if name.chars().any(char::is_whitespace) {
-        Some("a contact's name can't contain spaces")
+    } else if name != name.trim() {
+        Some("a contact's name can't start or end with a space")
     } else if !crate::text::is_single_line(name) {
         Some("a contact's name can't contain control or direction characters")
     } else if name.starts_with('#') {
@@ -370,11 +382,12 @@ pub fn validate_name(name: &str) -> Result<(), PeersError> {
     }
 }
 
-/// A label made from `wanted` (someone's display name, say): spaces
-/// become dashes and a leading `#` goes, so it fits the file. `fallback`
-/// if nothing's left of `wanted`.
+/// A label made from `wanted` (someone's display name, say): kept as
+/// they wrote it, spaces and all. Control characters become spaces, and
+/// a leading `#` goes (it would make the line a comment). `fallback` if
+/// nothing's left of `wanted`.
 pub fn label_from(wanted: &str, fallback: &str) -> String {
-    let base: String = wanted.split_whitespace().collect::<Vec<_>>().join("-").trim_start_matches('#').to_string();
+    let base = crate::text::single_line(wanted).trim().trim_start_matches('#').trim().to_string();
     if base.is_empty() { fallback.to_string() } else { base }
 }
 
@@ -466,12 +479,15 @@ fn write_all(path: &Path, peers: &[Peer]) -> Result<(), PeersError> {
 }
 
 /// One peer's line, in the format `parse` reads back — the 4th
-/// (cover-rate) field is omitted when there isn't one.
+/// (cover-rate) field is omitted when there isn't one. Spaces separate
+/// the fields, unless the name has spaces of its own, when tabs do.
 pub fn format_line(peer: &Peer) -> String {
+    let key = STANDARD.encode(peer.public_key);
+    let sep = if peer.name.chars().any(char::is_whitespace) { "\t" } else { " " };
     match (peer.cover_bits_per_second, peer.cover_required) {
-        (Some(rate), true) => format!("{} {} {} {rate} require", peer.name, peer.address, STANDARD.encode(peer.public_key)),
-        (Some(rate), false) => format!("{} {} {} {rate}", peer.name, peer.address, STANDARD.encode(peer.public_key)),
-        (None, _) => format!("{} {} {}", peer.name, peer.address, STANDARD.encode(peer.public_key)),
+        (Some(rate), true) => format!("{}{sep}{}{sep}{}{sep}{rate}{sep}require", peer.name, peer.address, key),
+        (Some(rate), false) => format!("{}{sep}{}{sep}{}{sep}{rate}", peer.name, peer.address, key),
+        (None, _) => format!("{}{sep}{}{sep}{}", peer.name, peer.address, key),
     }
 }
 
@@ -490,6 +506,9 @@ mod tests {
     fn a_name_with_control_or_direction_characters_is_refused() {
         assert!(validate_name("Ann").is_ok());
         assert!(validate_name("Zoë-Ł").is_ok());
+        assert!(validate_name("Mike O Connor").is_ok());
+        assert!(validate_name("O'Connor").is_ok());
+        assert!(validate_name("  Mike").is_err());
         for wrong in ["evil\u{1b}[2J", "Ann\u{202e}nimda", "\u{2066}Bob", "a\u{7}b"] {
             assert!(validate_name(wrong).is_err(), "{wrong:?}");
         }
@@ -638,7 +657,6 @@ mod tests {
         let all = load(&path).unwrap();
         assert_eq!(all[0], Peer { name: "carol".into(), address: "2001:db8::2".into(), public_key: [1u8; 32], cover_bits_per_second: Some(64_000), cover_required: false });
 
-        assert!(update(&path, "carol", "has space", "2001:db8::2".into(), [1u8; 32]).is_err());
         assert!(add(&path, &Peer { name: "".into(), address: "x".into(), public_key: [3u8; 32], cover_bits_per_second: None, cover_required: false }).is_err());
         assert_eq!(load(&path).unwrap()[0].name, "carol", "a refused rename leaves the file alone");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -702,6 +720,51 @@ mod tests {
         assert_eq!(addrs, expect);
         assert!(validate_address("2001:db8::1,192.168.1.20").is_ok());
         assert!(validate_address(",").is_err());
+    }
+
+    /// Spaces, an apostrophe and letters outside ASCII are a name like
+    /// any other: saved, found, given a cover rate and removed by that
+    /// name. An older space-separated line still reads.
+    #[test]
+    fn a_name_with_spaces_an_apostrophe_or_other_letters_round_trips() {
+        let dir = std::env::temp_dir().join(format!("swarm-peers-spaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers");
+        let names = ["Mike O Connor", "O'Connor", "Zoë Ångström", "山田 太郎"];
+        for (i, name) in names.iter().enumerate() {
+            add(&path, &Peer { name: (*name).into(), address: "2001:db8::5".into(), public_key: [i as u8 + 1; 32], cover_bits_per_second: None, cover_required: false }).unwrap();
+        }
+        add(&path, &Peer { name: "bob".into(), address: "2001:db8::9".into(), public_key: [9; 32], cover_bits_per_second: None, cover_required: false }).unwrap();
+        let all = load(&path).unwrap();
+        assert_eq!(all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Mike O Connor", "O'Connor", "Zoë Ångström", "山田 太郎", "bob"]);
+        for name in names {
+            assert_eq!(find(&all, name).unwrap().name, name);
+            set_cover(&path, name, Some(32_000), true).unwrap();
+        }
+        let text = crate::store::read(&path).unwrap();
+        assert!(text.contains("Mike O Connor\t2001:db8::5\t"), "tabs keep the spaces in the name: {text}");
+        assert!(text.contains("bob 2001:db8::9 "), "a name without spaces stays space-separated");
+        let mike = load(&path).unwrap().into_iter().find(|p| p.name == "Mike O Connor").unwrap();
+        assert_eq!((mike.cover_bits_per_second, mike.cover_required), (Some(32_000), true));
+        update(&path, "O'Connor", "Mary O'Connor", "2001:db8::8".into(), [2; 32]).unwrap();
+        assert_eq!(find(&load(&path).unwrap(), "Mary O'Connor").unwrap().address, "2001:db8::8");
+        assert!(remove(&path, "山田 太郎").unwrap());
+        assert!(find(&load(&path).unwrap(), "山田 太郎").is_err());
+        let again = Peer { name: "Mike O Connor".into(), address: "2001:db8::1".into(), public_key: [8; 32], cover_bits_per_second: None, cover_required: false };
+        add(&path, &again).unwrap();
+        assert!(matches!(find(&load(&path).unwrap(), "Mike O Connor"), Err(Lookup::Several(..))));
+        let told = format!("Mike O Connor~{}", &again.handle()[..6]);
+        assert_eq!(find(&load(&path).unwrap(), &told).unwrap().public_key, [8; 32]);
+        let key = STANDARD.encode([7u8; 32]);
+        assert_eq!(parse(&format!("bob 2001:db8::1 {key}\n")).unwrap()[0].name, "bob", "an older line");
+        let spaced = parse(&format!("Mike O Connor\t2001:db8::1\t{key}\t64000\trequire\n")).unwrap();
+        assert_eq!((spaced[0].name.as_str(), spaced[0].cover_bits_per_second, spaced[0].cover_required), ("Mike O Connor", Some(64_000), true));
+        assert_eq!(label_from("Mike O Connor", "x"), "Mike O Connor");
+        assert_eq!(label_from("  #O'Connor", "x"), "O'Connor");
+        assert_eq!(label_from("Zoë Ångström", "x"), "Zoë Ångström");
+        assert_eq!(label_from("\n#", "fallback"), "fallback");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -572,6 +572,12 @@ mod tests {
         }
         on_packet(&mdns::answer(&advert, 0), from, &None, &mut None);
         assert!(!shared().heard.contains_key(&([3; 32], "Ann (phone)".to_string())));
+        let named = Advert { instance: "Mike O Connor (ab12cd)".into(), name: "Mike O'Connor".into(), ..advert.clone() };
+        on_packet(&mdns::answer(&named, mdns::TTL), from, &None, &mut None);
+        assert_eq!(shared().heard[&([3; 32], "Mike O Connor (ab12cd)".into())].0, "Mike O'Connor");
+        let code = crate::contact::parse(&Nearby { key: [3; 32], name: "Mike O'Connor".into(), addresses: vec!["192.168.1.9".into()], known: false }.code()).unwrap();
+        assert_eq!(code.name, "Mike O'Connor");
+        assert_eq!(code.addresses, ["192.168.1.9"]);
         browse(false);
         assert!(shared().heard.is_empty(), "forgotten once the form closes");
         on_packet(&mdns::answer(&advert, mdns::TTL), from, &None, &mut None);

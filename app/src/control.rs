@@ -483,6 +483,17 @@ mod tests {
         peers::add(&node.paths().peers(), &bob).unwrap();
         assert_eq!(ask(&dir, "ADD_PEER\nbob\n").await, "OK\n");
         assert!(node.peer_status("bob").is_some(), "the node has bob");
+        let mike = Peer { name: "Mike O Connor".into(), address: "[::1]:9".into(), public_key: [6; 32], cover_bits_per_second: None, cover_required: false };
+        peers::add(&node.paths().peers(), &mike).unwrap();
+        assert_eq!(ask(&dir, "ADD_PEER\nMike O Connor\n").await, "OK\n");
+        assert!(node.peer_status("Mike O Connor").is_some(), "a name with spaces is still the name");
+        let grouped = ask(&dir, "GROUP_NEW\nMike O Connor\n").await;
+        assert!(grouped.starts_with("OK "), "{grouped}");
+        let (tag, maker) = grouped.trim_end().strip_prefix("OK ").and_then(|rest| rest.split_once(' ')).unwrap();
+        let again = ask(&dir, &format!("GROUP_ADD\n{tag}\n{maker}\nMike O Connor\n")).await;
+        assert!(again.contains("in it already"), "{again}");
+        let ping = ask(&dir, "PING\nO'Connor\n").await;
+        assert!(ping.starts_with("ERROR ") && ping.contains("no contact"), "{ping}");
         assert_eq!(ask(&dir, &format!("REMOVE_PEER\nbob\n{}\ndelete\n", STANDARD.encode([5u8; 32]))).await, "OK\n");
         assert!(node.peer_status("bob").is_none(), "and doesn't now");
 

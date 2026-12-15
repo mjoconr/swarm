@@ -81,6 +81,10 @@ export component PhoneWindow inherits Window {
     property <CodeRead> code-read: App.read-code(f-code, peer-form == 2 ? App.pd.key : "");
     property <bool> form-wide: peer-form == 1 || peer-form == 3;
     changed form-wide => { App.browse(form-wide); }
+    // What the peer form holds, for the tests.
+    out property <string> form-filled: f-name + "|" + f-address + "|" + f-key;
+    // For tests: as if Their code was pasted.
+    public function paste-code(code: string) { f-code = code; }
     changed f-code => {
         if (code-read.ok) {
             if (peer-form == 1 && f-name == "") { f-name = code-read.name; }

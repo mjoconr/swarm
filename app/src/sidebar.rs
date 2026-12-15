@@ -151,11 +151,10 @@ impl RequestRow {
     }
 
     /// A peers-file name to start adding them with: their display name
-    /// made to fit (see `peers::validate_name`), or a short form of their
-    /// key.
+    /// as they wrote it (see `peers::label_from`), or a short form of
+    /// their key.
     pub fn suggested_peer_name(&self) -> String {
-        let from_display: String =
-            self.name.as_deref().unwrap_or("").split_whitespace().collect::<Vec<_>>().join("-").trim_start_matches('#').to_string();
+        let from_display = peers::label_from(self.name.as_deref().unwrap_or(""), "");
         if from_display.is_empty() { names::short_key(&self.public_key) } else { from_display }
     }
 }
@@ -828,6 +827,17 @@ fn cover_tag(node: &NodeHandle, name: &str, own: Option<u64>, required: bool) ->
 #[cfg(test)]
 mod tests {
     use super::{moved_news, Adding, Closed, DeviceInfo, Entry, FollowRow, Section, Sidebar};
+
+    /// A request suggests the name they gave, spaces and an apostrophe
+    /// included, not a dashed stand-in.
+    #[test]
+    fn a_request_suggests_their_name_as_they_gave_it() {
+        use super::RequestRow;
+        let row = RequestRow { public_key: [3; 32], address: String::new(), name: Some("Mike O'Connor".into()), folder: swarm_core::node::Paths::new(std::path::Path::new(".")) };
+        assert_eq!(row.suggested_peer_name(), "Mike O'Connor");
+        let none = RequestRow { name: None, ..row };
+        assert_eq!(none.suggested_peer_name(), crate::names::short_key(&[3; 32]));
+    }
 
     /// Muted, a group's sound and notification go by what names you
     /// alone; its tag says `@` while something does, else `muted`.

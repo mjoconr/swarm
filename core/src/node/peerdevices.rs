@@ -26,7 +26,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// What comes between a user's handle or name and their device's in a
-/// device's entry. Neither has spaces, so it's never part of one.
+/// device's entry. The device's part is six letters or digits, so a
+/// name that itself has spaces — or " #" in it — isn't taken for one.
 const DEVICE_MARK: &str = " #";
 
 /// `device`'s entry, one of `user_name`'s devices: given the user's
@@ -40,7 +41,10 @@ pub(super) fn entry_name(user_name: &str, device: &[u8; 32]) -> String {
 /// The user's part of an entry's handle or log name: a device's without
 /// the device; anyone else's as it is.
 pub fn user_name(name: &str) -> &str {
-    name.split_once(DEVICE_MARK).map_or(name, |(user, _)| user)
+    match name.rsplit_once(DEVICE_MARK) {
+        Some((user, device)) if device.len() == 6 && device.bytes().all(|b| b.is_ascii_alphanumeric()) => user,
+        _ => name,
+    }
 }
 
 fn file(ctx: &Ctx) -> std::path::PathBuf {
@@ -273,5 +277,23 @@ pub(super) fn hear_devices(ctx: &Ctx, user: &[u8; 32], from: &[u8; 32], devices:
         if let Some(name) = woken {
             log!(ctx, "{name}: told where a device of theirs not met yet may be");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A contact's name can have spaces, or " #" in it: only the device's
+    /// own six letters at the end are that, so the name comes back whole.
+    #[test]
+    fn a_name_with_spaces_is_not_part_of_the_device_mark() {
+        let device = [7u8; 32];
+        for name in ["Mike O Connor", "O'Connor", "Zoë Ångström", "Ann #note"] {
+            let entry = entry_name(name, &device);
+            assert_eq!(user_name(&entry), name, "{entry}");
+            assert_eq!(user_name(name), name, "a name on its own");
+        }
+        assert_eq!(user_name(&entry_name(&STANDARD.encode([1u8; 32]), &device)).len(), STANDARD.encode([1u8; 32]).len());
     }
 }
