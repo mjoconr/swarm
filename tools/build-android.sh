@@ -81,6 +81,10 @@ javac -encoding UTF-8 --release 11 -nowarn -classpath "$PLATFORM" -d "$APP/class
 # A development build is debuggable: `adb shell run-as com.cwne88.swarm …`
 # runs as the app, with only what Android lets it do.
 if [ -n "${SWARM_DEV_APK:-}" ]; then DEBUG=--debug-mode; else DEBUG=; fi
+if [ ! -f android/res/mipmap-mdpi/ic_launcher.png ]; then
+  echo "missing launcher icons in android/res. Run tools/generate-icons.py." >&2
+  exit 1
+fi
 # versionName is the tag on a release build (SWARM_RELEASE_VERSION=v4.0.5)
 # and the Cargo version otherwise. versionCode stays as the manifest has
 # it: Android orders installs by that integer, not by the name.
@@ -92,7 +96,9 @@ if ! grep -q "android:versionName=\"$version\"" "$manifest"; then
   echo "Could not set Android versionName to $version" >&2
   exit 1
 fi
-"$TOOLS"aapt2 link $DEBUG -o "$APP/unsigned.apk" --manifest "$manifest" -I "$PLATFORM"
+# Launcher icons, including the adaptive icon (mipmap-anydpi-v26).
+"$TOOLS"aapt2 compile --dir android/res -o "$APP/resources.zip"
+"$TOOLS"aapt2 link $DEBUG -o "$APP/unsigned.apk" --manifest "$manifest" -I "$PLATFORM" "$APP/resources.zip"
 (cd "$APP/apk" && zip -qr "$APP/unsigned.apk" classes.dex lib)
 "$TOOLS"zipalign -p -f 4 "$APP/unsigned.apk" "$APP/aligned.apk"
 if [ -n "${SWARM_DEV_APK:-}" ]; then
