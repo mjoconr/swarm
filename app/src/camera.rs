@@ -452,6 +452,9 @@ impl Camera {
     pub fn open_at(want: Size) -> Result<Camera> {
         let choice = std::env::var("SWARM_CAMERA").ok().filter(|s| !s.is_empty());
         let in_settings = || chosen().and_then(|name| found().into_iter().find(|camera| camera.name == name));
+        // iOS (and any other target with no camera yet) never calls this.
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+        let _ = &in_settings;
         match choice.as_deref() {
             Some("test") => Ok(Camera::start_test_pattern(want, false)),
             Some("test-busy") => Ok(Camera::start_test_pattern(want, true)),

@@ -58,7 +58,10 @@ in `ios/project.yml`.
 
 Swarm is on Slint 1.18.1. On iOS that release uses the winit backend
 and the Skia renderer on Metal. The features on the iOS dependency are
-`std`, `compat-1-2`, `backend-winit` and `renderer-skia`. FemtoVG's
+`std`, `compat-1-2`, `backend-winit`, `renderer-skia` and
+`renderer-software`. The software renderer is only so the shared
+in-memory snapshot code type-checks, the same as on Android. Winit
+still opens the phone window with Skia when Skia is compiled in. FemtoVG's
 OpenGL path is the Android renderer, and `renderer-skia-opengl` is the
 combination Slint's own notes say to leave off on iOS. Fonts come from
 Core Text. The desktop dependency's `fontconfig-dlopen` feature stays

@@ -45,7 +45,10 @@ slint = { version = "1", default-features = false, features = ["std", "compat-1-
 # iPhone (ios/): winit's UIKit window, drawn by Skia on Metal. Fonts
 # come from Core Text. See docs/IOS.md.
 [target.'cfg(target_os = "ios")'.dependencies]
-slint = { version = "1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia"] }
+# `renderer-software` is the in-memory window (`offscreen`), the same
+# reason the Android target has it. Winit still opens the phone on Skia
+# when Skia is compiled in.
+slint = { version = "1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "renderer-software"] }
 
 [build-dependencies]
 slint-build = "1"
