@@ -941,4 +941,19 @@ mod tests {
         assert!(!keeps_nothing(&Some(Command::Transfers), &identity));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// `swarm contact add` and `swarm contact unattended` take the name
+    /// as one argument, spaces, apostrophe and all.
+    #[test]
+    fn contact_commands_keep_a_name_with_spaces() {
+        let add = Cli::try_parse_from(["swarm", "contact", "add", "Mike O Connor", "2001:db8::5", "AAAA"]).unwrap_or_else(|e| panic!("{e}"));
+        let Some(Command::Contact { action: ContactCommand::Add { name, address, key, .. } }) = add.command else { panic!("not contact add") };
+        assert_eq!((name.as_str(), address.as_str(), key.as_str()), ("Mike O Connor", "2001:db8::5", "AAAA"));
+        let named = Cli::try_parse_from(["swarm", "contact", "unattended", "O'Connor", "on"]).unwrap_or_else(|e| panic!("{e}"));
+        let Some(Command::Contact { action: ContactCommand::Unattended { name, on, .. } }) = named.command else { panic!("not unattended") };
+        assert_eq!((name.as_str(), on.as_str()), ("O'Connor", "on"));
+        let letters = Cli::try_parse_from(["swarm", "contact", "add", "Zoë Ångström", "203.0.113.7", "BBBB"]).unwrap_or_else(|e| panic!("{e}"));
+        let Some(Command::Contact { action: ContactCommand::Add { name, .. } }) = letters.command else { panic!("not contact add") };
+        assert_eq!(name, "Zoë Ångström");
+    }
 }

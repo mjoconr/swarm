@@ -1447,11 +1447,11 @@ mod tests {
     #[test]
     fn a_contact_line_fills_the_peer_form() {
         let key = [9u8; 32];
-        let line = swarm_app::contact::line(&key, &[], &["203.0.113.7".parse().unwrap()], "Ann");
+        let line = swarm_app::contact::line(&key, &[], &["203.0.113.7".parse().unwrap()], "Mike O'Connor");
         let blank = |kind, name: &str| PeerForm { kind, target: None, step: 1, name: name.into(), address: String::new(), pubkey: String::new(), cover: String::new(), request: None };
         let mut form = blank(PeerFormKind::Add, "");
         assert!(from_contact_line(&mut form, &line));
-        assert_eq!((form.name.as_str(), form.address.as_str(), form.step), ("Ann", "203.0.113.7", 3));
+        assert_eq!((form.name.as_str(), form.address.as_str(), form.step), ("Mike O'Connor", "203.0.113.7", 3));
         assert_eq!(peerbook::decode_key(&form.pubkey).unwrap(), key);
         let mut named = blank(PeerFormKind::Add, "Annie");
         assert!(from_contact_line(&mut named, &line));
