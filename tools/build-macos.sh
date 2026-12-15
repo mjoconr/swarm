@@ -50,7 +50,16 @@ fi
 if [[ ${min_os%%.*} -lt ${minimum_supported_os%%.*} ]]; then
   min_os=$minimum_supported_os
 fi
-version=$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' cli/Cargo.toml)
+# A release tag (SWARM_RELEASE_VERSION=v4.0.5) is the bundle version.
+# Anything else is the Cargo version. Both strings are three numbers:
+# Apple rejects anything else at notarization, and this is written
+# before the bundle is signed.
+. tools/release-version.sh
+version=$(release_version cli/Cargo.toml)
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Refusing a bundle version Apple would reject: ${version:-empty}" >&2
+  exit 1
+fi
 
 mkdir -p "$output"
 # Stage outside synced folders, whose Finder metadata can invalidate a

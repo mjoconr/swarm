@@ -85,9 +85,20 @@ if [ ! -f android/res/mipmap-mdpi/ic_launcher.png ]; then
   echo "missing launcher icons in android/res. Run tools/generate-icons.py." >&2
   exit 1
 fi
+# versionName is the tag on a release build (SWARM_RELEASE_VERSION=v4.0.5)
+# and the Cargo version otherwise. versionCode stays as the manifest has
+# it: Android orders installs by that integer, not by the name.
+. tools/release-version.sh
+version=$(release_version android/Cargo.toml)
+manifest=$APP/AndroidManifest.xml
+sed "s/android:versionName=\"[^\"]*\"/android:versionName=\"$version\"/" android/AndroidManifest.xml > "$manifest"
+if ! grep -q "android:versionName=\"$version\"" "$manifest"; then
+  echo "Could not set Android versionName to $version" >&2
+  exit 1
+fi
 # Launcher icons, including the adaptive icon (mipmap-anydpi-v26).
 "$TOOLS"aapt2 compile --dir android/res -o "$APP/resources.zip"
-"$TOOLS"aapt2 link $DEBUG -o "$APP/unsigned.apk" --manifest android/AndroidManifest.xml -I "$PLATFORM" "$APP/resources.zip"
+"$TOOLS"aapt2 link $DEBUG -o "$APP/unsigned.apk" --manifest "$manifest" -I "$PLATFORM" "$APP/resources.zip"
 (cd "$APP/apk" && zip -qr "$APP/unsigned.apk" classes.dex lib)
 "$TOOLS"zipalign -p -f 4 "$APP/unsigned.apk" "$APP/aligned.apk"
 if [ -n "${SWARM_DEV_APK:-}" ]; then

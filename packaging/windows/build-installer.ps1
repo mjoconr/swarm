@@ -41,13 +41,26 @@ if ($exe.Length -lt 1MB) {
   throw "swarm.exe looks too small ($($exe.Length) bytes) to be the release binary"
 }
 
-$version = $null
-if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') {
-  $version = $Matches[1]
-} else {
-  $cargo = Get-Content (Join-Path $root 'cli\Cargo.toml') -Raw
+# Same rule as tools/release-version.sh: a tag of major.minor.patch
+# (SWARM_RELEASE_VERSION, or GITHUB_REF_NAME on a tag build), otherwise
+# the version in cli/Cargo.toml. Passed to iscc as /DMyAppVersion, which
+# is the installer's file version and the Add or Remove Programs version.
+function Get-BundleVersion([string]$Raw) {
+  if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+  $stamped = $Raw.Trim().TrimStart('v')
+  if ($stamped -match '^[0-9]+\.[0-9]+\.[0-9]+$') { return $stamped }
+  return $null
+}
+
+$version = Get-BundleVersion $env:SWARM_RELEASE_VERSION
+if (-not $version -and $env:GITHUB_REF_TYPE -eq 'tag') {
+  $version = Get-BundleVersion $env:GITHUB_REF_NAME
+}
+if (-not $version) {
+  $cargoToml = Join-Path $root 'cli\Cargo.toml'
+  $cargo = Get-Content $cargoToml -Raw
   if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
-    throw "Could not read the version from cli/Cargo.toml"
+    throw "Could not read a major.minor.patch version from $cargoToml"
   }
   $version = $Matches[1]
 }

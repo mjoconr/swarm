@@ -1,7 +1,11 @@
-//! Stamps the build with when it was made (`swarm_app::BUILT`): shown at
-//! the top of the Help tab and by `swarm --version`. Made again whenever
-//! the source of any part of Swarm changes, so a build says when its code
-//! was last built.
+//! Stamps the build with when it was made (`swarm_app::BUILT`) and which
+//! release it is (`SWARM_VERSION`, shown with the date as
+//! `swarm_app::VERSION`). A tag's `SWARM_RELEASE_VERSION` is that release.
+//! Any other build uses the Cargo package version. The updater compares
+//! the bare stamp, not the words around it. Made again whenever the source
+//! of any part of Swarm changes, so a build says when its code was last built.
+
+include!("version_stamp.rs");
 
 fn main() {
     for dir in ["src", "manual", "Cargo.toml", "../core/src", "../cli/src", "../desktop/src", "../desktop/ui", "../android/src", "../packaging/update/minisign.pub"] {
@@ -10,9 +14,11 @@ fn main() {
     let local = std::process::Command::new("date").arg("+%Y-%m-%d %H:%M").output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     let built = local.filter(|s| !s.is_empty()).unwrap_or_else(utc_now);
     println!("cargo:rustc-env=SWARM_BUILT={built}");
+    println!("cargo:rerun-if-changed=version_stamp.rs");
     println!("cargo:rerun-if-env-changed=SWARM_RELEASE_VERSION");
-    let stamped = std::env::var("SWARM_RELEASE_VERSION").ok().map(|v| v.trim().trim_start_matches('v').to_string()).filter(|v| v.split('.').next().is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
-    let version = stamped.unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into()));
+    let release = std::env::var("SWARM_RELEASE_VERSION").ok();
+    let cargo = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let version = stamped_version(release.as_deref(), &cargo);
     println!("cargo:rustc-env=SWARM_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
