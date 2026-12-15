@@ -43,6 +43,9 @@ PrivilegesRequiredOverridesAllowed=commandline
 CloseApplications=yes
 RestartApplications=no
 MinVersion=10.0
+; The wizard icon. The installed app and the uninstaller use the icon
+; embedded in swarm.exe (cli/build.rs).
+SetupIconFile={#RepoRoot}\assets\icon\windows\swarm.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 LicenseFile={#RepoRoot}\LICENCE
 

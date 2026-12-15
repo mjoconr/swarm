@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img">
+  <title>Swarm</title>
+  <desc>Full-bleed square. Platforms that mask the icon use this.</desc>
+  <defs></defs>
+  <g id="icon">
+    <rect id="background" width="1024" height="1024" fill="#2E3034"/>
+    <g id="mark">
+    <path id="centre-fill" d="M 616.00,512.00 L 564.00,602.07 L 460.00,602.07 L 408.00,512.00 L 460.00,421.93 L 564.00,421.93 Z" fill="#FF7C00" stroke="none"/>
+    <g id="hexes" fill="none" stroke="#FF7C00" stroke-width="22.00" stroke-linejoin="miter" stroke-miterlimit="4">
+      <path d="M 616.00,512.00 L 564.00,602.07 L 460.00,602.07 L 408.00,512.00 L 460.00,421.93 L 564.00,421.93 Z"/>
+      <path d="M 616.00,331.87 L 564.00,421.93 L 460.00,421.93 L 408.00,331.87 L 460.00,241.80 L 564.00,241.80 Z"/>
+      <path d="M 616.00,692.13 L 564.00,782.20 L 460.00,782.20 L 408.00,692.13 L 460.00,602.07 L 564.00,602.07 Z"/>
+      <path d="M 460.00,421.93 L 408.00,512.00 L 304.00,512.00 L 252.00,421.93 L 304.00,331.87 L 408.00,331.87 Z"/>
+      <path d="M 772.00,421.93 L 720.00,512.00 L 616.00,512.00 L 564.00,421.93 L 616.00,331.87 L 720.00,331.87 Z"/>
+      <path d="M 460.00,602.07 L 408.00,692.13 L 304.00,692.13 L 252.00,602.07 L 304.00,512.00 L 408.00,512.00 Z"/>
+      <path d="M 772.00,602.07 L 720.00,692.13 L 616.00,692.13 L 564.00,602.07 L 616.00,512.00 L 720.00,512.00 Z"/>
+    </g>
+    <g id="lock">
+      <rect x="456.16" y="492.13" width="111.68" height="86.46" rx="17.87" fill="#2E3034"/><path d="M 483.80,509.44 L 483.80,492.13 A 28.20,28.20 0 0 1 540.20,492.13 L 540.20,509.44" fill="none" stroke="#2E3034" stroke-width="17.31" stroke-linecap="butt" stroke-linejoin="round"/><circle cx="512.00" cy="524.98" r="14.52" fill="#FF7C00"/><path fill="#FF7C00" d="M 505.32,529.34 L 518.68,529.34 L 515.19,549.67 L 508.81,549.67 Z"/>
+    </g>
+    <g id="orbit-arcs" fill="none" stroke="#FF7C00" stroke-width="12.00" stroke-linecap="round">
+      <path d="M 541.63,173.29 A 340.00,340.00 0 0 1 639.37,196.76"/>
+      <path d="M 321.87,230.13 A 340.00,340.00 0 0 1 412.59,186.86"/>
+      <path d="M 790.51,707.02 A 340.00,340.00 0 0 1 721.32,779.92"/>
+      <path d="M 851.17,488.28 A 340.00,340.00 0 0 1 843.29,588.48"/>
+      <path d="M 203.86,655.69 A 340.00,340.00 0 0 1 175.31,559.32"/>
+      <path d="M 362.95,817.59 A 340.00,340.00 0 0 1 280.12,760.66"/>
+    </g>
+    <g id="orbit-dots" fill="#FF7C00" stroke="none">
+      <circle cx="476.46" cy="173.86" r="26.00"/>
+      <circle cx="822.61" cy="650.29" r="26.00"/>
+      <circle cx="236.93" cy="711.85" r="26.00"/>
+    </g>
+    </g>
+  </g>
+</svg>

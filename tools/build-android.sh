@@ -81,7 +81,13 @@ javac -encoding UTF-8 --release 11 -nowarn -classpath "$PLATFORM" -d "$APP/class
 # A development build is debuggable: `adb shell run-as com.cwne88.swarm …`
 # runs as the app, with only what Android lets it do.
 if [ -n "${SWARM_DEV_APK:-}" ]; then DEBUG=--debug-mode; else DEBUG=; fi
-"$TOOLS"aapt2 link $DEBUG -o "$APP/unsigned.apk" --manifest android/AndroidManifest.xml -I "$PLATFORM"
+if [ ! -f android/res/mipmap-mdpi/ic_launcher.png ]; then
+  echo "missing launcher icons in android/res. Run tools/generate-icons.py." >&2
+  exit 1
+fi
+# Launcher icons, including the adaptive icon (mipmap-anydpi-v26).
+"$TOOLS"aapt2 compile --dir android/res -o "$APP/resources.zip"
+"$TOOLS"aapt2 link $DEBUG -o "$APP/unsigned.apk" --manifest android/AndroidManifest.xml -I "$PLATFORM" "$APP/resources.zip"
 (cd "$APP/apk" && zip -qr "$APP/unsigned.apk" classes.dex lib)
 "$TOOLS"zipalign -p -f 4 "$APP/unsigned.apk" "$APP/aligned.apk"
 if [ -n "${SWARM_DEV_APK:-}" ]; then

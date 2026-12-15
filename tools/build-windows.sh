@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds target/release/swarm.exe for Windows (10 and later) from Linux.
 # Needs MinGW-w64 and the Rust target (see .cargo/config.toml).
+# cli/build.rs embeds the icon with windres, which comes with MinGW-w64.
 #
 # The Opus library's own build (inside the audiopus_sys crate) can't
 # cross-compile, so it's built here first — once, into
