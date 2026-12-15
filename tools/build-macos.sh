@@ -3,9 +3,16 @@
 # Needs the macOS Command Line Tools, Rust and the build dependencies in README.md.
 # Usage: tools/build-macos.sh
 #        tools/build-macos.sh --package-only /path/to/swarm
+#
+# SWARM_CARGO_TARGET selects the Rust target. Unset, the build is native
+# (the machine's own host). x86_64-apple-darwin on an Apple Silicon Mac
+# cross-compiles: Opus is built from the sources audiopus_sys vendors,
+# and C/C++ (OpenH264 via cc, this tree's Objective-C) is compiled for
+# x86_64. Diagnostics go to stderr. The only stdout is the Swarm.app path.
 set -euo pipefail
 
 binary=
+expect_arch=
 if [[ $# -eq 2 && $1 == --package-only ]]; then
   binary=$2
   [[ $binary = /* ]] || binary=$PWD/$binary
@@ -22,12 +29,142 @@ fi
 cd "$(dirname "$0")/.."
 output=${CARGO_TARGET_DIR:-target}/release
 minimum_supported_os=14.0
+
+# True when the static library is one x86_64 Mach-O slice.
+opus_lib_is_x86_64() {
+  local lib=$1 archs info
+  [[ -f $lib ]] || return 1
+  archs=$(/usr/bin/lipo -archs "$lib" 2>/dev/null || true)
+  if [[ $archs == x86_64 ]]; then
+    return 0
+  fi
+  info=$(/usr/bin/lipo -info "$lib" 2>/dev/null || true)
+  # Thin archive: "Non-fat file: … is architecture: x86_64".
+  [[ $info == *"architecture: x86_64" ]]
+}
+
+# audiopus_sys 0.1.8's own build runs ./configure on the Opus tree it
+# vendors, with no --host. On Apple Silicon that detects the host CPU and
+# emits arm64 objects, and an arm64 Homebrew libopus cannot be linked into
+# an x86_64 binary either. Configure that vendored tree for
+# x86_64-apple-darwin first (the same idea as tools/build-windows.sh) and
+# point the crate at the static library. cmake, nasm and pkg-config stay
+# host tools: nasm assembles OpenH264's x86 for the cargo target, and
+# CMAKE_OSX_ARCHITECTURES keeps a cmake build off the host architecture.
+# This Opus release has no CMakeLists, so the host cmake does not build it.
+prepare_x86_64_apple_cross() {
+  local flags deps jobs src registry candidate libtool_prefix
+  flags="-arch x86_64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+  export CMAKE_OSX_ARCHITECTURES="${CMAKE_OSX_ARCHITECTURES:-x86_64}"
+  export PKG_CONFIG_ALLOW_CROSS="${PKG_CONFIG_ALLOW_CROSS:-1}"
+  export CC="${CC:-clang}"
+  export CXX="${CXX:-clang++}"
+  export CFLAGS="${CFLAGS:-$flags}"
+  export CXXFLAGS="${CXXFLAGS:-$flags}"
+  export LDFLAGS="${LDFLAGS:--arch x86_64}"
+  # Skip pkg-config so an arm64 libopus on the machine is not linked.
+  export OPUS_NO_PKG=1
+
+  deps=$PWD/target/macos-x86_64-deps
+  export OPUS_LIB_DIR="$deps/lib"
+  if opus_lib_is_x86_64 "$OPUS_LIB_DIR/libopus.a"; then
+    echo "Using x86_64 Opus at $OPUS_LIB_DIR" >&2
+    return 0
+  fi
+
+  echo "Cross-compiling x86_64-apple-darwin on $(uname -m)" >&2
+  echo "CC=$CC" >&2
+  echo "CFLAGS=$CFLAGS" >&2
+  echo "CXX=$CXX" >&2
+  echo "CXXFLAGS=$CXXFLAGS" >&2
+  echo "LDFLAGS=$LDFLAGS" >&2
+  echo "CMAKE_OSX_ARCHITECTURES=$CMAKE_OSX_ARCHITECTURES" >&2
+  echo "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET" >&2
+  echo "PKG_CONFIG_ALLOW_CROSS=$PKG_CONFIG_ALLOW_CROSS" >&2
+
+  if ! command -v autoconf >/dev/null || ! command -v automake >/dev/null; then
+    echo "autoconf and automake are required to build the vendored Opus (brew install autoconf automake libtool)" >&2
+    exit 1
+  fi
+
+  cargo fetch --locked >&2
+  registry=${CARGO_HOME:-$HOME/.cargo}/registry/src
+  src=
+  shopt -s nullglob
+  for candidate in "$registry"/*/audiopus_sys-*/opus; do
+    src=$candidate
+    break
+  done
+  shopt -u nullglob
+  if [[ -z $src ]]; then
+    echo "audiopus_sys's bundled Opus sources were not found under $registry after cargo fetch --locked" >&2
+    exit 1
+  fi
+
+  rm -rf "$deps/opus-build"
+  mkdir -p "$deps"
+  cp -R "$src" "$deps/opus-build"
+
+  # Homebrew installs GNU libtool as glibtoolize so it does not replace
+  # Apple's libtool. autoreconf needs libtoolize and libtool's m4 macros.
+  if command -v brew >/dev/null 2>&1; then
+    libtool_prefix=$(brew --prefix libtool 2>/dev/null || true)
+    if [[ -n $libtool_prefix && -d $libtool_prefix/share/aclocal ]]; then
+      export ACLOCAL_PATH="$libtool_prefix/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
+    fi
+    if [[ -n $libtool_prefix && ! -x $libtool_prefix/bin/libtoolize && -x $libtool_prefix/bin/glibtoolize ]]; then
+      mkdir -p "$deps/bin"
+      ln -sfn "$libtool_prefix/bin/glibtoolize" "$deps/bin/libtoolize"
+      export PATH="$deps/bin:$PATH"
+      export LIBTOOLIZE="$libtool_prefix/bin/glibtoolize"
+    fi
+  fi
+  if ! command -v libtoolize >/dev/null; then
+    echo "libtoolize is required to build the vendored Opus (brew install libtool)" >&2
+    exit 1
+  fi
+
+  jobs=$(sysctl -n hw.ncpu)
+  (
+    cd "$deps/opus-build"
+    sh autogen.sh
+    sh configure --host=x86_64-apple-darwin --prefix="$deps" \
+      --enable-static --disable-shared \
+      --disable-doc --disable-extra-programs
+    make -j"$jobs"
+    make install
+  ) >&2
+
+  if ! opus_lib_is_x86_64 "$OPUS_LIB_DIR/libopus.a"; then
+    echo "Opus static library is not a single x86_64 slice: $OPUS_LIB_DIR/libopus.a" >&2
+    /usr/bin/lipo -info "$OPUS_LIB_DIR/libopus.a" >&2 || true
+    /usr/bin/file -b "$OPUS_LIB_DIR/libopus.a" >&2 || true
+    exit 1
+  fi
+  echo "built Opus for x86_64-apple-darwin into $deps" >&2
+}
+
 if [[ -z $binary ]]; then
   . tools/remap.sh
   host=$(rustc -vV | sed -n 's/^host: //p')
-  MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$minimum_supported_os} \
-    OPUS_STATIC=1 cargo build --locked --release -p swarm-cli "$(remap_paths "$host")"
-  binary=$output/swarm
+  target=${SWARM_CARGO_TARGET:-$host}
+  if [[ $target == "$host" ]]; then
+    MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$minimum_supported_os} \
+      OPUS_STATIC=1 cargo build --locked --release -p swarm-cli "$(remap_paths "$host")"
+    binary=$output/swarm
+  else
+    if [[ $target != x86_64-apple-darwin ]]; then
+      echo "Cross-compiling $target is not supported. This script cross-compiles x86_64-apple-darwin only." >&2
+      exit 1
+    fi
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$minimum_supported_os}"
+    prepare_x86_64_apple_cross
+    OPUS_STATIC=1 cargo build --locked --release -p swarm-cli --target "$target" "$(remap_paths "$target")"
+    binary=${CARGO_TARGET_DIR:-target}/$target/release/swarm
+  fi
+  if [[ $target == x86_64-apple-darwin ]]; then
+    expect_arch=x86_64
+  fi
 fi
 
 if ! /usr/bin/otool -hv "$binary" | awk '
@@ -36,6 +173,23 @@ if ! /usr/bin/otool -hv "$binary" | awk '
 '; then
   echo "Expected a Mach-O executable: $binary" >&2
   exit 1
+fi
+
+# A cross build must not ship the host architecture. lipo -archs on the
+# executable is a single word (x86_64); file -b omits the path, which
+# itself contains the target triple.
+if [[ -n $expect_arch ]]; then
+  mach_arch=$(/usr/bin/lipo -archs "$binary")
+  echo "lipo -archs: $mach_arch" >&2
+  /usr/bin/file -b "$binary" >&2
+  if [[ $mach_arch != "$expect_arch" ]]; then
+    echo "Refusing to package $binary: lipo reports ${mach_arch:-nothing}, expected $expect_arch" >&2
+    exit 1
+  fi
+  if ! /usr/bin/file -b "$binary" | grep -q "$expect_arch"; then
+    echo "file(1) does not report $expect_arch for $binary" >&2
+    exit 1
+  fi
 fi
 
 min_os=$(/usr/bin/vtool -show-build "$binary" | awk '

@@ -132,24 +132,41 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The maintained Intel image. macos-13 (the old Intel runner)
-          # was retired; macos-15-intel is x86_64-apple-darwin.
+          # Intel macOS runners are on the way out, and Homebrew no longer
+          # bottles for them, so cmake was built from source on every run.
+          # x86_64-apple-darwin is cross-compiled on the Apple Silicon
+          # runner. Artifact names are unchanged. tools/build-macos.sh
+          # builds the vendored Opus for x86_64 (an arm64 Homebrew libopus
+          # cannot be linked) and exports CMAKE_OSX_ARCHITECTURES=x86_64,
+          # PKG_CONFIG_ALLOW_CROSS=1, CC/CXX=clang/clang++, and
+          # CFLAGS/CXXFLAGS/LDFLAGS with -arch x86_64. MACOSX_DEPLOYMENT_TARGET
+          # stays 14.0, the same default as the native build.
           - arch: x86_64
-            runner: macos-15-intel
+            runner: macos-15
+            cargo_target: x86_64-apple-darwin
+            brew: cmake nasm pkg-config autoconf automake libtool
           - arch: aarch64
             runner: macos-15
+            cargo_target: ""
+            brew: cmake nasm pkg-config opus
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.cargo_target }}
 
       - name: Install build dependencies
-        run: brew install cmake nasm pkg-config opus
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install ${{ matrix.brew }}
 
       - name: Build Swarm.app
         id: app
         env:
           SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          SWARM_CARGO_TARGET: ${{ matrix.cargo_target }}
         run: |
           set -euo pipefail
           app=$(tools/build-macos.sh)
@@ -158,6 +175,33 @@ jobs:
             exit 1
           fi
           echo "app=$app" >> "$GITHUB_OUTPUT"
+
+      # The x86_64 job runs on arm64 hardware. Fail unless the binary that
+      # packaging puts into the zip and DMG is a single x86_64 slice.
+      # file -b omits the path. An aarch64 build is unchanged.
+      - name: Verify x86_64 Mach-O
+        if: matrix.arch == 'x86_64'
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          bin="${{ steps.app.outputs.app }}/Contents/MacOS/swarm"
+          echo "file:"
+          /usr/bin/file -b "$bin"
+          archs=$(/usr/bin/lipo -archs "$bin")
+          echo "lipo -archs: $archs"
+          if [[ "$archs" != "x86_64" ]]; then
+            echo "::error::Swarm is ${archs:-unknown}, expected a single x86_64 slice"
+            exit 1
+          fi
+          if ! /usr/bin/file -b "$bin" | grep -q 'x86_64'; then
+            echo "::error::file(1) does not report x86_64"
+            exit 1
+          fi
+          echo "otool -L:"
+          /usr/bin/otool -L "$bin"
+          if /usr/bin/otool -L "$bin" | grep -Ei '/opt/homebrew|libopus'; then
+            echo "::error::Swarm links a Homebrew or Opus dylib. Native code must be built for x86_64 and linked statically."
+            exit 1
+          fi
 
       # Secrets are passed through the environment and are never echoed.
       # Absent secrets (forks, or this repo before they are set) build an
