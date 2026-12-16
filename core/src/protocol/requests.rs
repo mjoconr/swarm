@@ -68,6 +68,11 @@ pub enum Request {
     /// (`history::LineRef`). Answered `Ack` once it's gone; a build too
     /// old to know it answers `Unsupported`. See `node::unsay`.
     Unsay { id: Option<MessageId>, at: u64, digest: [u8; 16] },
+    /// A screen shared with no phone call (see `screenask`). `kind` is
+    /// `ScreenKind` on the wire (1 share, 2 view, 3 help); a kind this
+    /// build doesn't know is refused, not a broken frame. A build too
+    /// old to know the request answers `Unsupported` at once.
+    ScreenSession { at: u64, kind: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +123,7 @@ pub(super) fn encode_request(id: &RequestId, request: &Request) -> Vec<u8> {
             Request::FileChunkThrough { .. } => TAG_FILE_CHUNK_THROUGH,
             Request::ProfileThrough { .. } => TAG_PROFILE_THROUGH,
             Request::Unsay { .. } => TAG_UNSAY,
+            Request::ScreenSession { .. } => TAG_SCREEN_SESSION,
         };
         let mut w = Writer::new(tag);
         w.u32(*id);
@@ -157,6 +163,9 @@ pub(super) fn encode_request(id: &RequestId, request: &Request) -> Vec<u8> {
                 write_channel_id(&mut w, channel);
                 w.u64(*from);
                 write_list(&mut w, digests, write_digest);
+            }
+            Request::ScreenSession { at, kind } => {
+                w.u64(*at).u8(*kind);
             }
         }
         w.into_bytes()
@@ -219,7 +228,7 @@ pub(super) fn encode_reply(id: &RequestId, reply: &Reply) -> Vec<u8> {
 /// A request with tag `tag`, if it's one this build knows.
 pub(super) fn decode_request(tag: u8, r: &mut Reader) -> Result<Option<Frame>> {
     Ok(Some(match tag {
-        TAG_PING | TAG_WITHDRAW_CONTACT_REQUEST | TAG_MESSAGE | TAG_LIST_POSTS | TAG_WHO_AM_I | TAG_FILE_CHUNK | TAG_CHANNEL_CATCH_UP | TAG_PROFILE_ASK | TAG_JOIN_USER | TAG_PASS_ON | TAG_FILE_CHUNK_THROUGH | TAG_PROFILE_THROUGH | TAG_UNSAY => {
+        TAG_PING | TAG_WITHDRAW_CONTACT_REQUEST | TAG_MESSAGE | TAG_LIST_POSTS | TAG_WHO_AM_I | TAG_FILE_CHUNK | TAG_CHANNEL_CATCH_UP | TAG_PROFILE_ASK | TAG_JOIN_USER | TAG_PASS_ON | TAG_FILE_CHUNK_THROUGH | TAG_PROFILE_THROUGH | TAG_UNSAY | TAG_SCREEN_SESSION => {
             let id = r.u32()?;
             let request = match tag {
                 TAG_PING => Request::Ping,
@@ -260,6 +269,7 @@ pub(super) fn decode_request(tag: u8, r: &mut Reader) -> Result<Option<Frame>> {
                     }
                     Request::ChannelCatchUp { channel, from, digests }
                 }
+                TAG_SCREEN_SESSION => Request::ScreenSession { at: r.u64()?, kind: r.u8()? },
                 _ => Request::WhoAmI,
             };
             Frame::Request(id, request)

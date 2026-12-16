@@ -235,6 +235,10 @@ pub(super) enum PeerRequest {
     Answer { conn: usize, rid: protocol::RequestId, reply: protocol::Reply },
     /// A message the user sent has been deleted (`unsaying`): tell them.
     Unsay,
+    /// Ask them to share a screen, with no call (see `screenask`).
+    AskScreen { kind: crate::screenask::ScreenKind, reply: oneshot::Sender<Result<crate::screenask::ScreenAnswer>> },
+    /// The person here allowed or refused a screen ask `id`.
+    ScreenAnswer { id: protocol::RequestId, allow: bool },
 }
 
 impl PeerRequest {
@@ -251,6 +255,10 @@ impl PeerRequest {
             PeerRequest::Rtt { .. } | PeerRequest::Chunk { .. } => {}
             PeerRequest::Answer { .. } => {}
             PeerRequest::Unsay => {}
+            PeerRequest::AskScreen { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
+            }
+            PeerRequest::ScreenAnswer { .. } => {}
         }
     }
 }
@@ -277,6 +285,8 @@ enum Awaiting {
     Chunk { reply: oneshot::Sender<protocol::Reply>, sent: Instant },
     /// Telling them a message the user sent is deleted (see `unsay`).
     Unsay { line: crate::history::LineRef },
+    /// An ask to share a screen, waiting on their answer.
+    Screen { reply: oneshot::Sender<Result<crate::screenask::ScreenAnswer>> },
 }
 
 impl Awaiting {
@@ -289,6 +299,9 @@ impl Awaiting {
                 let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
             }
             Awaiting::Message { reply: None, .. } | Awaiting::WhoAmI { .. } | Awaiting::Profile { .. } | Awaiting::FileChunk { .. } | Awaiting::Chunk { .. } | Awaiting::Unsay { .. } => {}
+            Awaiting::Screen { reply } => {
+                let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
+            }
         }
     }
 }
@@ -902,6 +915,13 @@ impl PeerTask {
     }
 }
 
+/// A screen ask from them, waiting on Allow here.
+struct PendingScreen {
+    id: protocol::RequestId,
+    kind: crate::screenask::ScreenKind,
+    at: Instant,
+}
+
 /// One connection to them, while it lasts: what it's carrying, and a
 /// method for each thing that can happen on it (see `run`).
 struct Session<'t> {
@@ -915,6 +935,8 @@ struct Session<'t> {
     cover_ticker: Option<tokio::time::Interval>,
     /// The call on this connection, if any (see `Session::start`).
     call: CallOn,
+    /// A screen ask they've made that nobody has answered yet.
+    pending_screen: Option<PendingScreen>,
     /// When this device's addresses last changed, on this connection.
     moved_at: Option<Instant>,
     outbox_dir: std::path::PathBuf,
@@ -1019,6 +1041,7 @@ impl<'t> Session<'t> {
             designated_dialer,
             cover_ticker,
             call,
+            pending_screen: None,
             moved_at: None,
             outstanding: HashMap::new(),
             files,
@@ -1272,6 +1295,9 @@ impl<'t> Session<'t> {
 
     /// Liveness, and requests that have waited too long.
     async fn on_housekeeping(&mut self) -> Step {
+        if self.pending_screen.as_ref().is_some_and(|p| p.at.elapsed() > crate::call::RING_TIMEOUT) {
+            self.drop_screen("no answer").await.map_err(|e| End::because(format!("screen reply failed: {e}")))?;
+        }
         let in_call = self.call_live();
         self.call.housekeeping(&self.t.carry, &mut self.conn, &self.t.ctx, &self.t.name).await;
         if self.call.asked_to_give_up(&self.t.carry) {
@@ -1318,7 +1344,7 @@ impl<'t> Session<'t> {
                 Awaiting::ListPosts { progress, .. } => progress.elapsed() > REQUEST_STALL_TIMEOUT,
                 Awaiting::WhoAmI { sent } | Awaiting::Profile { sent, .. } => sent.elapsed() > REQUEST_STALL_TIMEOUT,
                 Awaiting::FileChunk { sent, .. } | Awaiting::Chunk { sent, .. } => sent.elapsed() > super::files::CHUNK_STALL,
-                Awaiting::Message { .. } | Awaiting::Unsay { .. } => false,
+                Awaiting::Message { .. } | Awaiting::Unsay { .. } | Awaiting::Screen { .. } => false,
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1429,8 +1455,79 @@ impl<'t> Session<'t> {
                     return Err(End::because(format!("posts request failed: {e}")));
                 }
             },
+            PeerRequest::AskScreen { kind, reply } => self.ask_screen(kind, reply).await?,
+            PeerRequest::ScreenAnswer { id, allow } => self.finish_screen(id, allow).await?,
         }
         Ok(())
+    }
+
+    /// Asks them to share a screen, with no call. Their answer comes back
+    /// on `reply`. A build that doesn't know it answers `Unsupported`.
+    async fn ask_screen(&mut self, kind: crate::screenask::ScreenKind, reply: oneshot::Sender<Result<crate::screenask::ScreenAnswer>>) -> Step {
+        if self.call.live() {
+            let _ = reply.send(Ok(crate::screenask::ScreenAnswer::Refused("they're already in a call".into())));
+            return Ok(());
+        }
+        match protocol::request(&mut self.conn, protocol::Request::ScreenSession { at: super::unix_now(), kind: kind.as_u8() }).await {
+            Ok(id) => {
+                self.outstanding.insert(id, Awaiting::Screen { reply });
+                Ok(())
+            }
+            Err(e) => {
+                let _ = reply.send(Err(anyhow::anyhow!("{e}")));
+                Err(End::because(format!("screen ask failed to send: {e}")))
+            }
+        }
+    }
+
+    /// They asked to share a screen, and the person here has answered.
+    async fn finish_screen(&mut self, id: protocol::RequestId, allow: bool) -> Step {
+        let Some(pending) = self.pending_screen.take() else { return Ok(()) };
+        if pending.id != id {
+            self.pending_screen = Some(pending);
+            return Ok(());
+        }
+        if !allow {
+            return protocol::reply(&mut self.conn, id, protocol::Reply::Refused("no".into())).await.map_err(|e| End::because(format!("screen reply failed: {e}")));
+        }
+        if self.call.live() {
+            return protocol::reply(&mut self.conn, id, protocol::Reply::Refused("they're already in a call".into())).await.map_err(|e| End::because(format!("screen reply failed: {e}")));
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.call.begin(&mut self.t.carry, tx);
+        let link = crate::call::CallLink::new(self.t.carry.handle.commands.clone(), rx, self.t.carry.handle.budget.clone());
+        let from = self.t.name.clone();
+        if self.t.ctx.call_events.send(super::CallEvent::ScreenLive { from, link, kind: pending.kind }).is_err() {
+            self.call.end_quiet();
+            return protocol::reply(&mut self.conn, id, protocol::Reply::Refused("nobody is here to allow it".into())).await.map_err(|e| End::because(format!("screen reply failed: {e}")));
+        }
+        protocol::reply(&mut self.conn, id, protocol::Reply::Ack).await.map_err(|e| End::because(format!("screen reply failed: {e}")))
+    }
+
+    /// They asked to share a screen. The person here is asked; nothing
+    /// rings. A kind this build doesn't know is refused in words.
+    async fn on_screen_ask(&mut self, id: protocol::RequestId, at: u64, kind: u8) -> Result<()> {
+        let Some(kind) = crate::screenask::ScreenKind::from_u8(kind) else {
+            return protocol::reply(&mut self.conn, id, protocol::Reply::Refused("this Swarm doesn't know that kind of screen share".into())).await;
+        };
+        if self.call.live() || self.pending_screen.is_some() {
+            return protocol::reply(&mut self.conn, id, protocol::Reply::Refused("they're already in a call".into())).await;
+        }
+        self.pending_screen = Some(PendingScreen { id, kind, at: Instant::now() });
+        let asked = self.t.ctx.call_events.send(super::CallEvent::ScreenAsked { from: self.t.name.clone(), kind, at, request: id });
+        if asked.is_err() {
+            self.pending_screen = None;
+            return protocol::reply(&mut self.conn, id, protocol::Reply::Refused("nobody is here to allow it".into())).await;
+        }
+        Ok(())
+    }
+
+    /// They stopped asking, or the question ran out of time: the prompt
+    /// goes, and they're told no.
+    async fn drop_screen(&mut self, why: &str) -> Result<()> {
+        let Some(pending) = self.pending_screen.take() else { return Ok(()) };
+        let _ = self.t.ctx.call_events.send(super::CallEvent::ScreenGone { from: self.t.name.clone() });
+        protocol::reply(&mut self.conn, pending.id, protocol::Reply::Refused(why.into())).await
     }
 
     /// A second connection from them while we already have one.
@@ -1597,6 +1694,9 @@ impl<'t> Session<'t> {
                 }
             }
             protocol::Incoming::Notice(protocol::Notice::Call(signal)) => {
+                if matches!(signal, crate::call::CallSignal::Hangup) && self.pending_screen.is_some() && !self.call.live() {
+                    return self.drop_screen("they stopped asking").await;
+                }
                 let t = &mut *self.t;
                 if matches!(signal, crate::call::CallSignal::Takeover) {
                     return self.call.take_over(&mut t.carry, &mut self.conn, &t.ctx, &t.name, &self.peer.public_key).await;
@@ -1647,6 +1747,7 @@ impl<'t> Session<'t> {
                 super::unsay::taken_back(&self.t.ctx, self.peer.public_key, message_id, at, digest);
                 protocol::reply(&mut self.conn, id, protocol::Reply::Ack).await
             }
+            protocol::Incoming::Request(id, protocol::Request::ScreenSession { at, kind }) => self.on_screen_ask(id, at, kind).await,
             protocol::Incoming::Request(id, _) => protocol::reply(&mut self.conn, id, protocol::Reply::Unsupported).await,
             protocol::Incoming::Reply(id, reply) if self.chans.as_ref().is_some_and(|w| w.owns(id)) => {
                 if let Some(work) = self.chans.as_mut() {
@@ -1890,6 +1991,18 @@ impl<'t> Session<'t> {
             (Some(Awaiting::Chunk { reply: answer, .. }), reply) => {
                 let _ = answer.send(reply);
             }
+            (Some(Awaiting::Screen { reply: answer }), protocol::Reply::Ack) => {
+                let _ = answer.send(Ok(crate::screenask::ScreenAnswer::Allowed));
+            }
+            (Some(Awaiting::Screen { reply: answer }), protocol::Reply::Refused(why)) => {
+                let _ = answer.send(Ok(crate::screenask::ScreenAnswer::Refused(why)));
+            }
+            (Some(Awaiting::Screen { reply: answer }), protocol::Reply::Unsupported) => {
+                let _ = answer.send(Ok(crate::screenask::ScreenAnswer::Unsupported));
+            }
+            (Some(Awaiting::Screen { reply: answer }), _) => {
+                let _ = answer.send(Ok(crate::screenask::ScreenAnswer::Refused("they couldn't answer".into())));
+            }
             (Some(awaiting), _) => awaiting.fail("they couldn't answer that"),
             (None, _) => {}
         }
@@ -1899,6 +2012,9 @@ impl<'t> Session<'t> {
     /// The connection's gone, for `drop_reason`: what's left of it put
     /// away, and a wait, if there's to be one, before the next.
     async fn finish(mut self, drop_reason: String) -> Result<(), Stop> {
+        if self.pending_screen.take().is_some() {
+            let _ = self.t.ctx.call_events.send(super::CallEvent::ScreenGone { from: self.t.name.clone() });
+        }
         let t = &mut *self.t;
         t.carry.hold(&mut self.call, &t.ctx, &t.name);
         self.t.ctx.cover_live.locked().remove(&self.t.name);

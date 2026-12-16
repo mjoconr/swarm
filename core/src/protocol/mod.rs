@@ -92,6 +92,7 @@ const TAG_PROFILE_THROUGH: u8 = 0x0F;
 const TAG_WITHDRAW_CONTACT_REQUEST: u8 = 0x10;
 const TAG_UNSAY: u8 = 0x11;
 const TAG_CHANNEL_CATCH_UP: u8 = 0x12;
+const TAG_SCREEN_SESSION: u8 = 0x13;
 const TAG_PONG: u8 = 0x40;
 const TAG_ACK: u8 = 0x41;
 const TAG_POSTS: u8 = 0x42;
@@ -184,6 +185,7 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
         TAG_PROFILE_THROUGH => "profile through",
         TAG_WITHDRAW_CONTACT_REQUEST => "withdraw contact request",
         TAG_UNSAY => "unsay",
+        TAG_SCREEN_SESSION => "screen session",
         TAG_PONG => "pong",
         TAG_ACK => "ack",
         TAG_POSTS => "posts",

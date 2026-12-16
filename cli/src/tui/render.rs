@@ -36,7 +36,9 @@ pub(super) fn ui(frame: &mut Frame, app: &App) {
         }
         body[1]
     };
-    if let Some(prompt) = app.calls.incoming() {
+    if let Some((text, detail)) = app.calls.screen_prompt() {
+        render_screen_ask(frame, main, &text, &detail);
+    } else if let Some(prompt) = app.calls.incoming() {
         render_incoming_call(frame, main, prompt, app.ring_choice);
     } else if let Some(name) = &control.asking {
         render_control_ask(frame, main, name, control.asking_screen);
@@ -100,11 +102,15 @@ pub(super) fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     }
     if let Some(call) = app.calls.active() {
         let secs = call.started_at.elapsed().as_secs();
-        spans.push(Span::styled(
-            format!("    ● on a call with {}  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),
-            Style::default().fg(look::good()).add_modifier(Modifier::BOLD),
-        ));
-        if call.muted() {
+        let line = match call.screen_side() {
+            Some(swarm_app::calls::ScreenSide::Showing) => format!("    ● showing your screen to {}  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),
+            Some(swarm_app::calls::ScreenSide::Viewing) => format!("    ● viewing {}'s screen  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),
+            None => format!("    ● on a call with {}  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),
+        };
+        spans.push(Span::styled(line, Style::default().fg(look::good()).add_modifier(Modifier::BOLD)));
+        if call.quiet() {
+            spans.push(Span::styled("  no sound", Style::default().fg(look::warn()).add_modifier(Modifier::BOLD)));
+        } else if call.muted() {
             spans.push(Span::styled("  muted", Style::default().fg(look::warn()).add_modifier(Modifier::BOLD)));
         }
         if app.prefs.call_info {
@@ -125,6 +131,8 @@ pub(super) fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         if let Some(note) = call.conference_note() {
             spans.push(Span::styled(format!("  {note}"), Style::default().fg(look::warn())));
         }
+    } else if let Some(name) = app.calls.screen_waiting() {
+        spans.push(Span::styled(format!("    asking {}...", app.node.label_of(name)), Style::default().fg(look::warn())));
     } else if let Some(name) = app.calls.outgoing() {
         spans.push(Span::styled(format!("    calling {}...", app.node.label_of(name)), Style::default().fg(look::warn())));
     }
@@ -1164,6 +1172,7 @@ pub(super) fn button_spans(button: &Button, chosen: bool) -> Vec<Span<'static>> 
                 KeyCode::Char(c) => c.to_string(),
                 KeyCode::Enter => "↵".to_string(),
                 KeyCode::Tab => "Tab".to_string(),
+                KeyCode::F(n) => format!("F{n}"),
                 _ => String::new(),
             };
             spans.extend([Span::styled(format!("{} ", button.label), style), Span::styled(key, lit)]);
@@ -1251,6 +1260,18 @@ pub(super) fn render_input(frame: &mut Frame, area: Rect, app: &App, title: &str
     let focused = app.focus == Focus::Input;
     let block = look::panel(look::title(title), focused);
     lineedit::render(frame, area, block, &app.input, app.input_back, focused, placeholder, Style::default().fg(look::accent()));
+}
+
+/// Someone asking to share a screen, with no ring.
+pub(super) fn render_screen_ask(frame: &mut Frame, area: Rect, text: &str, detail: &str) {
+    let lines = vec![
+        Line::from(Span::styled(text.to_string(), Style::default().add_modifier(Modifier::BOLD))),
+        Line::from(""),
+        Line::from(Span::styled(detail.to_string(), Style::default().fg(look::dim()))),
+        Line::from(""),
+        look::hints("a: allow   r: not now"),
+    ];
+    look::card(frame, area, "Screen share", look::warn(), lines);
 }
 
 /// Someone asking to control the screen, taking the main pane like an

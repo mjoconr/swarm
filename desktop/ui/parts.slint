@@ -49,6 +49,7 @@ export enum KeyCommand {
     none, swallow,
     ring-left, ring-right, ring-chosen, answer-video, answer-voice, reject-call,
     allow-control, refuse-control,
+    allow-screen, refuse-screen,
     accept-offer, decline-offer, offer-later,
     yes, no, block,
     video-back, leave-video-only, video-only, big-screen, hide-self,
@@ -1416,6 +1417,10 @@ export struct Asking {
     ring-from: string,
     ring-video: bool,
     ring-seconds: int,
+    // Someone asking to share a screen, with no ring.
+    screen-shown: bool,
+    screen-text: string,
+    screen-detail: string,
     offer-shown: bool,
     offer-who: string,
     offer-name: string,
@@ -1478,6 +1483,12 @@ export struct CallShown {
     can-control: bool,
     // A contact who can connect, see and control without asking, while the call is on.
     trusted: string,
+    // A screen shared with no call.
+    screen: bool,
+    // The microphone isn't on yet.
+    quiet: bool,
+    // Why a screen can't be shared with the open contact.
+    screen-why: string,
     remote-note: string,
     remote-pictured: bool,
     video-info: string,
@@ -1728,6 +1739,13 @@ export global App {
     // A call to the peer open, or the device of yours chosen (true: with
     // video); in one, a peer's added to it.
     callback place-call(bool);
+    // A screen with the open contact, and no call: see theirs, show
+    // yours, or see and use theirs.
+    callback screen-view();
+    callback screen-share();
+    callback screen-help();
+    // The screen question: allowed, or not.
+    callback answer-screen(bool);
     // Adds the peer with this name to the call.
     callback add-named(string);
     callback hang-up();
@@ -2186,6 +2204,9 @@ export component ContactDetails inherits VerticalLayout {
         Button { text: "Chat"; clicked => { root.chat(); } }
         WhyButton { text: "Audio Call"; why: App.call.call-why; clicked => { App.place-call(false); root.done(); } }
         WhyButton { text: "Video Call"; why: App.call.video-why; clicked => { App.place-call(true); root.done(); } }
+        WhyButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); root.done(); } }
+        WhyButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); root.done(); } }
+        WhyButton { text: "Help their computer"; why: App.call.screen-why; clicked => { App.screen-help(); root.done(); } }
         Button { text: "Send File"; clicked => { App.send-file(); root.done(); } }
         Rectangle { horizontal-stretch: 1; }
         Button { text: App.peer.asked ? "Cancel request…" : "Remove…"; clicked => { App.remove-peer(); root.done(); } }
@@ -2199,6 +2220,13 @@ export component ContactDetails inherits VerticalLayout {
         Row {
             WhyButton { text: "Audio Call"; why: App.call.call-why; clicked => { App.place-call(false); root.done(); } }
             WhyButton { text: "Video Call"; why: App.call.video-why; clicked => { App.place-call(true); root.done(); } }
+        }
+        Row {
+            WhyButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); root.done(); } }
+            WhyButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); root.done(); } }
+        }
+        Row {
+            WhyButton { text: "Help their computer"; why: App.call.screen-why; clicked => { App.screen-help(); root.done(); } }
         }
         Row {
             Button { text: "Add people…"; clicked => { root.add-people(); } }
@@ -2614,6 +2642,18 @@ export component Asks inherits Rectangle {
             Button { text: "Reject"; primary: ring-choice == (App.ask.ring-video ? 2 : 1); clicked => { root.ring-act(2); } }
         }
         Text { text: "stops ringing in " + App.ask.ring-seconds + "s"; color: Dim.text; horizontal-alignment: center; }
+    }
+    if App.ask.screen-shown && !App.ask.ring-shown: Dialog {
+        title: "Screen share";
+        colour: Roles.status(NoteKind.warning);
+        Text { text: App.ask.screen-text; wrap: word-wrap; preferred-width: 360px; font-weight: 700; }
+        Text { text: App.ask.screen-detail; wrap: word-wrap; preferred-width: 360px; color: Dim.text; }
+        HorizontalLayout {
+            spacing: 6px;
+            Button { text: "Allow"; primary: true; clicked => { App.answer-screen(true); root.done(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Not now"; clicked => { App.answer-screen(false); root.done(); } }
+        }
     }
     if App.call.control-asking != "" && !App.ask.ring-shown: Dialog {
         title: "Control of your screen";

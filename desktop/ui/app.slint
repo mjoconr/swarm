@@ -186,6 +186,8 @@ export component AppWindow inherits Window {
         else if (c == KeyCommand.reject-call) { App.reject-call(); }
         else if (c == KeyCommand.allow-control) { App.answer-control(true); }
         else if (c == KeyCommand.refuse-control) { App.answer-control(false); }
+        else if (c == KeyCommand.allow-screen) { App.answer-screen(true); }
+        else if (c == KeyCommand.refuse-screen) { App.answer-screen(false); }
         else if (c == KeyCommand.accept-offer) { App.offer(Answer.yes); }
         else if (c == KeyCommand.decline-offer) { App.offer(Answer.no); }
         else if (c == KeyCommand.offer-later) { App.offer(Answer.later); }
@@ -429,7 +431,7 @@ export component AppWindow inherits Window {
                     padding: 10px; padding-top: 8px; spacing: 6px;
 
                     if call-shown: Panel {
-                        title: !call-on ? "calling" : video-shown ? "video" : "call"; detail: App.call.video-info;
+                        title: !call-on ? (App.call.screen ? "screen" : "calling") : video-shown ? "video" : "call"; detail: App.call.video-info;
                         title-colour: App.call.live ? Roles.status(NoteKind.success) : Roles.status(NoteKind.warning);
                         frame-colour: App.call.live ? Roles.status(NoteKind.success) : Roles.status(NoteKind.warning);
                         vertical-stretch: video-shown ? 3 : 1;
@@ -483,7 +485,7 @@ export component AppWindow inherits Window {
                                     changed has-hover => { stage-hovered = self.has-hover; }
                                     stage-row := HorizontalLayout {
                                         padding: 8px; spacing: 6px; alignment: center;
-                                        if call-on: CallButton { on-dark: true; sides: 10px; text: "Microphone"; shortcut: "m"; tone: App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); focus-keys(); } }
+                                        if call-on: CallButton { on-dark: true; sides: 10px; text: App.call.quiet ? "Add sound" : "Microphone"; shortcut: "m"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); focus-keys(); } }
                                         if call-on: CallButton { on-dark: true; sides: 10px; text: "Camera"; shortcut: "w"; tone: App.call.local-on ? 3 : 0; clicked => { App.toggle-camera(); focus-keys(); } }
                                         if call-on: CallButton { on-dark: true; sides: 10px; text: "Share screen"; shortcut: "e"; tone: App.call.sharing ? 3 : 0; clicked => { App.toggle-screen(); focus-keys(); } }
                                         if call-on && (App.call.can-control || App.call.control-state != Controlling.no): CallButton {
@@ -494,7 +496,7 @@ export component AppWindow inherits Window {
                                         if call-on && App.addable.length > 0: CallButton { on-dark: true; sides: 10px; text: "Invite…"; clicked => { picking = 1; } }
                                         if call-on: CallButton { on-dark: true; sides: 10px; text: "File"; clicked => { App.send-file(); focus-keys(); } }
                                         if video-shown: CallButton { on-dark: true; sides: 10px; text: "Full screen"; shortcut: "v"; clicked => { video-only = true; focus-keys(); } }
-                                        CallButton { on-dark: true; sides: 10px; text: "End call"; tone: 2; shortcut: "h"; clicked => { App.hang-up(); focus-keys(); } }
+                                        CallButton { on-dark: true; sides: 10px; text: App.call.screen ? "End" : "End call"; tone: 2; shortcut: "h"; clicked => { App.hang-up(); focus-keys(); } }
                                     }
                                 }
                             }
@@ -538,6 +540,9 @@ export component AppWindow inherits Window {
                             detail-colour: App.peer.state == PeerState.online ? Roles.status(NoteKind.success) : App.peer.state == PeerState.not-added || App.peer.state == PeerState.removed ? Roles.status(NoteKind.warning) : Dim.text;
                             if App.peer.state != PeerState.removed && App.call.text == "": WhyButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); focus-keys(); } }
                             if App.peer.state != PeerState.removed && App.call.text == "": WhyButton { text: "Video call"; why: App.call.video-why; clicked => { App.place-call(true); focus-keys(); } }
+                            if App.peer.state != PeerState.removed && App.call.text == "": WhyButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); focus-keys(); } }
+                            if App.peer.state != PeerState.removed && App.call.text == "": WhyButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); focus-keys(); } }
+                            if App.peer.state != PeerState.removed && App.call.text == "": WhyButton { text: "Help their computer"; why: App.call.screen-why; clicked => { App.screen-help(); focus-keys(); } }
                             if App.peer.state != PeerState.removed && App.call.add-to-call != "": WhyButton { text: "Add to call"; why: App.call.call-why; clicked => { App.place-call(false); focus-keys(); } }
                             if App.peer.state != PeerState.removed: Button { text: "Send a file"; clicked => { App.send-file(); focus-keys(); } }
                             if App.peer.state != PeerState.removed: Button { text: "Add people…"; clicked => { picking = 3; } }
@@ -998,12 +1003,12 @@ export component AppWindow inherits Window {
                 padding-left: 10px; padding-right: 3px; padding-top: 3px; padding-bottom: 3px; spacing: 6px;
                 Text { vertical-alignment: center; text: App.call.control-state == Controlling.paused ? App.call.controlling + " is using their mouse" : "controlling " + App.call.controlling + "'s screen"; color: #ffffff; font-weight: 700; }
                 Rectangle { width: 4px; }
-                CallButton { on-dark: true; sides: 10px; text: "Microphone"; tone: App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); focus-keys(); } }
+                CallButton { on-dark: true; sides: 10px; text: App.call.quiet ? "Add sound" : "Microphone"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); focus-keys(); } }
                 CallButton { on-dark: true; sides: 10px; text: "Camera"; tone: App.call.local-on ? 3 : 0; clicked => { App.toggle-camera(); focus-keys(); } }
                 CallButton { on-dark: true; sides: 10px; text: "Share screen"; tone: App.call.sharing ? 3 : 0; clicked => { App.toggle-screen(); focus-keys(); } }
                 CallButton { on-dark: true; sides: 10px; text: "Control"; tone: App.call.control-state == Controlling.asking ? 1 : App.call.control-state != Controlling.no ? 3 : 0; clicked => { App.toggle-control(); focus-keys(); } }
                 CallButton { on-dark: true; sides: 10px; text: "Full screen"; tone: 3; clicked => { video-only = false; focus-keys(); } }
-                CallButton { on-dark: true; sides: 10px; text: "End call"; tone: 2; clicked => { App.hang-up(); focus-keys(); } }
+                CallButton { on-dark: true; sides: 10px; text: App.call.screen ? "End" : "End call"; tone: 2; clicked => { App.hang-up(); focus-keys(); } }
             }
         }
         Timer {
@@ -1018,7 +1023,7 @@ export component AppWindow inherits Window {
                 padding: 10px; spacing: 6px;
                 HorizontalLayout {
                     spacing: 8px; alignment: center;
-                    CallButton { on-dark: true; text: "Microphone"; shortcut: "m"; tone: App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); show-controls(); focus-keys(); } }
+                    CallButton { on-dark: true; text: App.call.quiet ? "Add sound" : "Microphone"; shortcut: "m"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); show-controls(); focus-keys(); } }
                     CallButton { on-dark: true; text: "Camera"; shortcut: "w"; tone: App.call.local-on ? 3 : 0; clicked => { App.toggle-camera(); show-controls(); focus-keys(); } }
                     CallButton { on-dark: true; text: "Share screen"; shortcut: "e"; tone: App.call.sharing ? 3 : 0; clicked => { App.toggle-screen(); show-controls(); focus-keys(); } }
                     if App.call.can-control || App.call.control-state == Controlling.asking: CallButton { on-dark: true; text: "Control"; tone: App.call.control-state == Controlling.asking ? 1 : App.call.control-state != Controlling.no ? 3 : 0; clicked => { App.toggle-control(); show-controls(); focus-keys(); } }
@@ -1026,7 +1031,7 @@ export component AppWindow inherits Window {
                     CallButton { on-dark: true; text: "File"; clicked => { App.send-file(); show-controls(); focus-keys(); } }
                     CallButton { on-dark: true; text: "Preview"; tone: hide-self ? 0 : 3; shortcut: "s"; clicked => { hide-self = !hide-self; show-controls(); focus-keys(); } }
                     CallButton { on-dark: true; text: "Full screen"; tone: 3; shortcut: "Esc"; clicked => { video-only = false; focus-keys(); } }
-                    CallButton { on-dark: true; text: "End call"; tone: 2; shortcut: "h"; clicked => { App.hang-up(); focus-keys(); } }
+                    CallButton { on-dark: true; text: App.call.screen ? "End" : "End call"; tone: 2; shortcut: "h"; clicked => { App.hang-up(); focus-keys(); } }
                 }
             }
         }

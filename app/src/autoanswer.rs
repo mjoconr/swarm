@@ -18,20 +18,54 @@ use tokio::sync::{mpsc, oneshot};
 /// for video), until they hang up. One call at a time.
 pub async fn answer_calls(node: node::NodeHandle, peers_path: PathBuf, mut call_events: mpsc::UnboundedReceiver<node::CallEvent>) {
     let mut current: Option<tokio::task::JoinHandle<()>> = None;
-    while let Some(event) = call_events.recv().await {
+    let mut calls = crate::calls::Calls::default();
+    let mut sidebar = crate::sidebar::Sidebar::new();
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(300));
+    loop {
+        let event = tokio::select! {
+            event = call_events.recv() => event,
+            _ = tick.tick() => {
+                refresh(&node, &peers_path, &mut sidebar);
+                if let Some(note) = calls.tick(&node, &sidebar) {
+                    eprintln!("{}", note.text);
+                }
+                continue;
+            }
+        };
+        let Some(event) = event else { break };
         let (from, link, video, conference) = match event {
             node::CallEvent::Incoming { from, link, video, conference, .. } => (from, link, video, conference),
             node::CallEvent::LinkAsked { link, .. } => {
                 let _ = link.reject();
                 continue;
             }
-            _ => continue,
+            other => {
+                refresh(&node, &peers_path, &mut sidebar);
+                if let node::CallEvent::ScreenAsked { from, request, .. } = &other {
+                    let from = from.clone();
+                    let request = *request;
+                    let settings = crate::paths().settings();
+                    let key = node::devices::call_device(&from).or_else(|| {
+                        swarm_core::peers::load(&peers_path).ok().and_then(|all| all.into_iter().find(|p| p.handle() == from || node.same_person(&p.handle()).contains(&from)).map(|p| p.public_key))
+                    });
+                    let unattended = key.is_some_and(|key| swarm_core::settings::unattended(&settings, &key));
+                    if !unattended {
+                        let _ = node.answer_screen(&from, request, false);
+                        eprintln!("{from} asked to share a screen, and nobody is here to press Allow");
+                        continue;
+                    }
+                }
+                if let Some(note) = calls.on_event(&node, &sidebar, other) {
+                    eprintln!("{}", note.text);
+                }
+                continue;
+            }
         };
         if conference.is_some() {
             let _ = link.reject();
             continue;
         }
-        if current.as_ref().is_some_and(|call| !call.is_finished()) {
+        if current.as_ref().is_some_and(|call| !call.is_finished()) || calls.active().is_some() {
             let _ = link.reject();
             continue;
         }
@@ -52,6 +86,11 @@ pub async fn answer_calls(node: node::NodeHandle, peers_path: PathBuf, mut call_
             }
         }
     }
+}
+
+fn refresh(node: &node::NodeHandle, peers_path: &std::path::Path, sidebar: &mut crate::sidebar::Sidebar) {
+    let prefs = crate::prefs::Prefs::load(&crate::paths().settings());
+    sidebar.refresh(node, peers_path, &prefs, None, false);
 }
 
 async fn answer_call(from: String, link: swarm_core::call::CallLink, with_video: bool) {

@@ -342,6 +342,19 @@ pub enum CallEvent {
     /// Control of a shared screen, from a peer in a call with us:
     /// `call::CallSignal::Control` or `call::CallSignal::Input`.
     Control { peer_name: String, signal: crate::call::CallSignal },
+    /// They ask to share a screen, with no call and no ring. `request`
+    /// is answered with `NodeHandle::answer_screen`. `at` is when they
+    /// asked (unix seconds).
+    ScreenAsked { from: String, kind: crate::screenask::ScreenKind, at: u64, request: u32 },
+    /// They allowed, and the link is ready on the side that was asked.
+    ScreenLive { from: String, link: CallLink, kind: crate::screenask::ScreenKind },
+    /// We asked, they allowed, and our link is ready.
+    ScreenReady { peer_name: String, link: CallLink, kind: crate::screenask::ScreenKind },
+    /// The question is over before it was allowed: they stopped, or the
+    /// connection went.
+    ScreenGone { from: String },
+    /// The command line asked the running app to start one with `peer_name`.
+    ScreenLocal { peer_name: String, kind: crate::screenask::ScreenKind },
 }
 
 /// What happened to a message.
@@ -1119,6 +1132,54 @@ impl NodeHandle {
     /// end of one, alongside the node's own call events.
     pub fn call_events(&self) -> mpsc::UnboundedSender<CallEvent> {
         self.ctx.call_events.clone()
+    }
+
+    /// Asks `name` (a contact, as the node names them) to share a screen,
+    /// with no call. Waits until they allow or refuse, or for
+    /// `call::RING_TIMEOUT`. A build that doesn't know it comes back
+    /// `ScreenAnswer::Unsupported` at once.
+    pub async fn ask_screen(&self, name: &str, kind: crate::screenask::ScreenKind) -> Result<crate::screenask::ScreenAnswer> {
+        let resolved = self.reaching(name);
+        let requests = {
+            let peers = self.ctx.peers.locked();
+            let Some(entry) = peers.get(resolved.as_str()) else {
+                return Err(self.no_contact(name));
+            };
+            if !entry.online.load(Ordering::Relaxed) {
+                None
+            } else {
+                Some(entry.requests.clone())
+            }
+        };
+        let Some(requests) = requests else {
+            anyhow::bail!("{} isn't connected", self.label_of(name));
+        };
+        let (tx, rx) = reply::channel();
+        if requests.send(peer::PeerRequest::AskScreen { kind, reply: tx }).await.is_err() {
+            anyhow::bail!("not connected to {}", self.label_of(name));
+        }
+        match tokio::time::timeout(crate::call::RING_TIMEOUT, rx).await {
+            Ok(Ok(Ok(answer))) => Ok(answer),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => anyhow::bail!("the connection dropped"),
+            Err(_) => {
+                if let Some(handle) = self.call_handle(&resolved) {
+                    let _ = handle.commands.send(crate::call::CallCommand::Signal(crate::call::CallSignal::Hangup));
+                }
+                anyhow::bail!("they didn't answer")
+            }
+        }
+    }
+
+    /// Allows or refuses a screen ask `request` from `name` (the name the
+    /// ask came in under).
+    pub fn answer_screen(&self, name: &str, request: u32, allow: bool) -> Result<()> {
+        let resolved = self.resolve(name);
+        let requests = {
+            let peers = self.ctx.peers.locked();
+            peers.get(resolved.as_str()).ok_or_else(|| self.no_contact(name))?.requests.clone()
+        };
+        requests.try_send(peer::PeerRequest::ScreenAnswer { id: request, allow }).map_err(|_| anyhow::anyhow!("not connected to {}", self.label_of(name)))
     }
 
     /// Starts keeping a connection to `peer` (already in the peers file).

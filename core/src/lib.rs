@@ -40,6 +40,7 @@ pub mod protocol;
 pub mod quinnlog;
 pub mod remote;
 pub mod requests;
+pub mod screenask;
 pub mod secure;
 pub mod seen;
 pub mod settings;

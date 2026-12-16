@@ -33,7 +33,7 @@ Other key features:
 - Group chats made from a chat by adding people, with no server holding them: anyone in one adds their own contacts.
 - Voice and video calls up to 4K, using the graphics chip where there is one, with H.265 where both ends support it.
 - Conference calls, voice and video, where people who aren't each other's contacts can still hear and see each other through someone in the call who is a contact of both.
-- Screen sharing, and control of a shared desktop's mouse and keyboard with permission.
+- Screen sharing, and control of a shared desktop's mouse and keyboard with permission, including a screen shared with no phone call.
 - File transfers of any size that carry on after a break and are checked on arrival.
 - Cover mode, which hides when and how much you are communicating.
 - A window, a terminal interface and a command line, all with the same features.
@@ -115,11 +115,11 @@ Selecting a contact shows their details. At the top are their picture, their nam
 - **Max bandwidth** – the most that goes between this device and them, each way: No limit, or from 32kb/s to 4Mb/s. What you send them is held under it, call video included, and they're asked to send you no more. Files are sent and asked for no faster. Cover over it starts a new connection under it. Voice isn't held back, so a call still works at the lowest settings, but the lower it is, the rougher the video. It's this device's own, as Max sending is (see [[Device profile]]).
 - **Cover bandwidth** – the cover rate with them, Off or from 32kb/s to 4Mb/s (see [[Cover privacy]]). If you've set a default cover rate, the first choice is that default instead of Off. A rate required of them too stays required.
 - **Their calls** – Ring normally, Answer voice only or Answer with video (see [[Answering by itself]]).
-- **Auto allow control** – not on a phone, which is never controlled. A tick lets them see and use your screen as soon as they ask during a call, with no Allow to press: it's shared with them if it isn't already (see [[Allowing remote control of desktop]]). Beside it, **Help without asking** also answers their calls, so nothing is pressed here at all. A bar stays on the screen while they are connected, with End. Untick Help without asking, and they ring and ask again; that turns Auto allow control off too. From the command line, `swarm contact unattended <name> on` (or `off`).
+- **Auto allow control** – not on a phone, which is never controlled. A tick lets them see and use your screen as soon as they ask during a call, or in a screen share with no call, with no Allow to press: it's shared with them if it isn't already (see [[Allowing remote control of desktop]]). Beside it, **Help without asking** also answers their calls, and lets them see and use the screen as soon as they ask, so nothing is pressed here at all. A bar stays on the screen while they are connected, with End. Untick Help without asking, and they ring and ask again; that turns Auto allow control off too. From the command line, `swarm contact unattended <name> on` (or `off`).
 - **Auto save files** – a tick asks for a folder, and their files are saved there straight away without asking (see [[File transfers]]). Change… picks another folder.
 - **Message lifetime** – Keep, or delete after an hour, a day or a week, on both sides (see [[Messages that delete themselves]]).
 
-Then the buttons: Chat, Audio Call, Video Call, Send File, and on the right Remove… (on a phone, Add people… too). Under them is where they are:
+Then the buttons: Chat, Audio Call, Video Call, View screen, Share screen, Help their computer, Send File, and on the right Remove… (on a phone, Add people… too). View screen, Share screen and Help their computer share a screen with no phone call (see [[Sharing a screen without a call]]). Under them is where they are:
 - **Address in use** – the connection to them now, this end first, or "not connected".
 - **Set their address** – the address you have for them, with **Edit** to change it, the same as for one of your own devices (see [[Device profile]]). Change it and press Set address (or Enter) to try them there at once. Give an IP address or a host name, with `:port` if it isn't 1977; several are separated by commas. A host name (from a dynamic DNS service, say) is looked up afresh each time they're dialled, so they're still found when the IP behind it changes. The lookup never holds up their other addresses: its last answer is used while it's looked up again, and kept when the lookup can't be done (no DNS for a while). Their code, pasted in, gives the addresses in it; someone else's changes nothing. It reaches your other devices. In the terminal, press i with them selected.
 - **Available addresses** – where they last told you they are, and when.
@@ -315,7 +315,7 @@ For a Mac whose owner logs in and then shouldn't have to answer Swarm. Set it up
 2. Open Swarm. New user, or Add this device to my user. Tick **Remember on this computer** and **Start Swarm when I log in** before the passphrase is accepted.
 3. Add the trusted contact. On their row, tick **Help without asking**.
 4. In Settings, Screen Recording: Open Settings, turn Swarm on. Accessibility: the same. Check again. If either still says "not allowed yet", quit Swarm and open it, and check again. macOS remembers both for this app.
-5. Place one short call from the trusted contact, and ask to see the screen, so the microphone and camera prompts (if any) happen while you're there. After that, their calls are answered and the screen is shared and controlled with nothing to press. An amber bar says they are connected; it goes red while they use the computer. End, on that bar, hangs up. Untick Help without asking to make them ask again.
+5. From the trusted contact, press Help their computer (or `swarm view <name> --control`), so the screen is shared once while you're there. On a Mac the desktop may ask about Screen Recording the first time. After that, their calls are answered, and a screen share with no call is allowed, with nothing to press. An amber bar says they are connected; it goes red while they use the computer. End, on that bar, hangs up or ends the screen share. Untick Help without asking to make them ask again. A call is only needed if you also want the microphone on from the start. Add sound, during a screen share, turns it on later.
 6. Leave Lock when left at never.
 Updates install the next time the Mac logs in, or when Swarm quits, with no dialog. If GitHub can't be reached, nothing changes.
 
@@ -437,11 +437,30 @@ Add people to a video call as to a voice call (see [[Adding participants to a ca
 ## Sharing screen
 Share screen (e) during a call sends your screen in place of your camera, in a voice call as well as a video call; press it again to stop. On a Wayland desktop, the desktop asks which screen to share. On Windows, the main monitor is shared. Your screen is sent at its own size, so its text stays as sharp as it can be: up to 25 pictures a second, as a camera does, when the connection has room, and fewer on a slower one rather than a smaller picture. With room, it's encoded on your graphics chip where you have one; a moment after the screen changes it sharpens.
 
+## Sharing a screen without a call
+You can see a contact's screen, show them yours, or ask to use their mouse and keyboard, without starting a phone call. Nothing rings, and nobody's microphone is on until someone presses Add sound.
+On their contact, or at the top of their chat, the buttons are:
+- **View screen** – you see their screen. They are asked "<name> asks to see your screen", and press Allow or Not now.
+- **Share screen** – they see your screen. They are asked "<name> wants to show you their screen", and press Allow or Not now.
+- **Help their computer** – you see their screen and can use their mouse and keyboard. They are asked "<name> asks to see and control your screen". Allow does both. This is the one for helping someone who shouldn't have to take a phone call, such as an elderly parent.
+The question is not a ringing call. There is no ringtone. It waits about 30 seconds, then goes. End (or Stop asking, while you're still waiting) stops it from your side. Once the screen is up, End stops it, and Add sound turns your microphone on so they can hear you. They can add sound too, when they want to talk. The line at the top says "viewing their screen" or "showing your screen", and "no sound" until then.
+In the terminal, with them selected: F2 views their screen, F3 shares yours, and F4 asks to use their computer. a allows a question, r says not now, h ends it or stops asking, and m adds sound.
+**Help without asking**, on their contact, skips the question: they see and use the screen as soon as they ask, and a bar stays on the screen with End, the same as in a call. Untick it and they have to ask again.
+From the command line, with Swarm already open (the window or the terminal):
+`swarm view <name>`
+sees their screen.
+`swarm view <name> --control`
+sees it and asks to use the mouse and keyboard.
+`swarm share <name>`
+shows them your screen.
+An older Swarm, one that doesn't know a screen share without a call, is told straight away. You're told they need an update, and that you can still call them and press Share screen. Nothing sits waiting, and their Swarm doesn't hang.
+On a phone, these buttons are there too. A phone can watch a screen. Its own screen is never controlled.
+
 ## Allowing remote control of desktop
 Someone watching your shared screen can ask to use your mouse and keyboard, as in Teams or Zoom.
 - They press Control (the call goes full screen). You are asked "<name> asks to control your screen: your mouse and keyboard, as if they were sitting at it", and choose Allow or Refuse.
 - They can ask before you've shared anything, in any call with just the two of you, voice or video: Control is there for them all through the call. You're then asked "<name> asks to see and control your screen", and Allow shares your screen with them and gives them control in one go (on Wayland, after the desktop's own dialog asks which screen). If you can't share it, they're told why. Swarm older than this refuses them with "the screen isn't being shared". You are asked every time, unless **Auto allow control** is ticked, or **Help without asking**, which turns that on and also answers their calls.
-- **Help without asking**, on their contact (or another of your devices), is the one tick for someone you trust to help when nobody should have to press Allow. The call is answered, and when they ask to see and use the screen they're in at once. A bar stays on top of the screen the whole time they're connected: amber while they're only connected ("<name> is connected to this computer", with End), and red while they use the mouse and keyboard, with Take back control as well. End hangs up. Untick it and they ring and ask again. It's off for everyone until you set it, and kept on this device only. `swarm contact unattended <name> on` (or `off`).
+- **Help without asking**, on their contact (or another of your devices), is the one tick for someone you trust to help when nobody should have to press Allow. The call is answered, and when they ask to see and use the screen they're in at once — in a call, or with View screen or Help their computer and no call at all (see [[Sharing a screen without a call]]). A bar stays on top of the screen the whole time they're connected: amber while they're only connected ("<name> is connected to this computer", with End), and red while they use the mouse and keyboard, with Take back control as well. End hangs up, or ends the screen share. Untick it and they ring and ask again. It's off for everyone until you set it, and kept on this device only. `swarm contact unattended <name> on` (or `off`).
 - **Auto allow control** on its own allows the control without answering the call. When they ask, they're in at once, and you're told "<name> is controlling your screen (allowed without asking)". If you aren't sharing, it's shared with them too (on Wayland the desktop's dialog still asks the first time; on a Mac, if Screen Recording isn't allowed yet, the share is refused instead of showing a picker). With their calls also answered automatically, they can call, see the screen and use it with nobody there. In the terminal, a with them selected; `swarm contact control <name> on` (or `off`).
 - While they are in control, Take back control is at the top of the window, and in a small bar always on top of your screen. Press it to end their control. End, when they're a trusted contact, hangs the call up.
 - Using your own mouse pauses them for a moment (not on Wayland or a Mac, where the desktop can't tell whose input is whose). The bar is how you stop them there.
@@ -708,6 +727,8 @@ Every command reads the passphrase from standard input. When a Swarm is already 
 | `swarm post "<text>"` | post (--public for anyone) |
 | `swarm posts <contact>` | read someone's posts |
 | `swarm call <contact>` | call someone (--video for video) |
+| `swarm view <contact>` | see their screen, with no call (--control to use it too) |
+| `swarm share <contact>` | show them your screen, with no call |
 | `swarm send-file <contact> <file>` | offer a file |
 | `swarm transfers` | list file transfers |
 | `swarm transfer accept / decline / cancel / clear <id>` | answer one, or clear a finished one from the list |

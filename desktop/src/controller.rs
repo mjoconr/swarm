@@ -62,6 +62,10 @@ pub enum Action {
     Post(String, bool),
     Refresh,
     Call(bool),
+    /// Share a screen with the open contact, with no call.
+    Screen(swarm_core::screenask::ScreenKind),
+    /// The screen question: allowed, or not.
+    AnswerScreen(bool),
     HangUp,
     /// Removes whoever has this number from the conference.
     RemoveFromCall(i32),
@@ -1195,6 +1199,16 @@ impl State {
                     self.say(note);
                 }
             }
+            Action::Screen(kind) => {
+                if let Some(Entry::Peer(row)) = self.selected_entry().cloned() {
+                    let note = self.calls.place_screen(&node, &row, kind);
+                    self.say(note);
+                }
+            }
+            Action::AnswerScreen(allow) => {
+                let note = self.calls.answer_screen(&node, allow);
+                self.note(note);
+            }
             Action::Pick(kind, typed) => {
                 self.picking = (kind != 0).then_some((kind, typed));
             }
@@ -1273,7 +1287,10 @@ impl State {
                     }
                 }
             }
-            Action::ToggleMute => self.calls.toggle_mute(),
+            Action::ToggleMute => {
+                let note = self.calls.toggle_mute();
+                self.note(note);
+            }
             Action::Preview(open) => {
                 self.avatar_taking = false;
                 if open {

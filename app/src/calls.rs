@@ -26,12 +26,46 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use swarm_core::call::{self, CallCommand, CallLink, CallSignal};
+use swarm_core::screenask::{self, ScreenAnswer, ScreenKind};
 use swarm_core::conference::{self, Roster};
 use swarm_core::node::devices::{self, DeviceInfo};
 use swarm_core::node::{format_bitrate, CallEvent, InUse, NodeHandle};
 use swarm_core::protocol;
 use swarm_core::video::Picture;
 use tokio::sync::{mpsc, oneshot, watch};
+
+/// Which screen a live session is showing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScreenSide {
+    /// Our screen, shared with them.
+    Showing,
+    /// Their screen, which we're watching.
+    Viewing,
+}
+
+/// Someone asking to share a screen, with no ring. Resolved by Allow,
+/// Not now, them stopping, or the question running out of time.
+struct ScreenPrompt {
+    /// Who's asking, as shown.
+    from: String,
+    /// Their entry's name, which the answer goes back on.
+    name: String,
+    kind: ScreenKind,
+    request: u32,
+    deadline: Instant,
+    /// Allowed without a prompt: Help without asking is on for them.
+    unattended: bool,
+}
+
+impl ScreenPrompt {
+    fn text(&self) -> String {
+        self.kind.prompt(&self.from)
+    }
+
+    fn detail(&self) -> &'static str {
+        self.kind.detail()
+    }
+}
 
 /// A ring waiting on an answer. Resolved by answering, refusing, the
 /// ring timing out, or the caller giving up.
@@ -524,6 +558,25 @@ pub struct Active {
     pending_allow: Option<[u8; 32]>,
     /// Where `control` sends: each link's commands, by key.
     control_links: Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], mpsc::UnboundedSender<CallCommand>>>>,
+    /// A screen shared with no call: whose, and whether the microphone
+    /// has been turned on since (`sound`).
+    screen: Option<ScreenSide>,
+    sound: bool,
+    /// They were let see and use the screen as this session started, so
+    /// the next ask from them is allowed without a second question.
+    help_key: Option<[u8; 32]>,
+}
+
+impl Active {
+    /// A screen shared with no call, and whose.
+    pub fn screen_side(&self) -> Option<ScreenSide> {
+        self.screen
+    }
+
+    /// The microphone isn't on: a screen session until someone adds sound.
+    pub fn quiet(&self) -> bool {
+        self.screen.is_some() && !self.sound
+    }
 }
 
 /// Who a call shows large: who it is, and who's to be next once their
@@ -1287,6 +1340,10 @@ impl Drop for CallVideo {
 #[derive(Default)]
 pub struct Calls {
     incoming: Option<Incoming>,
+    /// Someone asking to share a screen, with no ring.
+    screen_ask: Option<ScreenPrompt>,
+    /// A screen session asked for from here, before they allow it.
+    screen_out: Option<(String, Vec<String>, tokio::task::JoinHandle<()>)>,
     /// The peer a call placed from here is ringing, and the task ringing.
     /// A call placed from here, ringing: who (the row's first name),
     /// every device being rung, and the ringing task.
@@ -1330,7 +1387,18 @@ impl Calls {
         self.active.as_mut()
     }
     pub fn busy(&self) -> bool {
-        self.incoming.is_some() || self.outgoing.is_some() || self.group_ring.is_some() || self.active.is_some()
+        self.incoming.is_some() || self.outgoing.is_some() || self.group_ring.is_some() || self.active.is_some() || self.screen_ask.is_some() || self.screen_out.is_some()
+    }
+
+    /// Someone asking to share a screen: the question, the line under it.
+    pub fn screen_prompt(&self) -> Option<(String, String)> {
+        let ask = self.screen_ask.as_ref().filter(|a| !a.unattended)?;
+        Some((ask.text(), ask.detail().to_string()))
+    }
+
+    /// A screen session asked for from here, not yet allowed: who.
+    pub fn screen_waiting(&self) -> Option<&str> {
+        self.screen_out.as_ref().map(|(name, _, _)| name.as_str())
     }
 
     /// Whether `row` can be added to the live call: they're not in it
@@ -1448,6 +1516,44 @@ impl Calls {
         });
         self.outgoing = Some((row.handle.clone(), devices, task));
         Note::info(format!("{} {}...", if video { "video calling" } else { "calling" }, row.label))
+    }
+
+    /// Why a screen can't be shared with `row` now, if it can't.
+    pub fn why_not_screen(&self, node: &NodeHandle, row: &PeerRow) -> Option<String> {
+        if self.busy() {
+            return Some("one screen share at a time, and not during a call".to_string());
+        }
+        if !row.online {
+            return Some(format!("{} isn't connected — they need to be online", row.label));
+        }
+        if row.entries.iter().any(|n| node.calls_go_through(n)) {
+            return Some(format!("{} is reached through another of your devices. Call them, then press Share screen.", row.label));
+        }
+        video_blocked_by_cover(node, row).map(|reason| format!("can't share a screen with {}: {reason}", row.label))
+    }
+
+    /// Asks `row` to share a screen, with no call and no ring. `kind` is
+    /// who shows their screen, and whether control is asked too. They
+    /// must Allow, unless Help without asking is on for us there.
+    pub fn place_screen(&mut self, node: &NodeHandle, row: &PeerRow, kind: ScreenKind) -> Note {
+        if let Some(why) = self.why_not_screen(node, row) {
+            return Note::info(why);
+        }
+        let mut devices: Vec<String> = row.entries.iter().filter(|n| node.peer_status(n).is_some_and(|s| s.online)).cloned().collect();
+        if devices.is_empty() {
+            return Note::info(format!("{} isn't connected — they need to be online", row.label));
+        }
+        let (node2, call_events, peer_name, ringing, shown) = (node.clone(), node.call_events(), row.handle.clone(), devices.clone(), row.label.clone());
+        let task = tokio::spawn(async move {
+            let event = match ask_all(&node2, &ringing, kind).await {
+                Ok(Some((device, link))) => CallEvent::ScreenReady { peer_name: device, link, kind },
+                Ok(None) => CallEvent::Failed { peer_name, reason: format!("{shown} said no") },
+                Err(e) => CallEvent::Failed { peer_name, reason: format!("{e:#}") },
+            };
+            let _ = call_events.send(event);
+        });
+        self.screen_out = Some((row.handle.clone(), devices, task));
+        Note::info(screenask::asking_line(kind, &row.label))
     }
 
     /// Calls a group (`name`, as shown): rings every one of `rows`, the
@@ -1683,6 +1789,10 @@ impl Calls {
                 None
             }
             CallEvent::Failed { peer_name, reason } => {
+                if self.screen_out.as_ref().is_some_and(|(name, _, _)| *name == peer_name) {
+                    self.screen_out = None;
+                    return Some(Note::error(reason));
+                }
                 if self.outgoing.as_ref().is_some_and(|(name, _, _)| *name == peer_name) {
                     self.outgoing = None;
                     return Some(Note::error(format!("call to {shown} failed: {reason}", shown = shown_name(sidebar, &peer_name))));
@@ -1704,10 +1814,11 @@ impl Calls {
                 let link = active.links.remove(at);
                 active.forget_link(&link);
                 if active.links.is_empty() {
-                    let note = match &active.conference {
-                        Some(c) if c.roster.members().iter().any(|k| *k != c.me && *k != link.key) => format!("{} left, and there's no one else in the call you can hear", link.shown),
-                        Some(_) => "the call ended".to_string(),
-                        None => format!("call with {} ended", link.shown),
+                    let note = match (&active.conference, active.screen.is_some()) {
+                        (Some(c), _) if c.roster.members().iter().any(|k| *k != c.me && *k != link.key) => format!("{} left, and there's no one else in the call you can hear", link.shown),
+                        (Some(_), _) => "the call ended".to_string(),
+                        (None, true) => format!("stopped sharing a screen with {}", link.shown),
+                        (None, false) => format!("call with {} ended", link.shown),
                     };
                     self.end_active();
                     return Some(Note::info(note));
@@ -1759,13 +1870,87 @@ impl Calls {
                 let sharing = active.sharing_size();
                 let asks = matches!(signal, CallSignal::Control(swarm_core::remote::Control::Ask));
                 let note = active.control.on_signal(key, &name, signal, sharing);
-                let unasked = asks && active.control.has_asked(key) && swarm_core::settings::auto_control(&node.paths().settings(), &key);
+                let granted = asks && active.help_key == Some(key);
+                let unasked = asks && active.control.has_asked(key) && (granted || swarm_core::settings::auto_control(&node.paths().settings(), &key));
                 if unasked {
-                    return self.allow_control(node, sidebar, key, true);
+                    return self.allow_control(node, sidebar, key, !granted);
                 }
                 note
             }
+            CallEvent::ScreenAsked { from, kind, request, .. } => self.on_screen_ask(node, sidebar, from, kind, request),
+            CallEvent::ScreenLive { from, link, kind } => {
+                let waiting = self.screen_ask.as_ref().is_some_and(|a| a.name == from);
+                if !waiting {
+                    let _ = link.hang_up();
+                    return None;
+                }
+                let unattended = self.screen_ask.as_ref().is_some_and(|a| a.unattended);
+                self.screen_ask = None;
+                Some(self.go_screen(node, sidebar, from, link, kind, kind != ScreenKind::Share, unattended))
+            }
+            CallEvent::ScreenReady { peer_name, link, kind } => {
+                if !self.screen_out.as_ref().is_some_and(|(_, devices, _)| devices.contains(&peer_name)) {
+                    let _ = link.hang_up();
+                    return None;
+                }
+                self.screen_out = None;
+                let note = self.go_screen(node, sidebar, peer_name, link, kind, kind == ScreenKind::Share, false);
+                if kind == ScreenKind::Help && self.active.is_some() {
+                    let asked = self.toggle_control();
+                    return Some(asked.unwrap_or(note));
+                }
+                Some(note)
+            }
+            CallEvent::ScreenGone { from } => {
+                let ask = self.screen_ask.as_ref().filter(|a| a.name == from)?;
+                let shown = ask.from.clone();
+                self.screen_ask = None;
+                Some(Note::info(format!("{shown} stopped asking")))
+            }
+            CallEvent::ScreenLocal { peer_name, kind } => {
+                let Some(row) = sidebar.peer_by_name(&peer_name).cloned() else {
+                    return Some(Note::error(format!("no contact named {peer_name}")));
+                };
+                Some(self.place_screen(node, &row, kind))
+            }
         }
+    }
+
+    /// They ask to share a screen. No ringtone. Help without asking
+    /// allows it straight away; otherwise the question waits.
+    fn on_screen_ask(&mut self, node: &NodeHandle, sidebar: &Sidebar, from: String, kind: ScreenKind, request: u32) -> Option<Note> {
+        if self.busy() {
+            let _ = node.answer_screen(&from, request, false);
+            return None;
+        }
+        let key = key_of(sidebar, &from).or_else(|| swarm_core::node::devices::call_device(&from));
+        let unattended = key.is_some_and(|key| swarm_core::settings::unattended(&node.paths().settings(), &key));
+        let shown = shown_name(sidebar, &from);
+        self.screen_ask = Some(ScreenPrompt { from: shown.clone(), name: from.clone(), kind, request, deadline: Instant::now() + call::RING_TIMEOUT, unattended });
+        if unattended {
+            let _ = node.answer_screen(&from, request, true);
+            return Some(Note::info(match kind {
+                ScreenKind::Share => format!("{shown} is showing you their screen"),
+                ScreenKind::View => format!("letting {shown} see your screen"),
+                ScreenKind::Help => format!("letting {shown} see and use your screen"),
+            }));
+        }
+        Some(Note::warning(kind.prompt(&shown)))
+    }
+
+    /// Allows the screen question, or says no.
+    pub fn answer_screen(&mut self, node: &NodeHandle, allow: bool) -> Option<Note> {
+        let ask = self.screen_ask.as_ref()?;
+        let (name, request, from) = (ask.name.clone(), ask.request, ask.from.clone());
+        if let Err(e) = node.answer_screen(&name, request, allow) {
+            self.screen_ask = None;
+            return Some(Note::error(format!("couldn't answer {from}: {e:#}")));
+        }
+        if !allow {
+            self.screen_ask = None;
+            return Some(Note::info(format!("said no to {from}")));
+        }
+        Some(Note::info(format!("allowing {from}...")))
     }
 
     /// A ring into a conference: the link from a member of ours (taken
@@ -1851,8 +2036,9 @@ impl Calls {
                 self.end_active();
                 return Some(Note::info("left the call"));
             }
+            let screen = active.screen.is_some();
             self.end_active();
-            return Some(Note::info(format!("call with {name} ended")));
+            return Some(Note::info(if screen { format!("stopped sharing a screen with {name}") } else { format!("call with {name} ended") }));
         }
         if let Some(ring) = self.group_ring.take() {
             for (_, devices, task) in ring.rings {
@@ -1860,6 +2046,11 @@ impl Calls {
                 task.abort();
             }
             return Some(Note::info(format!("cancelled the call to {}", ring.name)));
+        }
+        if let Some((peer_name, devices, task)) = self.screen_out.take() {
+            hang_up_rings(node, &devices);
+            task.abort();
+            return Some(Note::info(format!("stopped asking {}", node.label_of(&peer_name))));
         }
         let (peer_name, devices, task) = self.outgoing.take()?;
         hang_up_rings(node, &devices);
@@ -1873,6 +2064,9 @@ impl Calls {
     /// then — a fraction of a second late doesn't matter here.
     pub fn tick(&mut self, node: &NodeHandle, sidebar: &Sidebar) -> Option<Note> {
         self.ask_for_links(node, sidebar);
+        if self.screen_ask.as_ref().is_some_and(|a| Instant::now() >= a.deadline) {
+            return self.answer_screen(node, false).map(|note| Note::info(format!("{} — the question ran out of time", note.text)));
+        }
         let slow = match &self.preview {
             Some(Ok(camera)) => self.preview_pace.too_slow(camera),
             _ => false,
@@ -1937,11 +2131,18 @@ impl Calls {
         incoming.note_missed(node);
         Some(Note::info(format!("missed call from {}", incoming.from)))
     }
-    /// Mutes the microphone in the live call, or unmutes it.
-    pub fn toggle_mute(&mut self) {
-        if let Some(active) = self.active.as_ref() {
-            active.audio.set_muted(!active.audio.muted());
+    /// Mutes the microphone, or unmutes it. In a screen session with no
+    /// sound yet, turns the microphone on: they can hear you, and they
+    /// can add sound too.
+    pub fn toggle_mute(&mut self) -> Option<Note> {
+        let active = self.active.as_mut()?;
+        if active.quiet() {
+            active.audio.capture_microphone();
+            active.sound = true;
+            return Some(Note::success("sound is on — they can hear you. They can add sound too, when they want."));
         }
+        active.audio.set_muted(!active.audio.muted());
+        None
     }
 
     /// Turns the camera on or off (on in place of the screen, if that's
@@ -2277,10 +2478,86 @@ impl Calls {
             }),
             Arc::new(crate::remote::open_injector),
         );
-        self.active = Some(Active { peer_name: shown_name(sidebar, &peer_name), started_at: Instant::now(), video: call_video, audio, links: Vec::new(), mics, conference, relays: Relays::default(), answered: answering, traffic: Default::default(), talking: Arc::default(), shown: Default::default(), own, control, pending_allow: None, control_links });
+        self.active = Some(Active { peer_name: shown_name(sidebar, &peer_name), started_at: Instant::now(), video: call_video, audio, links: Vec::new(), mics, conference, relays: Relays::default(), answered: answering, traffic: Default::default(), talking: Arc::default(), shown: Default::default(), own, control, pending_allow: None, control_links, screen: None, sound: true, help_key: None });
         self.add_link(node, sidebar, peer_name, link);
         self.ask_for_links(node, sidebar);
         note
+    }
+
+    /// A screen session is live: no microphone, the screen one way.
+    /// `showing`: this side's screen is the one shared. `unattended`:
+    /// share it without the desktop's picker, where that picker can be skipped.
+    fn go_screen(&mut self, node: &NodeHandle, sidebar: &Sidebar, peer_name: String, link: CallLink, kind: ScreenKind, showing: bool, unattended: bool) -> Note {
+        self.stop_listening();
+        let shown = shown_name(sidebar, &peer_name);
+        let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<Vec<f32>>();
+        let (_, speaker_rx) = mpsc::unbounded_channel();
+        let audio = match tokio::task::block_in_place(|| crate::audio::play_only(mic_tx, speaker_rx)) {
+            Ok(audio) => audio,
+            Err(e) => {
+                let _ = link.hang_up();
+                return Note::error(format!("couldn't share a screen with {shown}: {e:#}"));
+            }
+        };
+        let mics: Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<Vec<f32>>>>> = Arc::default();
+        let to_links = mics.clone();
+        let own: Arc<std::sync::Mutex<Meter>> = Arc::default();
+        let metered = own.clone();
+        tokio::spawn(async move {
+            while let Some(pcm) = mic_rx.recv().await {
+                metered.locked().hear(&pcm, Instant::now());
+                to_links.locked().retain(|link| link.send(pcm.clone()).is_ok());
+            }
+        });
+        let control_links: Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], mpsc::UnboundedSender<CallCommand>>>> = Arc::default();
+        let to_links = control_links.clone();
+        let control = RemoteControl::new(
+            Arc::new(move |key, signal| {
+                if let Some(link) = to_links.locked().get(&key) {
+                    let _ = link.send(CallCommand::Signal(signal));
+                }
+            }),
+            Arc::new(crate::remote::open_injector),
+        );
+        let side = if showing { ScreenSide::Showing } else { ScreenSide::Viewing };
+        self.active = Some(Active {
+            peer_name: shown.clone(),
+            started_at: Instant::now(),
+            video: None,
+            audio,
+            links: Vec::new(),
+            mics,
+            conference: None,
+            relays: Relays::default(),
+            answered: false,
+            traffic: Default::default(),
+            talking: Arc::default(),
+            shown: Default::default(),
+            own,
+            control,
+            pending_allow: None,
+            control_links,
+            screen: Some(side),
+            sound: false,
+            help_key: None,
+        });
+        self.add_link(node, sidebar, peer_name, link);
+        let _ = self.start_video_now(node, sidebar, false);
+        if showing {
+            let shared = self.active.as_mut().and_then(|a| a.video.as_mut()).map(|video| if unattended { video.share_screen_without_prompt() } else { video.share_screen() });
+            if let Some(Err(why)) = shared {
+                let name = self.active.as_ref().map(|a| a.peer_name.clone()).unwrap_or(shown);
+                self.end_active();
+                return Note::error(format!("couldn't share your screen with {name}: {why}"));
+            }
+        }
+        if showing && kind == ScreenKind::Help {
+            if let Some(active) = self.active.as_mut() {
+                active.help_key = active.links.first().map(|l| l.key);
+            }
+        }
+        let line = kind.live_line(&shown, showing);
+        Note::success(format!("{line} — no sound yet. Add sound when you want to talk."))
     }
 
     /// Starts the call on `link`, to `name`, alongside any others.
@@ -2615,6 +2892,61 @@ fn spawn_call(
         let _ = call_events.send(CallEvent::Ended { peer_name });
     });
     hangup_tx
+}
+
+/// Asks every one of `devices` (one person's) at once. The first to allow
+/// has the screen; the rest are told the ask is over. `Ok(None)`: all of
+/// them said no. `Err`: none could be asked, or every one of them runs a
+/// Swarm that doesn't know a screen share without a call.
+async fn ask_all(node: &NodeHandle, devices: &[String], kind: ScreenKind) -> Result<Option<(String, CallLink)>> {
+    if devices.is_empty() {
+        anyhow::bail!("not connected");
+    }
+    let (tx, mut answers) = mpsc::unbounded_channel();
+    let mut asking = Vec::new();
+    for device in devices {
+        let (node, device, tx) = (node.clone(), device.clone(), tx.clone());
+        asking.push(tokio::spawn(async move {
+            let answer = node.ask_screen(&device, kind).await;
+            let _ = tx.send((device, answer));
+        }));
+    }
+    drop(tx);
+    let mut unsupported = 0;
+    let mut answered = 0;
+    let mut last_error = None;
+    while let Some((device, answer)) = answers.recv().await {
+        answered += 1;
+        match answer {
+            Ok(ScreenAnswer::Allowed) => {
+                let linked = node.call_handle(&device).and_then(|handle| CallLink::attach(handle.commands, handle.budget).ok());
+                for other in devices.iter().filter(|d| **d != device) {
+                    if let Some(handle) = node.call_handle(other) {
+                        let _ = handle.commands.send(CallCommand::Signal(CallSignal::Hangup));
+                    }
+                }
+                for task in &asking {
+                    task.abort();
+                }
+                return match linked {
+                    Some(link) => Ok(Some((device, link))),
+                    None => anyhow::bail!("not connected to {device}"),
+                };
+            }
+            Ok(ScreenAnswer::Unsupported) => unsupported += 1,
+            Ok(ScreenAnswer::Refused(_)) => {}
+            Err(e) => last_error = Some(e),
+        }
+    }
+    if unsupported == devices.len() {
+        let name = node.label_of(devices.first().map(String::as_str).unwrap_or(""));
+        anyhow::bail!("{}", screenask::older_peer(&name));
+    }
+    if answered == 0 {
+        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("not connected")));
+    }
+    let _ = last_error;
+    Ok(None)
 }
 
 /// What a ring asks: a call (with video or not), or into a conference,
