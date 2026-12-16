@@ -12,6 +12,14 @@
 # The binary's own stamp (app/version_stamp.rs) is a little wider: the
 # updater still compares that, and this script does not change it.
 # packaging/windows/build-installer.ps1 applies the same three-number rule.
+#
+# CFBundleVersion is the build number, not the short version again.
+# SWARM_BUILD_NUMBER is the GitHub Actions run number (github.run_number).
+# A string of digits is kept, with leading zeros removed, so it only
+# goes up and stays an integer Apple will notarize. Anything else —
+# unset, blank, a version like 4.0.9 — is 0, which is what a local
+# build writes. The About box then reads "Version 4.0.9 (152)".
+# app/version_stamp.rs uses the same rule for the number the app shows.
 
 release_version() {
   local cargo=$1
@@ -43,4 +51,19 @@ release_version() {
     return 1
   fi
   printf '%s\n' "$cargo_version"
+}
+
+# An integer string for CFBundleVersion. See the comment at the top.
+build_number() {
+  local raw=${SWARM_BUILD_NUMBER-}
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ $raw =~ ^[0-9]+$ ]]; then
+    while [[ $raw == 0* && $raw != 0 ]]; do
+      raw=${raw#0}
+    done
+    printf '%s\n' "$raw"
+    return 0
+  fi
+  printf '0\n'
 }

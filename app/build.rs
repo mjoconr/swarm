@@ -1,8 +1,10 @@
-//! Stamps the build with when it was made (`swarm_app::BUILT`) and which
-//! release it is (`SWARM_VERSION`, shown with the date as
-//! `swarm_app::VERSION`). A tag's `SWARM_RELEASE_VERSION` is that release.
-//! Any other build uses the Cargo package version. The updater compares
-//! the bare stamp, not the words around it. Made again whenever the source
+//! Stamps the build with when it was made (`swarm_app::BUILT`), which
+//! release it is (`SWARM_VERSION`), and the build number
+//! (`SWARM_BUILD_NUMBER`). Those are shown together as
+//! `swarm_app::VERSION`. A tag's `SWARM_RELEASE_VERSION` is the release.
+//! Any other build uses the Cargo package version. The build number is
+//! the Actions run number, or 0. The updater compares the bare stamp,
+//! not the number or the words around it. Made again whenever the source
 //! of any part of Swarm changes, so a build says when its code was last built.
 
 include!("version_stamp.rs");
@@ -16,10 +18,14 @@ fn main() {
     println!("cargo:rustc-env=SWARM_BUILT={built}");
     println!("cargo:rerun-if-changed=version_stamp.rs");
     println!("cargo:rerun-if-env-changed=SWARM_RELEASE_VERSION");
+    println!("cargo:rerun-if-env-changed=SWARM_BUILD_NUMBER");
     let release = std::env::var("SWARM_RELEASE_VERSION").ok();
     let cargo = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
     let version = stamped_version(release.as_deref(), &cargo);
     println!("cargo:rustc-env=SWARM_VERSION={version}");
+    let build = std::env::var("SWARM_BUILD_NUMBER").ok();
+    let build_number = stamped_build_number(build.as_deref());
+    println!("cargo:rustc-env=SWARM_BUILD_NUMBER={build_number}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
         let target = std::env::var("TARGET").expect("Cargo target");

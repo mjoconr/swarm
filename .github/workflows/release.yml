@@ -46,6 +46,7 @@ jobs:
       - name: Build
         env:
           SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          SWARM_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           . tools/remap.sh
@@ -91,6 +92,7 @@ jobs:
       - name: Build
         env:
           SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          SWARM_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           tools/build-windows.sh
@@ -166,6 +168,7 @@ jobs:
         id: app
         env:
           SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          SWARM_BUILD_NUMBER: ${{ github.run_number }}
           SWARM_CARGO_TARGET: ${{ matrix.cargo_target }}
         run: |
           set -euo pipefail

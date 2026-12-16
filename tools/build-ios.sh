@@ -24,11 +24,12 @@
 # ios/project.yml. Installing on a phone from Xcode is docs/IOS-DEVICE.md.
 # See docs/IOS.md for the design.
 #
-# The version in the built Info.plist is SWARM_RELEASE_VERSION when that
-# is major.minor.patch (a release tag, with or without a leading v), and
-# ios/Cargo.toml otherwise. The same rule as the Mac bundle and the APK.
-# `tools/build-ios.sh --stamp-version` writes it into the app Xcode just
-# built. See tools/release-version.sh.
+# The short version in the built Info.plist is SWARM_RELEASE_VERSION
+# when that is major.minor.patch (a release tag, with or without a
+# leading v), and ios/Cargo.toml otherwise. The build number
+# (CFBundleVersion) is SWARM_BUILD_NUMBER, or 0. The same pair as the
+# Mac bundle. `tools/build-ios.sh --stamp-version` writes both into
+# the app Xcode just built. See tools/release-version.sh.
 set -euo pipefail
 
 MIN_OS=16.0
@@ -61,9 +62,10 @@ elif [[ -n ${1:-} ]]; then
   exit 2
 fi
 
-# A release tag (SWARM_RELEASE_VERSION=v4.0.7) is the bundle version.
-# Anything else is the Cargo version. Both strings are three numbers:
-# Apple rejects anything else, and this is what the built Info.plist shows.
+# A release tag (SWARM_RELEASE_VERSION=v4.0.7) is the short version.
+# Anything else is the Cargo version. The build number is separate:
+# an integer (SWARM_BUILD_NUMBER, or 0). Apple rejects anything else,
+# and this is what the built Info.plist shows.
 ios_version() {
   # shellcheck disable=SC1091
   . "$ROOT/tools/release-version.sh"
@@ -76,6 +78,18 @@ ios_version() {
   printf '%s\n' "$version"
 }
 
+ios_build_number() {
+  # shellcheck disable=SC1091
+  . "$ROOT/tools/release-version.sh"
+  local build
+  build=$(build_number)
+  if [[ ! $build =~ ^[0-9]+$ ]]; then
+    echo "Refusing an iOS build number Apple would reject: ${build:-empty}" >&2
+    return 1
+  fi
+  printf '%s\n' "$build"
+}
+
 if [[ $mode == stamp ]]; then
   plist="${TARGET_BUILD_DIR:?--stamp-version needs TARGET_BUILD_DIR}/${INFOPLIST_PATH:?--stamp-version needs INFOPLIST_PATH}"
   if [[ ! -f $plist ]]; then
@@ -83,8 +97,9 @@ if [[ $mode == stamp ]]; then
     exit 1
   fi
   version=$(ios_version)
+  build=$(ios_build_number)
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$plist"
   exit 0
 fi
 
@@ -207,10 +222,11 @@ check_ios_binary() {
 }
 
 write_plist() {
-  local dest=$1 executable=$2 version
+  local dest=$1 executable=$2 version build
   version=$(ios_version)
+  build=$(ios_build_number)
   BUNDLE_ID=$BUNDLE_ID EXECUTABLE_NAME=$executable MARKETING_VERSION=$version \
-    CURRENT_PROJECT_VERSION=$version PRODUCT_NAME=Swarm OUT=$dest python3 -c '
+    CURRENT_PROJECT_VERSION=$build PRODUCT_NAME=Swarm OUT=$dest python3 -c '
 import os
 from pathlib import Path
 text = Path("ios/Info.plist").read_text()
