@@ -47,6 +47,7 @@ where
             },
             Incoming::Request(_, Request::Message { .. }) => send_notice(conn, Notice::NotPeer).await?,
             Incoming::Request(id, Request::Unsay { .. }) => reply(conn, id, Reply::Ack).await?,
+            Incoming::Request(id, Request::ScreenSession { .. }) => reply(conn, id, Reply::Refused("not a contact".to_string())).await?,
             Incoming::Request(id, Request::ListPosts { since }) => {
                 let posts = on_list_posts(since);
                 respond_posts(conn, id, posts).await?;

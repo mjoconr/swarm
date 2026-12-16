@@ -135,11 +135,13 @@ fn auto_control_key(peer: &[u8; 32]) -> String {
 }
 
 /// Whether a peer (their root key, or another of your devices' own)
-/// may control this screen without being asked each time: someone
-/// trusted helping a person who can't see the screen. It only ever
-/// answers their asking for it, in a call (the screen shared for it if
-/// it isn't, even in a call answered by itself), and Stop, or using
-/// your own mouse, still works. Off unless set.
+/// may see this whole screen and use the mouse and keyboard as soon as
+/// they ask, with no Allow and no question about which screen. That is
+/// View screen, Help their computer, and control asked during a call.
+/// The whole primary display is shared (on Wayland the desktop still
+/// asks the first time, then remembers). Stop, or using your own mouse,
+/// still works. Off unless set. Help without asking (`unattended`) turns
+/// this on as well, and also answers their calls.
 pub fn auto_control(path: &Path, peer: &[u8; 32]) -> bool {
     get(path, &auto_control_key(peer)).is_some_and(|v| v == "yes")
 }

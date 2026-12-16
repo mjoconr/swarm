@@ -14,8 +14,7 @@ static CGPoint point_on_main(double x, double y) {
     return CGPointMake(bounds.origin.x + x * bounds.size.width, bounds.origin.y + y * bounds.size.height);
 }
 
-int swarm_macos_post_mouse(double x, double y, int button, int down, int dragging) {
-    CGPoint point = point_on_main(x, y);
+static int post_at(CGPoint point, int button, int down, int dragging) {
     CGEventType type = kCGEventMouseMoved;
     CGMouseButton which = kCGMouseButtonLeft;
     if (dragging && button < 0) {
@@ -38,6 +37,14 @@ int swarm_macos_post_mouse(double x, double y, int button, int down, int draggin
     CGEventPost(kCGHIDEventTap, event);
     CFRelease(event);
     return 0;
+}
+
+int swarm_macos_post_mouse_at(double x, double y, int button, int down, int dragging) {
+    return post_at(CGPointMake(x, y), button, down, dragging);
+}
+
+int swarm_macos_post_mouse(double x, double y, int button, int down, int dragging) {
+    return post_at(point_on_main(x, y), button, down, dragging);
 }
 
 int swarm_macos_post_wheel(int dx, int dy) {

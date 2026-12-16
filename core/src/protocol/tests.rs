@@ -309,6 +309,8 @@ fn screen_control_frames_round_trip() {
         CallSignal::Control(Control::Stop),
         CallSignal::Control(Control::Paused(true)),
         CallSignal::Control(Control::Paused(false)),
+        CallSignal::Control(Control::Show(2)),
+        CallSignal::Control(Control::Screens { count: 2, showing: 0 }),
         CallSignal::Input(Input::Pointer { x: 0, y: 65535 }),
         CallSignal::Input(Input::Button { button: crate::remote::BUTTON_RIGHT, down: true }),
         CallSignal::Input(Input::Wheel { dx: -120, dy: 240 }),
@@ -941,7 +943,7 @@ async fn video_signals_cross_a_connection_and_pieces_ride_the_slots() {
 /// Every tag there is, for `every_frame_encodes_as_it_always_has`.
 const ALL_TAGS: &[u8] = &[
     TAG_PING, TAG_MESSAGE, TAG_LIST_POSTS, TAG_WHO_AM_I, TAG_FILE_CHUNK, TAG_CHANNEL_CATCH_UP, TAG_PROFILE_ASK, TAG_JOIN_USER,
-    TAG_PASS_ON, TAG_WITHDRAW_CONTACT_REQUEST, TAG_UNSAY, TAG_UNSAID, TAG_WITHDRAWALS_BOOK, TAG_FILE_CHUNK_THROUGH, TAG_PROFILE_THROUGH, TAG_PONG, TAG_ACK, TAG_POSTS, TAG_CHANNEL_DATA, TAG_CHANNEL_ERROR, TAG_DISPLAY_NAME, TAG_UNSUPPORTED, TAG_FILE_DATA,
+    TAG_PASS_ON, TAG_WITHDRAW_CONTACT_REQUEST, TAG_UNSAY, TAG_SCREEN_SESSION, TAG_UNSAID, TAG_WITHDRAWALS_BOOK, TAG_FILE_CHUNK_THROUGH, TAG_PROFILE_THROUGH, TAG_PONG, TAG_ACK, TAG_POSTS, TAG_CHANNEL_DATA, TAG_CHANNEL_ERROR, TAG_DISPLAY_NAME, TAG_UNSUPPORTED, TAG_FILE_DATA,
     TAG_FILE_ERROR, TAG_PROFILE, TAG_REFUSED, TAG_USER_KEY, TAG_HELLO, TAG_COVER_HELLO, TAG_NOT_PEER, TAG_INTRODUCE, TAG_CALL_INVITE, TAG_CALL_ACCEPT,
     TAG_CALL_REJECT, TAG_CALL_HANGUP, TAG_CALL_AUDIO, TAG_COVER_ACK, TAG_REKEY, TAG_CALL_VIDEO, TAG_CALL_KEYFRAME, TAG_FILE_OFFER, TAG_FILE_ANSWER,
     TAG_FILE_CANCEL, TAG_FILE_DONE, TAG_FILE_CLOSED, TAG_CHANNEL_POST, TAG_CHANNEL_EVENT, TAG_GROUP_INTRO, TAG_BUNDLE, TAG_CARBON, TAG_CARBON_FOR, TAG_DELIVERED, TAG_CALL_ELSEWHERE, TAG_FOLLOW,
@@ -1101,6 +1103,7 @@ fn every_frame() -> Vec<(&'static str, Frame)> {
         ("file through", Frame::Notice(Notice::FileThrough { contact: [7; 32], onward: true, notice: Box::new(Notice::FileOffer { id: [1; 16], name: "a.txt".into(), size: 9, sha256: [2; 32] }) })),
         ("delivered", Frame::Notice(Notice::Delivered { peer: [3; 32], id: [4; 16] })),
         ("delivered, for a device", Frame::Notice(Notice::CarbonFor { device: [9; 32], carbon: Box::new(Notice::Delivered { peer: [3; 32], id: [4; 16] }) })),
+        ("screen session", Frame::Request(17, Request::ScreenSession { at: 1_700_000_000, kind: 2 })),
         ("unsay", Frame::Request(15, Request::Unsay { id: Some([4; 16]), at: 5, digest: [6; 16] })),
         ("unsay, from before ids", Frame::Request(16, Request::Unsay { id: None, at: 5, digest: [6; 16] })),
         ("unsaid", Frame::Notice(Notice::Unsaid { peer: [3; 32], line: crate::history::LineRef { direction: crate::history::Direction::Sent, id: Some([4; 16]), at: 5, digest: [6; 16] }, done: false })),
@@ -1194,6 +1197,20 @@ mod changing_the_protocol {
             w.str(&format!("2001:db8::{i}"));
         }
         assert!(matches!(Frame::decode(&w.into_bytes()).unwrap(), Frame::Notice(Notice::Addresses(list)) if list.len() == most));
+    }
+
+    /// A screen share with no call is a request, so a build that doesn't
+    /// know it answers `Unsupported` at once (see `recv`) instead of
+    /// leaving the asker waiting on a ring.
+    #[test]
+    fn a_screen_session_is_a_request_an_older_peer_answers() {
+        let frame = Frame::Request(7, Request::ScreenSession { at: 9, kind: 3 });
+        let bytes = frame.encode();
+        assert!(is_request_tag(bytes[0]), "tag {:#04x} is not a request", bytes[0]);
+        match Frame::decode(&bytes).unwrap() {
+            Frame::Request(7, Request::ScreenSession { at: 9, kind: 3 }) => {}
+            _ => panic!("screen session didn't decode"),
+        }
     }
 
     /// A frame of a kind this build doesn't know is skipped (a notice or a

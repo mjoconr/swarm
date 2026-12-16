@@ -37,6 +37,15 @@ impl App {
             self.input_back = 0;
         }
 
+        if self.calls.screen_prompt().is_some() {
+            let note = match key.code {
+                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter => self.calls.answer_screen(&self.node, true),
+                KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Esc => self.calls.answer_screen(&self.node, false),
+                _ => None,
+            };
+            self.note(note);
+            return;
+        }
         if let Some(prompt) = self.calls.incoming() {
             let choices = ring_choices(prompt.video);
             let note = match key.code {
@@ -528,7 +537,10 @@ impl App {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('v') | KeyCode::Char('V') => self.video_only = false,
                 KeyCode::Char('s') | KeyCode::Char('S') => self.hide_self = !self.hide_self,
-                KeyCode::Char('m') | KeyCode::Char('M') => self.calls.toggle_mute(),
+                KeyCode::Char('m') | KeyCode::Char('M') => {
+                    let note = self.calls.toggle_mute();
+                    self.note(note);
+                }
                 KeyCode::Char('w') | KeyCode::Char('W') => {
                     let note = self.calls.toggle_camera(&self.node, &self.sidebar);
                     self.note(note);
@@ -551,13 +563,14 @@ impl App {
             self.video_only_since = Instant::now();
             return;
         }
-        if (key.code == KeyCode::Char('h') || key.code == KeyCode::Char('H')) && (self.calls.active().is_some() || self.calls.outgoing().is_some()) {
+        if (key.code == KeyCode::Char('h') || key.code == KeyCode::Char('H')) && (self.calls.active().is_some() || self.calls.outgoing().is_some() || self.calls.screen_waiting().is_some()) {
             let note = self.calls.hang_up(&self.node);
             self.note(note);
             return;
         }
         if matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) && self.calls.active().is_some() {
-            self.calls.toggle_mute();
+            let note = self.calls.toggle_mute();
+            self.note(note);
             return;
         }
         if matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W')) && self.calls.active().is_some() {
@@ -591,6 +604,30 @@ impl App {
             };
             let note = self.calls.call_group(&self.node, &self.sidebar, &name, &swarm_app::calls::group_contacts(&self.node, &self.sidebar, &id), group_video);
             self.note(Some(note));
+            return;
+        }
+        let screens = self.calls.active().and_then(|call| call.control.their_screens()).filter(|(count, _)| *count > 1);
+        if let Some((count, showing)) = screens {
+            let next = match key.code {
+                KeyCode::Char(']') => Some(if showing == 0 { 1 } else if showing >= count { 0 } else { showing + 1 }),
+                KeyCode::Char('[') => Some(if showing == 0 { count } else if showing <= 1 { 0 } else { showing - 1 }),
+                _ => None,
+            };
+            if let Some(next) = next {
+                self.calls.show_screen(next);
+                return;
+            }
+        }
+        if matches!(key.code, KeyCode::F(2) | KeyCode::F(3) | KeyCode::F(4)) && matches!(self.mode, MainMode::View | MainMode::Peers) && self.selected_peer().is_some() {
+            if let Some(row) = self.selected_peer().cloned() {
+                let kind = match key.code {
+                    KeyCode::F(3) => swarm_core::screenask::ScreenKind::Share,
+                    KeyCode::F(4) => swarm_core::screenask::ScreenKind::Help,
+                    _ => swarm_core::screenask::ScreenKind::View,
+                };
+                let note = self.calls.place_screen(&self.node, &row, kind);
+                self.note(Some(note));
+            }
             return;
         }
         if matches!(key.code, KeyCode::Char('c' | 'C' | 'v' | 'V')) && matches!(self.mode, MainMode::View | MainMode::Peers) && !self.calls.busy() && self.selected_peer().is_some() {

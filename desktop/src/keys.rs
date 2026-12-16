@@ -22,6 +22,8 @@ pub struct Showing {
     pub peer_tab: i32,
     pub ring_shown: bool,
     pub ring_video: bool,
+    /// Someone asking to share a screen, with no ring.
+    pub screen_shown: bool,
     /// Someone's asking to control our screen.
     pub control_asking: bool,
     pub offer_shown: bool,
@@ -43,6 +45,10 @@ pub struct Showing {
     pub pd_request: bool,
     pub call_live: bool,
     pub calling_out: bool,
+    /// A screen share with no call (waiting, or already going).
+    pub screen: bool,
+    /// The screen share has no microphone yet.
+    pub quiet: bool,
     pub muted: bool,
     pub sharing: bool,
     /// The chat open is with someone who can be added to the call.
@@ -61,6 +67,7 @@ impl Showing {
             peer_tab: app.get_peer().tab,
             ring_shown: app.get_ask().ring_shown,
             ring_video: app.get_ask().ring_video,
+            screen_shown: app.get_ask().screen_shown,
             control_asking: !app.get_call().control_asking.is_empty(),
             offer_shown: app.get_ask().offer_shown,
             confirm_shown: app.get_ask().confirm_shown,
@@ -76,6 +83,8 @@ impl Showing {
             dd_relay: app.get_dd().relay,
             call_live: app.get_call().live,
             calling_out: app.get_call().calling_out,
+            screen: app.get_call().screen,
+            quiet: app.get_call().quiet,
             muted: app.get_call().muted,
             sharing: app.get_call().sharing,
             can_add: !app.get_call().add_to_call.is_empty(),
@@ -180,8 +189,12 @@ pub fn keys(s: &Showing) -> Keys {
         t.maybe(s.ring_video, "a", "video", C::AnswerVideo).key("s", "audio", C::AnswerVoice).key("r", "reject", C::RejectCall).quiet(esc(), C::RejectCall);
         return t.done(C::Swallow);
     }
+    if s.screen_shown {
+        t.key("a", "allow", C::AllowScreen).key("r", "not now", C::RefuseScreen).quiet(esc(), C::RefuseScreen);
+        return t.done(C::Swallow);
+    }
     if s.control_asking {
-        t.key("a", "allow control", C::AllowControl).key("r", "refuse", C::RefuseControl).quiet(esc(), C::RefuseControl);
+        t.key("a", "allow control", C::AllowControl).key("r", "not now", C::RefuseControl).quiet(esc(), C::RefuseControl);
         return t.done(C::Swallow);
     }
     if s.offer_shown {
@@ -198,8 +211,8 @@ pub fn keys(s: &Showing) -> Keys {
     }
     if s.video_only && s.video_shown {
         t.named("Esc", esc(), "leave full screen", C::VideoBack).quiet("v", C::LeaveVideoOnly).quiet(Key::F11, C::LeaveVideoOnly);
-        t.key("s", "preview", C::HideSelf).key("m", "microphone", C::Mute).key("w", "camera", C::Camera);
-        t.key("e", "share screen", C::ShareScreen).key("h", "end call", C::HangUp);
+        t.key("s", "preview", C::HideSelf).key("m", if s.quiet { "add sound" } else { "microphone" }, C::Mute).key("w", "camera", C::Camera);
+        t.key("e", "share screen", C::ShareScreen).key("h", if s.screen { "end" } else { "end call" }, C::HangUp);
         return t.done(C::Swallow);
     }
 
@@ -288,7 +301,7 @@ pub fn keys(s: &Showing) -> Keys {
         t.maybe(hinted, "v", "full screen", C::VideoOnly).quiet(Key::F11, C::VideoOnly);
     }
     if s.call_live {
-        t.maybe(hinted, "h", "end call", C::HangUp).maybe(hinted, "m", "microphone", C::Mute);
+        t.maybe(hinted, "h", if s.screen { "end" } else { "end call" }, C::HangUp).maybe(hinted, "m", if s.quiet { "add sound" } else { "microphone" }, C::Mute);
         if s.view == Pane::Peer {
             if s.can_add {
                 if hinted { t.unless_greyed(s.can_call, "c", "add to the call", C::Call) } else { t.quiet("c", if s.can_call { C::Call } else { C::Swallow }) };
@@ -299,7 +312,7 @@ pub fn keys(s: &Showing) -> Keys {
         t.maybe(hinted, "w", "camera", C::Camera);
         t.maybe(hinted, "e", if s.sharing { "stop sharing" } else { "share screen" }, C::ShareScreen);
     } else if s.calling_out {
-        t.maybe(hinted, "h", "cancel the call", C::HangUp);
+        t.maybe(hinted, "h", if s.screen { "stop asking" } else { "cancel the call" }, C::HangUp);
     } else if s.view == Pane::Peer {
         t.unless_greyed(s.can_call, "c", "call", C::Call).unless_greyed(s.can_video, "v", "video call", C::VideoCall).key("f", "file", C::SendFile);
     }

@@ -301,6 +301,23 @@ enum Command {
         #[arg(long, default_value_os_t = swarm_app::paths::data_dir().join("identity"))]
         identity: PathBuf,
     },
+    /// See a contact's screen, with no call and no microphone. Needs
+    /// swarm running here (the window or the terminal). They must press
+    /// Allow, unless Help without asking is on for you on their computer.
+    View {
+        /// A contact: their name, or their key
+        contact: String,
+        /// Also ask to use their mouse and keyboard
+        #[arg(long)]
+        control: bool,
+    },
+    /// Show your screen to a contact, with no call and no microphone.
+    /// Needs swarm running here. They must press Allow, unless Help
+    /// without asking is on for you on their computer.
+    Share {
+        /// A contact: their name, or their key
+        contact: String,
+    },
     /// Call a contact and wait for them to answer (it rings for 30
     /// seconds). Needs a microphone and speaker here, and someone at
     /// their window or terminal UI to answer.
@@ -385,10 +402,10 @@ enum DeviceCommand {
         #[arg(value_parser = ["on", "off"])]
         on: String,
     },
-    /// Let another of your devices control this one's shared screen as
-    /// soon as it asks (`on`), or ask each time (`off`), as `swarm
-    /// contact control` does for a contact. By name, or the start of its
-    /// key.
+    /// Let another of your devices see this whole screen and use the
+    /// mouse and keyboard as soon as it asks (`on`), or ask each time
+    /// (`off`), as `swarm contact control` does for a contact. By name,
+    /// or the start of its key.
     Control {
         device: String,
         #[arg(value_parser = ["on", "off"])]
@@ -527,10 +544,12 @@ enum ContactCommand {
         #[arg(long, default_value_os_t = swarm_app::paths::data_dir().join("peers"))]
         out: PathBuf,
     },
-    /// Let this contact control your shared screen as soon as they ask,
-    /// with no Allow to press (`on`), or ask each time (`off`): for
-    /// someone you trust to help when you can't see the screen. Only
-    /// while you're sharing it with them; Stop still works.
+    /// Let this contact see your whole screen and use your mouse and
+    /// keyboard as soon as they ask (`on`), or ask each time (`off`).
+    /// That is View screen, Help their computer, and control during a
+    /// call. The whole screen is shared, with no question about which
+    /// one. Help without asking (`swarm contact unattended`) does this
+    /// too, and also answers their calls.
     Control {
         name: String,
         #[arg(value_parser = ["on", "off"])]
@@ -786,6 +805,17 @@ fn main() -> Result<()> {
         Some(Command::Posts { contact, contacts, identity }) => {
             let identity = load_identity(identity)?;
             run_posts(identity, named(&contacts, contact), contacts)
+        }
+        Some(Command::View { contact, control }) => {
+            let kind = if control { "help" } else { "view" };
+            let answer = ask_running_node(&format!("SCREEN\n{}\n{kind}\n", named(&paths().peers(), contact)))?;
+            println!("{}", answer.trim_start_matches("OK ").trim_end());
+            Ok(())
+        }
+        Some(Command::Share { contact }) => {
+            let answer = ask_running_node(&format!("SCREEN\n{}\nshare\n", named(&paths().peers(), contact)))?;
+            println!("{}", answer.trim_start_matches("OK ").trim_end());
+            Ok(())
         }
         Some(Command::Call { contact, video, contacts, identity }) => {
             let identity = load_identity(identity)?;

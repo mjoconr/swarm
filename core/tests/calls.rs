@@ -76,6 +76,17 @@ fn add(a: &TestNode, b: &TestNode, name: &str) {
     a.handle.add_peer_live(peer);
 }
 
+async fn screen_event(events: &mut mpsc::UnboundedReceiver<node::CallEvent>, want: &str) -> node::CallEvent {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = tokio::time::timeout_at(until, events.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for {want}"));
+        let Some(event) = event else { panic!("call events closed waiting for {want}") };
+        if matches!(event, node::CallEvent::ScreenAsked { .. } | node::CallEvent::ScreenLive { .. } | node::CallEvent::Incoming { .. }) {
+            return event;
+        }
+    }
+}
+
 async fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
     for _ in 0..200 {
         if check() {
@@ -526,4 +537,70 @@ async fn a_user_calls_another_of_their_devices() {
 
     a.hang_up.take().unwrap().send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), b.running).await.expect("the phone's side ends").unwrap();
+}
+
+/// A screen share with no call: they are asked, not rung, and Allow
+/// opens a link with no need of a microphone. Saying no ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screen_share_asks_instead_of_ringing_and_allow_opens_a_link() {
+    use swarm_core::screenask::{ScreenAnswer, ScreenKind};
+    let alice = start("screen-alice").await;
+    let bob = start("screen-bob").await;
+    add(&alice, &bob, "bob");
+    add(&bob, &alice, "alice");
+    wait_for("both online", || {
+        alice.handle.peer_status("bob").is_some_and(|s| s.online && !s.not_added) && bob.handle.peer_status("alice").is_some_and(|s| s.online && !s.not_added)
+    })
+    .await;
+    let mut bobs = bob.calls.lock().unwrap().take().unwrap();
+    let handle = alice.handle.clone();
+    let ask = handle.ask_screen("bob", ScreenKind::Help);
+    tokio::pin!(ask);
+    let (from, request, ask) = loop {
+        tokio::select! {
+            answer = &mut ask => panic!("ask finished before the question: {answer:?}"),
+            event = screen_event(&mut bobs, "a screen ask") => {
+                match event {
+                    node::CallEvent::ScreenAsked { from, kind, request, .. } => {
+                        assert_eq!(kind, ScreenKind::Help);
+                        break (from, request, ask);
+                    }
+                    node::CallEvent::Incoming { .. } => panic!("a screen ask rang like a call"),
+                    _ => panic!("expected a screen ask"),
+                }
+            }
+        }
+    };
+    bob.handle.answer_screen(&from, request, false).unwrap();
+    assert!(matches!(ask.await.unwrap(), ScreenAnswer::Refused(_)));
+
+    let asking = tokio::spawn({
+        let handle = alice.handle.clone();
+        async move { handle.ask_screen("bob", ScreenKind::View).await.unwrap() }
+    });
+    let (from, request) = match screen_event(&mut bobs, "a second screen ask").await {
+        node::CallEvent::ScreenAsked { from, kind, request, .. } => {
+            assert_eq!(kind, ScreenKind::View);
+            (from, request)
+        }
+        _ => panic!("expected a second screen ask"),
+    };
+    bob.handle.answer_screen(&from, request, true).unwrap();
+    let bob_link = match screen_event(&mut bobs, "the screen link").await {
+        node::CallEvent::ScreenLive { link, kind, .. } => {
+            assert_eq!(kind, ScreenKind::View);
+            link
+        }
+        _ => panic!("expected the screen link"),
+    };
+    assert!(matches!(asking.await.unwrap(), ScreenAnswer::Allowed));
+    let handle = alice.handle.call_handle("bob").unwrap();
+    let alice_link = CallLink::attach(handle.commands, handle.budget).unwrap();
+    let (mic_tx, mic_rx) = mpsc::unbounded_channel();
+    let (speaker_tx, _speaker_rx) = mpsc::unbounded_channel();
+    let (_hang, hangup_rx) = oneshot::channel();
+    let running = tokio::spawn(call::run(alice_link, mic_rx, speaker_tx, hangup_rx, None));
+    bob_link.hang_up().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), running).await.expect("alice's side ends when the screen is stopped").unwrap().unwrap();
+    drop(mic_tx);
 }

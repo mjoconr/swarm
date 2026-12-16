@@ -97,6 +97,9 @@ pub fn device_answer(node: &NodeHandle, device: &DeviceInfo, answer: Option<swar
 pub fn set_auto_control(row: &PeerRow, on: Option<bool>) -> Note {
     let path = row.folder.settings();
     let on = on.unwrap_or_else(|| !swarm_core::settings::auto_control(&path, &row.public_key));
+    if on {
+        crate::privacy::prepare(true);
+    }
     match swarm_core::settings::set_auto_control(&path, &row.public_key, on) {
         Ok(()) => control_note(&row.label, on),
         Err(e) => Note::error(format!("couldn't save that: {e:#}")),
@@ -111,6 +114,9 @@ pub fn device_control(node: &NodeHandle, device: &DeviceInfo, on: Option<bool>) 
     }
     let path = node.paths().settings();
     let on = on.unwrap_or_else(|| !swarm_core::settings::auto_control(&path, &device.key));
+    if on {
+        crate::privacy::prepare(true);
+    }
     match swarm_core::settings::set_auto_control(&path, &device.key, on) {
         Ok(()) => control_note(&crate::devices::label(device), on),
         Err(e) => Note::error(format!("couldn't save that: {e:#}")),
@@ -122,6 +128,9 @@ pub fn device_control(node: &NodeHandle, device: &DeviceInfo, on: Option<bool>) 
 /// answered with video, and control allowed as soon as they ask.
 pub fn set_unattended(row: &PeerRow, on: bool) -> Note {
     let path = row.folder.settings();
+    if on {
+        crate::privacy::prepare(true);
+    }
     match swarm_core::settings::set_unattended(&path, &row.public_key, on) {
         Ok(()) => unattended_note(&row.label, on),
         Err(e) => Note::error(format!("couldn't save that: {e:#}")),
@@ -134,6 +143,9 @@ pub fn device_unattended(node: &NodeHandle, device: &DeviceInfo, on: bool) -> No
         return Note::error("that's this device — it can't control its own screen");
     }
     let path = node.paths().settings();
+    if on {
+        crate::privacy::prepare(true);
+    }
     match swarm_core::settings::set_unattended(&path, &device.key, on) {
         Ok(()) => unattended_note(&crate::devices::label(device), on),
         Err(e) => Note::error(format!("couldn't save that: {e:#}")),

@@ -571,6 +571,11 @@ fn wire(ui: &App, tx: mpsc::UnboundedSender<Action>) {
     on!(on_post, |text, public| Action::Post(text.to_string(), public));
     on!(on_refresh, | | Action::Refresh);
     on!(on_place_call, |video| Action::Call(video));
+    on!(on_screen_view, | | Action::Screen(swarm_core::screenask::ScreenKind::View));
+    on!(on_screen_share, | | Action::Screen(swarm_core::screenask::ScreenKind::Share));
+    on!(on_screen_help, | | Action::Screen(swarm_core::screenask::ScreenKind::Help));
+    on!(on_answer_screen, |allow| Action::AnswerScreen(allow));
+    on!(on_show_screen, |which| Action::ShowScreen(which));
     on!(on_add_named, |name| Action::AddToCall(name.to_string()));
     on!(on_pick, |kind, typed| Action::Pick(kind, typed.to_string()));
     on!(on_open_chat, |name| Action::OpenChat(name.to_string()));
@@ -627,6 +632,8 @@ fn wire(ui: &App, tx: mpsc::UnboundedSender<Action>) {
     on!(on_forget_passphrase, | | Action::ForgetPassphrase);
     on!(on_set_unattended, |on| Action::SetUnattended(on));
     on!(on_open_privacy, |which| Action::OpenPrivacy(which));
+    on!(on_ask_privacy, |which| Action::AskPrivacy(which));
+    on!(on_dismiss_privacy, | | Action::DismissPrivacy);
     on!(on_recheck_privacy, | | Action::RecheckPrivacy);
     on!(on_first_run, |name, pass, again| Action::FirstRun(name.to_string(), pass.to_string(), again.to_string()));
     on!(on_restore_identity, |words, name, pass, again| Action::RestoreIdentity(words.to_string(), name.to_string(), pass.to_string(), again.to_string()));
@@ -1784,7 +1791,11 @@ mod tests {
         app.on_stop_control({ let stops = stops.clone(); move || stops.set(stops.get() + 1) });
         app.set_call(crate::CallShown { video_shown: true, sharing: true, control_asking: "Ann".into(), ..app.get_call() });
         redraw();
-        assert!(labelled(&ui, "Ann asks to control your screen: your mouse and keyboard, as if they were sitting at it.").is_some());
+        // The screen is already shared, so the question is the short one.
+        // Help their computer, with no screen up yet, uses the full
+        // sentence ("wants to see your whole screen and use your mouse
+        // and keyboard to help you").
+        assert!(labelled(&ui, "Ann wants to use your mouse and keyboard.").is_some());
         click(ui.window(), middle(&labelled(&ui, "Allow").expect("Allow")));
         typed(ui.window(), "r");
         assert_eq!(*answers.borrow(), [true, false]);
@@ -2197,12 +2208,12 @@ mod tests {
         redraw();
         assert!(labelled(&ui, "Scan its code").is_some(), "or read from its code");
         click(ui.window(), middle(&labelled(&ui, "Remove…").expect("Remove…")));
-        click(ui.window(), middle(&labelled(&ui, "Relays for your other devices").expect("relaying")));
+        click(ui.window(), middle(&labelled(&ui, "Pass connections on for your other devices").expect("relaying")));
         app.set_dd(crate::DeviceDetails { name: "desktop".into(), this: true, linked: false, ..phone });
         redraw();
         assert!(labelled(&ui, "This device").is_some() && labelled(&ui, "Edit").is_some(), "renamed here");
         assert!(labelled(&ui, "Max sending").is_some() && labelled(&ui, "Max receiving").is_some());
-        assert!(labelled(&ui, "Remove…").is_none() && labelled(&ui, "Relays for your other devices").is_none() && labelled(&ui, "Set its address").is_none() && labelled(&ui, "Scan its code").is_none());
+        assert!(labelled(&ui, "Remove…").is_none() && labelled(&ui, "Pass connections on for your other devices").is_none() && labelled(&ui, "Set its address").is_none() && labelled(&ui, "Scan its code").is_none());
         app.set_dd(crate::DeviceDetails::default());
         app.set_pd(crate::PeerDetails { me: true, ..Default::default() });
         app.set_device_code("swarm-device:abc?a=fd99::1&s=xyz".into());

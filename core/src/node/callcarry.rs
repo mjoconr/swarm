@@ -238,6 +238,20 @@ impl CallOn {
         carry.passed_on = true;
     }
 
+    /// A screen session, allowed here: their signals come to `tx`, as a
+    /// call's do, with no ring first.
+    pub fn begin(&mut self, carry: &mut CallCarry, tx: mpsc::UnboundedSender<CallSignal>) {
+        self.call_in = Some(tx);
+        carry.audio_at = None;
+        carry.passed_on = false;
+    }
+
+    /// Drops a session that never started (`begin`, then nowhere to hand
+    /// the link).
+    pub fn end_quiet(&mut self) {
+        self.call_in = None;
+    }
+
     /// The connection's settled: a call carried on from the last one is
     /// said so, first.
     pub async fn settle(&self, conn: &mut AuthenticatedConnection) {

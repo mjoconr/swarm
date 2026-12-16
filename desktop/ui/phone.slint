@@ -234,6 +234,9 @@ export component PhoneWindow inherits Window {
                     }
                     if open && view == Pane.peer && App.call.text == "": BarButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); } }
                     if open && view == Pane.peer && App.call.text == "": BarButton { text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
+                    if open && view == Pane.peer && App.call.text == "": BarButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
+                    if open && view == Pane.peer && App.call.text == "": BarButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
+                    if open && view == Pane.peer && App.call.text == "": BarButton { text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
                     if open && view == Pane.channel: BarButton { text: "Call"; clicked => { App.place-call(false); } }
                     if open && view == Pane.channel && App.call.text == "": BarButton { text: "Video"; clicked => { App.place-call(true); } }
                     if open && view == Pane.channel: BarButton { text: "Add"; clicked => { picking = 2; } }
@@ -276,7 +279,7 @@ export component PhoneWindow inherits Window {
                     padding: 8px; padding-left: 12px; spacing: 8px;
                     Text { text: App.call.text + (App.call.live ? (App.call.muted ? " · microphone off" : " · microphone on") + (App.call.local-on ? " · camera on" : " · camera off") : ""); vertical-alignment: center; horizontal-stretch: 1; overflow: elide; color: App.call.live ? Roles.status(NoteKind.success) : Roles.status(NoteKind.warning); font-weight: 600; }
                     CallButton { text: "Return"; clicked => { call-hidden = false; } }
-                    CallButton { text: "End call"; tone: 2; clicked => { App.hang-up(); } }
+                    CallButton { text: App.call.screen ? "End" : "End call"; tone: 2; clicked => { App.hang-up(); } }
                 }
             }
             if !outside && App.top.progress-what != "": HorizontalLayout {
@@ -592,7 +595,10 @@ export component PhoneWindow inherits Window {
         if controls-shown || !App.call.video-shown: HorizontalLayout {
             y: parent.height - root.bottom-inset - self.preferred-height - 20px; height: self.preferred-height;
             spacing: 4px; alignment: center;
-            if call-on: CallButton { on-dark: true; sides: 6px; text: "Microphone"; tone: App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); last-touch = animation-tick(); } }
+            if call-on: CallButton { on-dark: true; sides: 6px; text: App.call.quiet ? "Add sound" : "Microphone"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); last-touch = animation-tick(); } }
+            if App.call.screen-count > 1: CallButton { on-dark: true; sides: 6px; text: "Screen 1"; tone: App.call.screen-at == 1 ? 3 : 0; clicked => { App.show-screen(1); last-touch = animation-tick(); } }
+            if App.call.screen-count > 1: CallButton { on-dark: true; sides: 6px; text: "Screen 2"; tone: App.call.screen-at == 2 ? 3 : 0; clicked => { App.show-screen(2); last-touch = animation-tick(); } }
+            if App.call.screen-count > 1: CallButton { on-dark: true; sides: 6px; text: "All"; tone: App.call.screen-at == 0 ? 3 : 0; clicked => { App.show-screen(0); last-touch = animation-tick(); } }
             if call-on: CallButton {
                 on-dark: true; sides: 6px; text: "Camera"; tone: App.call.local-on ? 3 : 0;
                 clicked => {
@@ -605,7 +611,7 @@ export component PhoneWindow inherits Window {
             }
             if call-on && App.addable.length > 0: CallButton { on-dark: true; sides: 6px; text: "Invite…"; clicked => { picking = 1; last-touch = animation-tick(); } }
             if call-on: CallButton { on-dark: true; sides: 6px; text: "File"; clicked => { App.send-file(); last-touch = animation-tick(); } }
-            CallButton { on-dark: true; sides: 6px; text: "End call"; tone: 2; clicked => { App.hang-up(); } }
+            CallButton { on-dark: true; sides: 6px; text: App.call.screen ? "End" : "End call"; tone: 2; clicked => { App.hang-up(); } }
         }
         if camera-menu && call-on: TouchArea { clicked => { camera-menu = false; last-touch = animation-tick(); } }
         if camera-menu && call-on: Rectangle {

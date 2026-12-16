@@ -195,6 +195,9 @@ pub(crate) fn peer_set_unattended(name: String, on: bool, peers_path: PathBuf) -
     let peer = find_peer(&peers_path, &name)?;
     swarm_core::settings::set_unattended(&paths().settings(), &peer.public_key, on)?;
     if on {
+        swarm_app::privacy::prepare(true);
+    }
+    if on {
         println!("{name} can call, see and control this computer without asking");
     } else {
         println!("{name} has to ask again: calls ring, and control waits for an answer");
@@ -205,6 +208,9 @@ pub(crate) fn peer_set_unattended(name: String, on: bool, peers_path: PathBuf) -
 pub(crate) fn peer_set_control(name: String, on: bool, peers_path: PathBuf) -> Result<()> {
     let peer = find_peer(&peers_path, &name)?;
     swarm_core::settings::set_auto_control(&paths().settings(), &peer.public_key, on)?;
+    if on {
+        swarm_app::privacy::prepare(true);
+    }
     if on {
         println!("{name} may control your shared screen without asking");
     } else {

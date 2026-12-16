@@ -106,6 +106,9 @@ pub struct AudioHandle {
     /// The microphone sends silence while set: the call carries on
     /// sending as usual, so nothing on the wire says it's muted.
     muted: Arc<AtomicBool>,
+    /// The microphone isn't opened until this is set (a screen session
+    /// adds sound later). Until then nothing is captured.
+    capture: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Which device is missing, if one is (`MISSING_MICROPHONE`,
     /// `MISSING_SPEAKER`), for telling the user why they can't be heard
@@ -133,6 +136,12 @@ impl AudioHandle {
 
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Opens the microphone, if it wasn't. A screen session starts
+    /// without one; this is Add sound.
+    pub fn capture_microphone(&self) {
+        self.capture.store(true, Ordering::Relaxed);
     }
 
     pub fn muted(&self) -> bool {
@@ -186,7 +195,14 @@ impl Drop for AudioHandle {
 /// Blocks briefly (device open + first callback setup) — call it from a
 /// spawned task, never inline on a UI thread.
 pub fn start(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: mpsc::UnboundedReceiver<Vec<f32>>) -> Result<AudioHandle> {
-    open(mic_tx, Some(speaker_rx))
+    open(mic_tx, Some(speaker_rx), true)
+}
+
+/// The speaker, and no microphone: `mic_tx` is held open and nothing is
+/// captured until `AudioHandle::capture_microphone`. For a screen shared
+/// with no call. Sound can be added later without opening the microphone now.
+pub fn play_only(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: mpsc::UnboundedReceiver<Vec<f32>>) -> Result<AudioHandle> {
+    open(mic_tx, Some(speaker_rx), false)
 }
 
 /// The microphone alone, as `start` has it for a call (its noise and
@@ -194,11 +210,11 @@ pub fn start(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: mpsc::Unbounde
 /// `mic_tx`: for showing how loud we'd be heard. An error if it won't
 /// open.
 pub fn listen(mic_tx: mpsc::UnboundedSender<Vec<f32>>) -> Result<AudioHandle> {
-    open(mic_tx, None)
+    open(mic_tx, None, true)
 }
 
 #[cfg_attr(target_os = "ios", allow(unreachable_code))]
-fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::UnboundedReceiver<Vec<f32>>>) -> Result<AudioHandle> {
+fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::UnboundedReceiver<Vec<f32>>>, capture_now: bool) -> Result<AudioHandle> {
     // TODO(ios): an AVAudioSession in playAndRecord (voice chat, Bluetooth
     // allowed) before Core Audio, and the interruptions iOS posts when a
     // real phone call or Siri takes the audio. Opening cpal with no
@@ -206,13 +222,14 @@ fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::Unboun
     // call ends cleanly and the window shows this.
     #[cfg(target_os = "ios")]
     {
-        let _ = (mic_tx, speaker_rx);
+        let _ = (mic_tx, speaker_rx, capture_now);
         return Err(anyhow!("TODO(ios): call audio is not wired up yet"));
     }
     let listening = speaker_rx.is_none();
     set_voice(crate::prefs::voice(&crate::paths().settings()));
     let stop = Arc::new(AtomicBool::new(false));
     let muted = Arc::new(AtomicBool::new(false));
+    let capture = Arc::new(AtomicBool::new(capture_now));
     let missing = Arc::new(AtomicU8::new(0));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
     let (sources, added) = std::sync::mpsc::channel();
@@ -222,6 +239,7 @@ fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::Unboun
 
     let thread_stop = stop.clone();
     let thread_muted = muted.clone();
+    let thread_capture = capture.clone();
     let thread_missing = missing.clone();
     let thread = std::thread::spawn(move || {
         let host = cpal::default_host();
@@ -253,7 +271,7 @@ fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::Unboun
             thread_missing.store(gone, Ordering::Relaxed);
         };
 
-        let (mut input, mut mic_chosen) = open_mic();
+        let (mut input, mut mic_chosen) = if thread_capture.load(Ordering::Relaxed) { open_mic() } else { (Err(anyhow!("microphone off")), None) };
         let (mut output, mut speaker_chosen) = match &speaker_side {
             Some(side) => {
                 let (stream, chosen) = open_speaker(side);
@@ -282,11 +300,17 @@ fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::Unboun
             let permission_resolved = awaiting_permission && apple_mic_permission(false) != 2;
             #[cfg(not(target_os = "macos"))]
             let permission_resolved = false;
-            if crate::audio_devices::changes() == seen && !permission_resolved {
+            let capture_now = thread_capture.load(Ordering::Relaxed);
+            if capture_now && input.is_err() {
+                drop(std::mem::replace(&mut input, Err(anyhow!("changing"))));
+                (input, mic_chosen) = open_mic();
+                note_missing(&input, &output);
+            }
+            if crate::audio_devices::changes() == seen && !permission_resolved && !(capture_now && input.is_err()) {
                 continue;
             }
             seen = crate::audio_devices::changes();
-            if permission_resolved || crate::audio_devices::chosen(Way::Microphone) != mic_chosen {
+            if capture_now && (permission_resolved || crate::audio_devices::chosen(Way::Microphone) != mic_chosen) {
                 drop(std::mem::replace(&mut input, Err(anyhow!("changing"))));
                 (input, mic_chosen) = open_mic();
                 #[cfg(target_os = "macos")]
@@ -308,7 +332,7 @@ fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::Unboun
     });
 
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(AudioHandle { stop, muted, thread: Some(thread), missing, sources }),
+        Ok(Ok(())) => Ok(AudioHandle { stop, muted, capture, thread: Some(thread), missing, sources }),
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(e)

@@ -122,6 +122,7 @@ async fn handle_control_connection(stream: ipc::ServerStream, node: NodeHandle) 
         "GROUP_NEW" => 1,
         "REMOVE_PEER" => 3,
         "PING" | "LIST_POSTS" | "ADD_PEER" | "SET_PEER_COVER" | "UNLOCK" => 1,
+        "SCREEN" => 2,
         _ => 0,
     };
     for _ in 0..wanted {
@@ -296,6 +297,17 @@ async fn handle_control_connection(stream: ipc::ServerStream, node: NodeHandle) 
             }
         }
         ("UNLOCK", _) => "ERROR it's already unlocked\n".to_string(),
+        ("SCREEN", [name, kind]) => match swarm_core::screenask::ScreenKind::parse(kind) {
+            Some(kind) => {
+                if node.peer_status(name).is_none() {
+                    format!("ERROR no contact named '{name}'\n")
+                } else {
+                    let _ = node.call_events().send(swarm_core::node::CallEvent::ScreenLocal { peer_name: name.clone(), kind });
+                    format!("OK asking {name} — you'll see it in Swarm. They must press Allow, unless Help without asking is on.\n")
+                }
+            }
+            None => format!("ERROR '{kind}' isn't share, view or help\n"),
+        },
         (other, _) => format!("ERROR unknown request '{other}'\n"),
     };
     let mut stream = reader.into_inner();

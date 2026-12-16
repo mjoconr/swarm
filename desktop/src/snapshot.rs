@@ -420,7 +420,7 @@ pub fn build(state: &mut State) -> Snapshot {
         session_offered: !cfg!(target_os = "android"),
         access: {
             let access = swarm_app::privacy::access();
-            crate::AccessShown { applies: access.applies, screen: access.screen, control: access.control }
+            crate::AccessShown { applies: access.applies, screen: access.screen, control: access.control, fix: state.privacy_fix }
         },
         detected_address: swarm_app::addrs::detected_address(),
         global_addresses: swarm_app::addrs::global_addresses().into_iter().map(|a| a.to_string()).collect(),
@@ -454,7 +454,21 @@ pub fn build(state: &mut State) -> Snapshot {
 
     if let Some(call) = state.calls.active() {
         let secs = call.started_at.elapsed().as_secs();
-        snap.call.text = format!("● on a call with {}  {:02}:{:02}", call.peer_name, secs / 60, secs % 60).into();
+        snap.call.screen = call.screen_side().is_some();
+        snap.call.quiet = call.quiet();
+        if let Some((count, at)) = call.control.their_screens() {
+            snap.call.screen_count = count as i32;
+            snap.call.screen_at = at as i32;
+        }
+        snap.call.text = match call.screen_side() {
+            Some(swarm_app::calls::ScreenSide::Showing) => format!("● showing your screen to {}  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),
+            Some(swarm_app::calls::ScreenSide::Viewing) => format!("● viewing {}'s screen  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),
+            None => format!("● on a call with {}  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),
+        }
+        .into();
+        if call.quiet() {
+            snap.call.text.push_str("  no sound");
+        }
         if let Some(name) = state.calls.adding() {
             snap.call.text.push_str(&format!("  ringing {name}..."));
         }
@@ -501,6 +515,12 @@ pub fn build(state: &mut State) -> Snapshot {
         if state.prefs.call_info {
             snap.call_details = call.details().into_iter().map(|(label, value)| Detail { label: label.into(), value: value.into() }).collect();
         }
+    } else if let Some(name) = state.calls.screen_waiting() {
+        let shown = node.label_of(name);
+        snap.call.text = format!("asking {shown}...").into();
+        snap.call.calling_out = true;
+        snap.call.screen = true;
+        snap.call.remote_note = snap.call.text.clone();
     } else if let Some(name) = state.calls.outgoing() {
         let shown = node.label_of(name);
         snap.call.text = format!("calling {shown}...").into();
@@ -521,6 +541,11 @@ pub fn build(state: &mut State) -> Snapshot {
         }
         snap.ask.ring_video = incoming.video;
         snap.ask.ring_seconds = incoming.deadline.saturating_duration_since(std::time::Instant::now()).as_secs() as i32;
+    }
+    if let Some((text, detail)) = state.calls.screen_prompt() {
+        snap.ask.screen_shown = true;
+        snap.ask.screen_text = text.into();
+        snap.ask.screen_detail = detail.into();
     }
     if let Some(preview) = state.calls.preview() {
         snap.preview_shown = true;
@@ -835,6 +860,7 @@ pub fn build(state: &mut State) -> Snapshot {
         }
         snap.call.call_why = state.calls.why_not_call(&node, row, false).unwrap_or_default().into();
         snap.call.video_why = state.calls.why_not_call(&node, row, true).unwrap_or_default().into();
+        snap.call.screen_why = state.calls.why_not_screen(&node, row).unwrap_or_default().into();
     }
     if let Some(Entry::Device(device)) = state.selected_entry() {
         snap.call.call_why = state.calls.why_not_call_device(&node, device, false).unwrap_or_default().into();

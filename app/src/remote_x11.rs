@@ -54,7 +54,6 @@ struct Seen {
 pub struct X11Injector {
     conn: RustConnection,
     root: Window,
-    area: (i16, i16, u16, u16),
     first: Keycode,
     per: usize,
     /// Each keycode's keysyms from `first`, `per` each.
@@ -83,12 +82,10 @@ impl X11Injector {
         let (conn, screen) = x11rb::connect(display).context("connecting to the X11 display")?;
         let root = conn.setup().roots[screen].root;
         conn.xtest_get_version(2, 2)?.reply().map_err(|_| anyhow!("the X11 display hasn't the XTEST extension"))?;
-        let area = crate::screen::x11::shared_area(&conn, screen);
         let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
         let mut injector = X11Injector {
             conn,
             root,
-            area,
             first,
             per: 0,
             map: Vec::new(),
@@ -273,9 +270,14 @@ impl Injector for X11Injector {
     }
 
     fn pointer(&mut self, x: f64, y: f64) -> Result<()> {
-        let (left, top, width, height) = self.area;
-        let x = left as f64 + (x * (width.max(1) - 1) as f64).round();
-        let y = top as f64 + (y * (height.max(1) - 1) as f64).round();
+        let (x, y) = if crate::screens::capture_rect().width > 1 {
+            crate::screens::pointer(x, y)
+        } else {
+            let (left, top, width, height) = crate::screen::x11::shared_area(&self.conn, self.screen);
+            let x = left as i32 + (x.clamp(0.0, 1.0) * (width.max(1) - 1) as f64).round() as i32;
+            let y = top as i32 + (y.clamp(0.0, 1.0) * (height.max(1) - 1) as f64).round() as i32;
+            (x, y)
+        };
         self.conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, x11rb::CURRENT_TIME, self.root, x as i16, y as i16, 0)?;
         self.conn.flush()?;
         Ok(())

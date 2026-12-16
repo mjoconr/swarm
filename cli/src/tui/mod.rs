@@ -930,6 +930,13 @@ impl App {
 
     /// Call and Video call for `row`, each only while they can be rung
     /// (the window greys them; see `Calls::why_not_call`).
+    /// View screen, Share screen and Help their computer, while a screen
+    /// can be started. Left/Right and Enter choose them (F2, F3, F4).
+    fn screen_buttons(&self) -> Vec<Button> {
+        let f = KeyCode::F;
+        vec![Button { label: "View screen", key: f(2) }, Button { label: "Share screen", key: f(3) }, Button { label: "Help their computer", key: f(4) }]
+    }
+
     fn call_buttons(&self, row: &PeerRow) -> Vec<Button> {
         let mut out = Vec::new();
         if self.calls.why_not_call(&self.node, row, false).is_none() {
@@ -973,7 +980,10 @@ impl App {
         let peers = self.mode == MainMode::Peers;
         let call = |out: &mut Vec<Button>| {
             if let Some(call) = self.calls.active() {
-                out.extend([b("Microphone", c('m')), b("Camera", c('w'))]);
+                out.extend([b(if call.quiet() { "Add sound" } else { "Microphone" }, c('m')), b("Camera", c('w'))]);
+                if call.control.their_screens().is_some_and(|(count, _)| count > 1) {
+                    out.extend([b("Previous screen", KeyCode::Char('[')), b("Next screen", KeyCode::Char(']'))]);
+                }
                 if call.video.is_some() {
                     out.push(b("Share screen", c('e')));
                 }
@@ -986,7 +996,10 @@ impl App {
                 if call.video.is_some() {
                     out.push(b("Full screen", c('v')));
                 }
-                out.push(b("End call", c('h')));
+                out.push(b(if call.screen_side().is_some() { "End" } else { "End call" }, c('h')));
+                true
+            } else if self.calls.screen_waiting().is_some() {
+                out.push(b("Stop asking", c('h')));
                 true
             } else if self.calls.outgoing().is_some() {
                 out.push(b("End call", c('h')));
@@ -1039,17 +1052,19 @@ impl App {
             }
             Some(SidebarEntry::Peer(row)) if peers => {
                 out.extend([b("Chat", KeyCode::Enter), b("Send a file", c('f'))]);
-                if !call(&mut out) {
-                    out.extend(self.call_buttons(row));
-                }
-                out.extend([b("Edit", c('u')), b("Set address", c('i')), b("Answer their calls", c('o')), b(control_button(row.auto_control), c('a')), b("Their files", c('r')), b(if row.asked { "Cancel request" } else { "Delete" }, c('d'))]);
+        if !call(&mut out) {
+            out.extend(self.call_buttons(row));
+            out.extend(self.screen_buttons());
+        }
+        out.extend([b("Edit", c('u')), b("Set address", c('i')), b("Answer their calls", c('o')), b(control_button(row.auto_control), c('a')), b("Their files", c('r')), b(if row.asked { "Cancel request" } else { "Delete" }, c('d'))]);
             }
             Some(SidebarEntry::Peer(_)) if self.peer_tab == PeerTab::Posts => out.extend([b("Chat", KeyCode::Tab), b("Refresh", c('r'))]),
             Some(SidebarEntry::Peer(row)) => {
-                if !call(&mut out) {
-                    out.extend(self.call_buttons(row));
-                }
-                out.extend([b("Send a file", c('f')), b("Messages deleted after…", c('d')), b("Start a group", c('g')), b("Posts", KeyCode::Tab), b(if self.maximised { "Restore" } else { "Maximise" }, c('x'))]);
+            if !call(&mut out) {
+                out.extend(self.call_buttons(row));
+                out.extend(self.screen_buttons());
+            }
+            out.extend([b("Send a file", c('f')), b("Messages deleted after…", c('d')), b("Start a group", c('g')), b("Posts", KeyCode::Tab), b(if self.maximised { "Restore" } else { "Maximise" }, c('x'))]);
             }
             Some(SidebarEntry::Channel(_)) if peers => out.extend([b("Chat", KeyCode::Enter), b("Add people", c('g')), b("Leave", c('l'))]),
             Some(SidebarEntry::Channel(_)) => {
@@ -1391,9 +1406,9 @@ impl App {
 /// The button that turns control without asking on or off.
 fn control_button(on: bool) -> &'static str {
     if on {
-        "Ask before control"
+        "Ask before they use it"
     } else {
-        "Control unasked"
+        "Let them use my screen"
     }
 }
 
