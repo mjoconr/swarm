@@ -10,6 +10,14 @@
 //! Installing is quiet. A newer build is downloaded and kept aside, then
 //! put in place the next time Swarm starts or quits, and Swarm is opened
 //! again. Nothing asks for a click. Settings can turn the whole thing off.
+//!
+//! A Mac zip's Unix modes are put back, and everything in `Contents/MacOS`
+//! is made executable before it can replace the installed app. A stage
+//! that still isn't executable, or that fails `codesign --verify`, is
+//! left unused. Releases 4.0.5–4.0.8 unpack without the mode and would
+//! replace a working app with one Finder will not open, so the zip is
+//! published under a name those releases do not look for. The disk image
+//! is how they move forward. See `docs/RELEASING.md`.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -88,8 +96,13 @@ impl Payload {
 
     pub fn asset(self, arch: &str) -> &'static str {
         match self {
-            Payload::MacZip if arch == "aarch64" => "Swarm-aarch64-apple-darwin.zip",
-            Payload::MacZip => "Swarm-x86_64-apple-darwin.zip",
+            // Not `Swarm-<arch>-apple-darwin.zip`. Releases 4.0.5–4.0.8
+            // look for that name, unpack it as ordinary files (mode 0644)
+            // and then replace the installed app. Finder will not open
+            // the result. They never see this name, so they keep running.
+            // Do not publish the old name again.
+            Payload::MacZip if arch == "aarch64" => "Swarm-aarch64-apple-darwin.app.zip",
+            Payload::MacZip => "Swarm-x86_64-apple-darwin.app.zip",
             Payload::WindowsSetup => "Swarm-x86_64-windows-setup.exe",
             Payload::Linux => "swarm",
             Payload::LinuxHeadless => "swarm-headless",
@@ -383,8 +396,9 @@ fn write_pending(pending: &Pending) -> Result<(), String> {
 }
 
 /// Unzips `bytes` into `dest`. Store and deflate only. A name that would
-/// leave `dest` is refused, and nothing in the archive is followed as a
-/// link: each entry is written as an ordinary file.
+/// leave `dest` is refused. A Unix-made zip's mode is restored, without
+/// setuid, setgid or the sticky bit. A symlink is recreated when its
+/// target stays inside `dest`, and nothing is written through a link.
 pub fn unzip(bytes: &[u8], dest: &Path) -> Result<(), String> {
     let eocd = find_eocd(bytes)?;
     let count = u16_at(bytes, eocd + 10) as usize;
@@ -397,15 +411,18 @@ pub fn unzip(bytes: &[u8], dest: &Path) -> Result<(), String> {
         if cd.get(at..at + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
             return Err("the zip's directory is damaged".into());
         }
+        let made_by = u16_at(cd, at + 4);
         let method = u16_at(cd, at + 10);
         let comp_size = u32_at(cd, at + 20) as usize;
         let name_len = u16_at(cd, at + 28) as usize;
         let extra_len = u16_at(cd, at + 30) as usize;
         let comment_len = u16_at(cd, at + 32) as usize;
+        let external = u32_at(cd, at + 38);
         let local_at = u32_at(cd, at + 42) as usize;
         let name_bytes = cd.get(at + 46..at + 46 + name_len).ok_or_else(|| "a zip name is outside the file".to_string())?;
         let name = std::str::from_utf8(name_bytes).map_err(|_| "a zip name isn't text".to_string())?;
         at += 46 + name_len + extra_len + comment_len;
+        let mode = archived_mode(made_by, external);
         let local = bytes.get(local_at..).ok_or_else(|| "a zip entry is outside the file".to_string())?;
         if local.get(..4) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
             return Err("a zip entry is damaged".into());
@@ -416,26 +433,156 @@ pub fn unzip(bytes: &[u8], dest: &Path) -> Result<(), String> {
             if name == "/" {
                 continue;
             }
-            let Some(out) = safe_join(dest, name.trim_end_matches('/')) else {
-                return Err("the zip contains a path that leaves its folder".into());
-            };
+            let out = contained(dest, name.trim_end_matches('/'))?;
             std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            apply_archived_mode(&out, mode, true)?;
             continue;
         }
-        let Some(out) = safe_join(dest, name) else {
-            return Err("the zip contains a path that leaves its folder".into());
-        };
+        let out = contained(dest, name)?;
         let plain = match method {
             0 => compressed.to_vec(),
             8 => inflate(compressed)?,
             other => return Err(format!("a zip entry uses a compression this program doesn't read ({other})")),
         };
+        if mode.is_some_and(is_symlink_mode) {
+            let target = std::str::from_utf8(&plain).map_err(|_| "a zip link isn't text".to_string())?;
+            write_symlink(dest, &out, target)?;
+            continue;
+        }
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        replace_symlink(&out)?;
         std::fs::write(&out, plain).map_err(|e| e.to_string())?;
+        apply_archived_mode(&out, mode, false)?;
     }
     Ok(())
+}
+
+/// The high half of the external attributes, when the zip was made on
+/// Unix (3) or macOS (19). `ditto` records the mode there. Zero means
+/// the archive didn't record one.
+fn archived_mode(made_by: u16, external: u32) -> Option<u32> {
+    match made_by >> 8 {
+        3 | 19 => {
+            let mode = external >> 16;
+            (mode != 0).then_some(mode)
+        }
+        _ => None,
+    }
+}
+
+fn is_symlink_mode(mode: u32) -> bool {
+    mode & 0o170000 == 0o120000
+}
+
+fn contained(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let Some(out) = safe_join(root, name) else {
+        return Err("the zip contains a path that leaves its folder".into());
+    };
+    if path_writes_through_link(root, &out) {
+        return Err("the zip writes through a link".into());
+    }
+    Ok(out)
+}
+
+/// An ancestor of `path` inside `root` is a symlink. Writing there would
+/// follow the link and could land outside `root`.
+fn path_writes_through_link(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else { return true };
+    let mut cur = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        cur.push(part);
+        if std::fs::symlink_metadata(&cur).map(|meta| meta.file_type().is_symlink()).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+fn replace_symlink(path: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink()).unwrap_or(false) {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `directory` keeps the owner able to write, so later entries can land.
+fn apply_archived_mode(path: &Path, mode: Option<u32>, directory: bool) -> Result<(), String> {
+    let Some(mode) = mode else { return Ok(()) };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = mode & 0o777;
+        if directory {
+            perm |= 0o700;
+        }
+        let mut perms = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?.permissions();
+        perms.set_mode(perm);
+        std::fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode, directory);
+    }
+    Ok(())
+}
+
+fn write_symlink(root: &Path, path: &Path, target: &str) -> Result<(), String> {
+    if target.is_empty() {
+        return Err("a zip link is empty".into());
+    }
+    if !symlink_stays_inside(root, path, target) {
+        return Err("the zip contains a link that leaves its folder".into());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    replace_symlink(path)?;
+    if path.is_dir() {
+        std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+    } else if path.exists() {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, path).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        Err("this system can't recreate a link from the zip".into())
+    }
+}
+
+/// `target` resolved from `link`'s directory stays inside `root`.
+fn symlink_stays_inside(root: &Path, link: &Path, target: &str) -> bool {
+    if target.contains('\0') {
+        return false;
+    }
+    let target_path = Path::new(target);
+    if target_path.is_absolute() {
+        return false;
+    }
+    let Some(parent) = link.parent() else { return false };
+    let mut out = parent.to_path_buf();
+    for part in target_path.components() {
+        match part {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    out.starts_with(root)
 }
 
 fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -500,6 +647,68 @@ pub fn app_bundle(exe: &Path) -> Option<PathBuf> {
     Some(app.to_path_buf())
 }
 
+/// Every ordinary file in `Contents/MacOS` has to be executable. The zip
+/// records the bit, and this still sets it: a 0644 `swarm` is the failure
+/// where Finder says the app can't be opened. `chmod` does not change the
+/// code signature.
+fn ensure_macos_executables(app: &Path) -> Result<(), String> {
+    let macos = app.join("Contents").join("MacOS");
+    let main = macos.join("swarm");
+    let main_meta = std::fs::symlink_metadata(&main).map_err(|_| "the zip has no Swarm.app".to_string())?;
+    if !main_meta.is_file() && !main_meta.file_type().is_symlink() {
+        return Err("the zip has no Swarm.app".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let entries = std::fs::read_dir(&macos).map_err(|e| e.to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !meta.is_file() {
+                continue;
+            }
+            let mode = meta.permissions().mode();
+            if mode & 0o111 != 0o111 {
+                let mut perms = meta.permissions();
+                perms.set_mode(mode | 0o755);
+                std::fs::set_permissions(&path, perms).map_err(|e| format!("couldn't mark {} executable: {e}", path.display()))?;
+            }
+        }
+        let followed = std::fs::metadata(&main).map_err(|e| e.to_string())?;
+        if followed.permissions().mode() & 0o111 == 0 {
+            let mut perms = followed.permissions();
+            perms.set_mode(followed.permissions().mode() | 0o755);
+            std::fs::set_permissions(&main, perms).map_err(|e| format!("couldn't mark {} executable: {e}", main.display()))?;
+        }
+        let mode = std::fs::metadata(&main).map_err(|e| e.to_string())?.permissions().mode();
+        if mode & 0o111 == 0 {
+            return Err("Contents/MacOS/swarm is not executable".into());
+        }
+    }
+    Ok(())
+}
+
+/// Fit to replace the installed app: the main binary is executable, and
+/// on a Mac `codesign --verify` accepts the bundle. Failure leaves the
+/// installed app where it is.
+fn verify_staged_app(app: &Path) -> Result<(), String> {
+    ensure_macos_executables(app)?;
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(app)
+            .status()
+            .map_err(|e| format!("couldn't check the signature: {e}"))?;
+        if !status.success() {
+            return Err("the staged app failed its signature check".into());
+        }
+    }
+    Ok(())
+}
+
 /// Checks, and if there's a newer signed-or-hashed release, keeps it
 /// aside. `Ok(None)` is current, or GitHub couldn't be reached. `Ok(Some)`
 /// is a line to show. A download that doesn't check is `Err`.
@@ -531,14 +740,19 @@ pub fn stage(get: &impl Get) -> Result<Option<String>, String> {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let (kind, payload) = match this_payload() {
                 Some(Payload::MacZip) => {
-                    unzip(&bytes, &dir)?;
+                    if let Err(why) = unzip(&bytes, &dir) {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(why);
+                    }
                     let app = dir.join("Swarm.app");
-                    if !app.join("Contents/MacOS/swarm").is_file() {
-                        return Err("the zip has no Swarm.app".into());
+                    if let Err(why) = verify_staged_app(&app) {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(why);
                     }
                     ("mac", app)
                 }
                 Some(Payload::WindowsSetup) => {
+                    // A Windows program has no Unix execute bit. The installer is started by path.
                     let setup = dir.join("Swarm-x86_64-windows-setup.exe");
                     std::fs::write(&setup, &bytes).map_err(|e| e.to_string())?;
                     ("windows", setup)
@@ -547,10 +761,16 @@ pub fn stage(get: &impl Get) -> Result<Option<String>, String> {
                     let name = this_payload().unwrap().asset(arch);
                     let bin = dir.join(name);
                     std::fs::write(&bin, &bytes).map_err(|e| e.to_string())?;
+                    // Written as an ordinary file, so the mode is set here.
+                    // The install helper also runs `chmod 755`, which is why
+                    // a Linux install of 4.0.5–4.0.8 still updates.
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+                        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("couldn't mark the update executable: {e}"))?;
+                        if std::fs::metadata(&bin).map(|meta| meta.permissions().mode() & 0o111 == 0).unwrap_or(true) {
+                            return Err("the staged program is not executable".into());
+                        }
                     }
                     ("linux", bin)
                 }
@@ -582,6 +802,13 @@ pub fn install_staged_and_relaunch() {
     let Ok(exe) = std::env::current_exe() else { return };
     if !installable(&exe) {
         return;
+    }
+    if pending.kind == "mac" {
+        if let Err(why) = verify_staged_app(&pending.payload) {
+            eprintln!("update: not installing: {why}");
+            let _ = std::fs::remove_file(pending_path());
+            return;
+        }
     }
     if spawn_helper(&pending, &exe, std::process::id()).is_ok() {
         std::process::exit(0);
@@ -619,8 +846,12 @@ pub fn helper_script(pending: &Pending, exe: &Path, pid: u32, marker: &Path) -> 
     match pending.kind {
         "mac" => {
             let bundle = app_bundle(exe).ok_or_else(|| "this isn't a Swarm.app, so it can't replace itself".to_string())?;
+            // Check the stage before moving the installed app aside. A
+            // missing execute bit or a bad signature reopens the app that
+            // is already there and drops the marker, so the next launch
+            // is not an install loop. chmod does not touch the signature.
             Ok(format!(
-                "#!/bin/sh\nset -eu\npid={pid}\nstaged={}\nbundle={}\nmarker={}\nwhile kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\nold=\"$bundle.previous\"\nrm -rf \"$old\"\nif [ -d \"$bundle\" ]; then mv \"$bundle\" \"$old\"; fi\nif /usr/bin/ditto \"$staged\" \"$bundle\" && /usr/bin/codesign --verify --deep --strict \"$bundle\"; then\n  rm -rf \"$old\"\n  rm -f \"$marker\"\n  /usr/bin/open \"$bundle\"\nelse\n  rm -rf \"$bundle\"\n  if [ -d \"$old\" ]; then mv \"$old\" \"$bundle\"; fi\n  /usr/bin/open \"$bundle\" || true\nfi\n",
+                "#!/bin/sh\nset -eu\npid={pid}\nstaged={}\nbundle={}\nmarker={}\nwhile kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\nrefuse() {{ rm -f \"$marker\"; /usr/bin/open \"$bundle\" || true; exit 1; }}\nif [ ! -x \"$staged/Contents/MacOS/swarm\" ]; then refuse; fi\nchmod +x \"$staged/Contents/MacOS/\"* || refuse\n/usr/bin/codesign --verify --deep --strict \"$staged\" || refuse\nold=\"$bundle.previous\"\nrm -rf \"$old\"\nif [ -d \"$bundle\" ]; then mv \"$bundle\" \"$old\"; fi\nif /usr/bin/ditto \"$staged\" \"$bundle\" && /usr/bin/codesign --verify --deep --strict \"$bundle\" && [ -x \"$bundle/Contents/MacOS/swarm\" ]; then\n  rm -rf \"$old\"\n  rm -f \"$marker\"\n  /usr/bin/open \"$bundle\"\nelse\n  rm -rf \"$bundle\"\n  if [ -d \"$old\" ]; then mv \"$old\" \"$bundle\"; fi\n  refuse\nfi\n",
                 shell(&pending.payload),
                 shell(&bundle),
                 shell(marker),
@@ -709,25 +940,25 @@ mod tests {
     #[test]
     fn only_a_newer_stable_release_of_this_fork_is_offered() {
         let sums = "https://github.com/mjoconr/swarm/releases/download/v4.0.5/SHA256SUMS";
-        let zip = "https://github.com/mjoconr/swarm/releases/download/v4.0.5/Swarm-aarch64-apple-darwin.zip";
-        let body = release_json("v4.0.5", false, false, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.zip", zip)]);
+        let zip = "https://github.com/mjoconr/swarm/releases/download/v4.0.5/Swarm-aarch64-apple-darwin.app.zip";
+        let body = release_json("v4.0.5", false, false, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.app.zip", zip)]);
         let get = MapGet(HashMap::from([(LATEST.to_string(), Ok(body))]));
         match check(&get, "4.0.4", Some(Payload::MacZip), "aarch64") {
             Check::Offer(offer) => {
                 assert_eq!(offer.version, "4.0.5");
-                assert_eq!(offer.asset, "Swarm-aarch64-apple-darwin.zip");
+                assert_eq!(offer.asset, "Swarm-aarch64-apple-darwin.app.zip");
             }
             other => panic!("expected an offer, got {other:?}"),
         }
         assert!(matches!(check(&get, "4.0.5", Some(Payload::MacZip), "aarch64"), Check::Current));
         assert!(matches!(check(&get, "4.0.6", Some(Payload::MacZip), "aarch64"), Check::Current));
-        let pre = release_json("v9.0.0", false, true, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.zip", zip)]);
+        let pre = release_json("v9.0.0", false, true, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.app.zip", zip)]);
         let get = MapGet(HashMap::from([(LATEST.to_string(), Ok(pre))]));
         assert!(matches!(check(&get, "4.0.4", Some(Payload::MacZip), "aarch64"), Check::Current), "a pre-release is ignored");
-        let draft = release_json("v9.0.0", true, false, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.zip", zip)]);
+        let draft = release_json("v9.0.0", true, false, &[("SHA256SUMS", sums), ("Swarm-aarch64-apple-darwin.app.zip", zip)]);
         let get = MapGet(HashMap::from([(LATEST.to_string(), Ok(draft))]));
         assert!(matches!(check(&get, "4.0.4", Some(Payload::MacZip), "aarch64"), Check::Current));
-        let elsewhere = release_json("v9.0.0", false, false, &[("SHA256SUMS", "https://evil.example/SHA256SUMS"), ("Swarm-aarch64-apple-darwin.zip", zip)]);
+        let elsewhere = release_json("v9.0.0", false, false, &[("SHA256SUMS", "https://evil.example/SHA256SUMS"), ("Swarm-aarch64-apple-darwin.app.zip", zip)]);
         let get = MapGet(HashMap::from([(LATEST.to_string(), Ok(elsewhere))]));
         assert!(matches!(check(&get, "4.0.4", Some(Payload::MacZip), "aarch64"), Check::Unreachable(_)));
         let get = MapGet(HashMap::from([(LATEST.to_string(), Err("GitHub couldn't be reached".into()))]));
@@ -778,11 +1009,52 @@ mod tests {
         assert!(err.contains("doesn't match"), "{err}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_keeps_the_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("swarm-unzip-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = zip_stored(&[
+            ("plain", b"data", false, 0),
+            ("Swarm.app/Contents/MacOS/", b"", false, 0o040755),
+            ("Swarm.app/Contents/MacOS/swarm", b"bin", false, 0o100755),
+            ("Swarm.app/Contents/MacOS/helper", b"extra", false, 0o100644),
+            ("Swarm.app/Contents/MacOS/setuid", b"no", false, 0o104755),
+            ("Swarm.app/Contents/Resources/link", b"../MacOS/swarm", false, 0o120755),
+        ]);
+        unzip(&bytes, &dir).unwrap();
+        let mode = |name: &str| std::fs::metadata(dir.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode("plain") & 0o111, 0, "a zip with no Unix mode must not become executable");
+        assert_eq!(mode("Swarm.app/Contents/MacOS/swarm") & 0o777, 0o755);
+        assert_eq!(mode("Swarm.app/Contents/MacOS/helper") & 0o777, 0o644);
+        assert_eq!(mode("Swarm.app/Contents/MacOS/setuid") & 0o7777, 0o755, "setuid from a download is not kept");
+        let link = dir.join("Swarm.app/Contents/Resources/link");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), PathBuf::from("../MacOS/swarm"));
+        ensure_macos_executables(&dir.join("Swarm.app")).unwrap();
+        assert_eq!(mode("Swarm.app/Contents/MacOS/helper") & 0o777, 0o755, "Contents/MacOS is made executable");
+        assert_eq!(mode("Swarm.app/Contents/MacOS/swarm") & 0o777, 0o755);
+        let elsewhere = zip_stored(&[("escape", b"../swarm-unzip-escaped", false, 0o120777)]);
+        let err = unzip(&elsewhere, &dir).unwrap_err();
+        assert!(err.contains("leaves its folder"), "{err}");
+        assert!(!dir.join("escape").exists());
+        assert!(!std::env::temp_dir().join("swarm-unzip-escaped").exists());
+        let through = zip_stored(&[("Swarm.app/link", b"Contents", false, 0o120777), ("Swarm.app/link/pwned", b"no", false, 0o100644)]);
+        let err = unzip(&through, &dir).unwrap_err();
+        assert!(err.contains("writes through a link"), "{err}");
+        assert!(!dir.join("Swarm.app/Contents/pwned").exists());
+        let empty = dir.join("empty.app");
+        std::fs::create_dir_all(empty.join("Contents/MacOS")).unwrap();
+        assert!(ensure_macos_executables(&empty).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_zip_cannot_write_outside_its_folder() {
         let dir = std::env::temp_dir().join(format!("swarm-unzip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let bytes = zip_stored(&[("Swarm.app/Contents/MacOS/swarm", b"bin", false), ("../outside", b"nope", false)]);
+        let bytes = zip_stored(&[("Swarm.app/Contents/MacOS/swarm", b"bin", false, 0), ("../outside", b"nope", false, 0)]);
         let err = unzip(&bytes, &dir).unwrap_err();
         assert!(err.contains("leaves its folder"), "{err}");
         assert!(!dir.join("outside").exists());
@@ -790,21 +1062,25 @@ mod tests {
         use std::io::Write;
         encoder.write_all(b"hello app").unwrap();
         let compressed = encoder.finish().unwrap();
-        let bytes = zip_stored(&[("Swarm.app/Contents/MacOS/swarm", compressed.as_slice(), true)]);
+        let bytes = zip_stored(&[("Swarm.app/Contents/MacOS/swarm", compressed.as_slice(), true, 0)]);
         unzip(&bytes, &dir).unwrap();
         assert_eq!(std::fs::read(dir.join("Swarm.app/Contents/MacOS/swarm")).unwrap(), b"hello app");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A zip of stored or deflated files, including a name this program
-    /// must refuse. Enough of the format for the unpacker, not a general one.
-    fn zip_stored(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    /// must refuse. `mode` is a Unix `st_mode` (0 leaves the external
+    /// attributes unset, as a non-Unix zip does). Enough of the format
+    /// for the unpacker, not a general one.
+    fn zip_stored(files: &[(&str, &[u8], bool, u32)]) -> Vec<u8> {
         let mut local = Vec::new();
         let mut central = Vec::new();
-        for (name, data, deflate) in files {
+        for (name, data, deflate, mode) in files {
             let offset = local.len() as u32;
             let method: u16 = if *deflate { 8 } else { 0 };
             let name_bytes = name.as_bytes();
+            let made_by: u16 = if *mode == 0 { 20 } else { (3 << 8) | 21 };
+            let external = *mode << 16;
             local.extend_from_slice(&0x04034b50u32.to_le_bytes());
             local.extend_from_slice(&20u16.to_le_bytes());
             local.extend_from_slice(&0u16.to_le_bytes());
@@ -818,7 +1094,7 @@ mod tests {
             local.extend_from_slice(name_bytes);
             local.extend_from_slice(data);
             central.extend_from_slice(&0x02014b50u32.to_le_bytes());
-            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&made_by.to_le_bytes());
             central.extend_from_slice(&20u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&method.to_le_bytes());
@@ -831,7 +1107,7 @@ mod tests {
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&external.to_le_bytes());
             central.extend_from_slice(&offset.to_le_bytes());
             central.extend_from_slice(name_bytes);
         }
@@ -868,13 +1144,17 @@ mod tests {
         let exe = Path::new("/Applications/Swarm.app/Contents/MacOS/swarm");
         let script = helper_script(&pending, exe, 42, Path::new("/var/lib/swarm/updates/pending")).unwrap();
         assert!(script.contains("while kill -0"));
+        assert!(script.contains("[ ! -x \"$staged/Contents/MacOS/swarm\" ]"));
+        assert!(script.contains("chmod +x \"$staged/Contents/MacOS/\"*"));
         assert!(script.contains("/usr/bin/ditto"));
-        assert!(script.contains("codesign --verify --deep --strict"));
+        assert!(script.contains("codesign --verify --deep --strict \"$staged\""));
+        assert!(script.contains("[ -x \"$bundle/Contents/MacOS/swarm\" ]"));
         assert!(script.contains("/Applications/Swarm.app"));
         let linux = Pending { version: "4.0.5".into(), kind: "linux", payload: PathBuf::from("/tmp/swarm.new") };
         let script = helper_script(&linux, Path::new("/usr/local/bin/swarm-headless"), 7, Path::new("/tmp/pending")).unwrap();
         assert!(script.contains("swarm-headless"));
         assert!(script.contains("cp "));
+        assert!(script.contains("chmod 755"));
         let windows = Pending { version: "4.0.5".into(), kind: "windows", payload: PathBuf::from(r"C:\Users\a\setup.exe") };
         let script = helper_script(&windows, Path::new(r"C:\Program Files\Swarm\swarm.exe"), 9, Path::new(r"C:\pending")).unwrap();
         assert!(script.contains("/VERYSILENT"));
@@ -882,7 +1162,9 @@ mod tests {
         assert!(!script.contains("/CURRENTUSER"), "Program Files keeps the admin install");
         let script = helper_script(&windows, Path::new(r"C:\Users\a\AppData\Local\Programs\Swarm\swarm.exe"), 9, Path::new(r"C:\pending")).unwrap();
         assert!(script.contains("/CURRENTUSER"));
-        assert_eq!(Payload::for_target("macos", "aarch64", false).unwrap().asset("aarch64"), "Swarm-aarch64-apple-darwin.zip");
+        assert_eq!(Payload::for_target("macos", "aarch64", false).unwrap().asset("aarch64"), "Swarm-aarch64-apple-darwin.app.zip");
+        assert_eq!(Payload::for_target("macos", "x86_64", false).unwrap().asset("x86_64"), "Swarm-x86_64-apple-darwin.app.zip");
+        assert_ne!(Payload::MacZip.asset("x86_64"), "Swarm-x86_64-apple-darwin.zip");
         assert_eq!(Payload::for_target("linux", "x86_64", true).unwrap().asset("x86_64"), "swarm-headless");
         assert!(Payload::for_target("linux", "aarch64", false).is_none());
         assert!(newer("4.0.4", "v4.0.5"));

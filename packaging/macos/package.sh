@@ -478,6 +478,16 @@ assert_distribution_zip() {
   if [[ ! -d "$extract/Swarm.app" ]]; then
     fail "Release zip is missing Swarm.app"
   fi
+  # ditto keeps the mode. A 0644 Contents/MacOS/swarm is an app Finder will not open.
+  if [[ ! -x "$extract/Swarm.app/Contents/MacOS/swarm" ]]; then
+    fail "Release zip lost the executable bit on Contents/MacOS/swarm"
+  fi
+  local bin
+  for bin in "$extract/Swarm.app/Contents/MacOS/"*; do
+    if [[ -f "$bin" && ! -x "$bin" ]]; then
+      fail "Release zip lost the executable bit on $(basename "$bin")"
+    fi
+  done
   if [[ "$signing" -eq 1 ]]; then
     assert_developer_id_signature "$extract/Swarm.app"
     if ! /usr/bin/xcrun stapler validate "$extract/Swarm.app"; then
@@ -489,7 +499,10 @@ assert_distribution_zip() {
 }
 
 mkdir -p "$root/dist"
-zip_path=$root/dist/Swarm-${arch}-apple-darwin.zip
+# `.app.zip`, not `.zip`. Releases 4.0.5–4.0.8 install the old name and
+# drop the executable bit, then replace Swarm.app with a copy Finder will
+# not open. See docs/RELEASING.md.
+zip_path=$root/dist/Swarm-${arch}-apple-darwin.app.zip
 dmg_path=$root/dist/Swarm-${arch}-apple-darwin.dmg
 rm -f "$zip_path" "$dmg_path"
 
@@ -501,6 +514,9 @@ if [[ "$signing" -eq 1 ]]; then
   sign_app
 fi
 
+# ditto stores each file's mode. Put the executable bit back in case
+# codesign replaced the binary. The extract check fails if the zip drops it.
+chmod +x "$app/Contents/MacOS/"*
 /usr/bin/ditto -c -k --keepParent "$app" "$zip_path"
 extract=$(mktemp -d "${TMPDIR:-/tmp}/swarm-zip.XXXXXX")
 scratch+=("$extract")

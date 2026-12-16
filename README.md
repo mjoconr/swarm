@@ -62,7 +62,9 @@ code, never built programs.
   puts that same file in Program Files and adds a Start Menu shortcut.
 - **macOS** – open `Swarm-x86_64-apple-darwin.dmg` or
   `Swarm-aarch64-apple-darwin.dmg` and drag Swarm to Applications. The
-  zipped app is published as well.
+  zipped app is `Swarm-<arch>-apple-darwin.app.zip`. A Mac still running
+  4.0.5, 4.0.6, 4.0.7 or 4.0.8 will not install a newer release by
+  itself; use the disk image once. After that, updates install themselves.
 - **Android** – Swarm isn't in Google Play. Open `swarm.apk` on the phone
   and allow installing from that app (usually your browser or file
   manager) when Android asks.

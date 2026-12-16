@@ -14,13 +14,48 @@ signing secrets below are set if the disk images should be notarized.
 | `swarm`, `swarm-headless` | Linux x86-64 binaries |
 | `swarm.exe` | Windows binary. Statically linked, so it needs no DLLs |
 | `Swarm-x86_64-windows-setup.exe` | Unsigned Inno Setup installer. Installs `swarm.exe` to Program Files, adds a Start Menu shortcut and an uninstaller |
-| `Swarm-x86_64-apple-darwin.zip`, `Swarm-aarch64-apple-darwin.zip` | `Swarm.app` for that Mac architecture |
+| `Swarm-x86_64-apple-darwin.app.zip`, `Swarm-aarch64-apple-darwin.app.zip` | `Swarm.app` for that Mac architecture. The in-app updater installs this |
 | `Swarm-x86_64-apple-darwin.dmg`, `Swarm-aarch64-apple-darwin.dmg` | Drag-install disk image: `Swarm.app` and a link to Applications |
 
 There is one disk image per architecture. Both Mac builds run on the
 Apple Silicon runner; the x86_64 app is cross-compiled there, and the
 artifact names are unchanged. The app inside the zip is signed with the
-same identity as the disk image when signing is configured.
+same identity as the disk image when signing is configured. `ditto` builds
+the zip, so each file keeps its mode. The package script checks that
+`Contents/MacOS/swarm` is still executable after a round trip through the zip.
+
+Do not also publish `Swarm-x86_64-apple-darwin.zip` or
+`Swarm-aarch64-apple-darwin.zip`. See below.
+
+## macOS updates from 4.0.5 through 4.0.8
+
+Those releases unpack an update by writing each zip entry as a normal
+file. `std::fs::write` uses mode 0644. The mode stored in the zip
+(`Contents/MacOS/swarm` is 0755; `zipinfo` shows `-rwxr-xr-x`) is never
+read. The staged copy and the copy swapped into `/Applications` are
+both 0644, and Finder reports that Swarm.app can't be opened. The
+signature still verifies. `chmod +x` on `Contents/MacOS/swarm` makes
+that broken copy open. Nothing those builds look at — the Unix mode,
+a symlink, an extra field — puts the execute bit back, and the install
+helper copies the staged tree with `ditto` and only then runs
+`codesign --verify`. A zip that still verifies is installed, executable
+bit or not.
+
+The zip is published as `Swarm-<arch>-apple-darwin.app.zip`. Releases
+4.0.5–4.0.8 look only for `Swarm-<arch>-apple-darwin.zip`. They find no
+update, they do not replace the installed app, and they keep running.
+Install the disk image by hand once. A Mac already running this release,
+or anything newer, installs the next one itself: the unpacker restores
+the mode, forces `Contents/MacOS` to be executable, and will not swap in
+a stage that fails that check or `codesign --verify`.
+
+There is no in-app updater before 4.0.5. Those installs already use the
+disk image.
+
+Linux is not affected. The payload is the `swarm` or `swarm-headless`
+binary, and the install helper runs `chmod 755` on it, including in
+4.0.5–4.0.8. Windows has no Unix execute bit; the installer is started
+by path. Both keep updating with no extra step.
 
 ## macOS signing secrets
 
