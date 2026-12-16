@@ -632,6 +632,8 @@ fn wire(ui: &App, tx: mpsc::UnboundedSender<Action>) {
     on!(on_forget_passphrase, | | Action::ForgetPassphrase);
     on!(on_set_unattended, |on| Action::SetUnattended(on));
     on!(on_open_privacy, |which| Action::OpenPrivacy(which));
+    on!(on_ask_privacy, |which| Action::AskPrivacy(which));
+    on!(on_dismiss_privacy, | | Action::DismissPrivacy);
     on!(on_recheck_privacy, | | Action::RecheckPrivacy);
     on!(on_first_run, |name, pass, again| Action::FirstRun(name.to_string(), pass.to_string(), again.to_string()));
     on!(on_restore_identity, |words, name, pass, again| Action::RestoreIdentity(words.to_string(), name.to_string(), pass.to_string(), again.to_string()));
@@ -1789,6 +1791,10 @@ mod tests {
         app.on_stop_control({ let stops = stops.clone(); move || stops.set(stops.get() + 1) });
         app.set_call(crate::CallShown { video_shown: true, sharing: true, control_asking: "Ann".into(), ..app.get_call() });
         redraw();
+        // The screen is already shared, so the question is the short one.
+        // Help their computer, with no screen up yet, uses the full
+        // sentence ("wants to see your whole screen and use your mouse
+        // and keyboard to help you").
         assert!(labelled(&ui, "Ann wants to use your mouse and keyboard.").is_some());
         click(ui.window(), middle(&labelled(&ui, "Allow").expect("Allow")));
         typed(ui.window(), "r");

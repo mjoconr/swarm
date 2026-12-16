@@ -1937,6 +1937,7 @@ impl Calls {
         let shown = shown_name(sidebar, &from);
         self.screen_ask = Some(ScreenPrompt { from: shown.clone(), name: from.clone(), kind, request, deadline: Instant::now() + call::RING_TIMEOUT, unattended, grant_control });
         if unattended || grant_control {
+            crate::privacy::prepare(grant_control || kind == swarm_core::screenask::ScreenKind::Help);
             let _ = node.answer_screen(&from, request, true);
             return Some(Note::info(match kind {
                 ScreenKind::Share => format!("{shown} is showing you their screen"),
@@ -1949,7 +1950,7 @@ impl Calls {
     /// Allows the screen question, or says no.
     pub fn answer_screen(&mut self, node: &NodeHandle, allow: bool) -> Option<Note> {
         let ask = self.screen_ask.as_ref()?;
-        let (name, request, from) = (ask.name.clone(), ask.request, ask.from.clone());
+        let (name, request, from, kind) = (ask.name.clone(), ask.request, ask.from.clone(), ask.kind);
         if let Err(e) = node.answer_screen(&name, request, allow) {
             self.screen_ask = None;
             return Some(Note::error(format!("couldn't answer {from}: {e:#}")));
@@ -1958,6 +1959,7 @@ impl Calls {
             self.screen_ask = None;
             return Some(Note::info(format!("said no to {from}")));
         }
+        crate::privacy::prepare(kind == swarm_core::screenask::ScreenKind::Help);
         Some(Note::info(format!("allowing {from}...")))
     }
 
@@ -2277,6 +2279,7 @@ impl Calls {
             active.control.refuse(key);
             return Some(Note::info(format!("refused {name} control of your screen")));
         }
+        crate::privacy::prepare(true);
         self.allow_control(node, sidebar, key, false)
     }
 
@@ -2593,6 +2596,9 @@ impl Calls {
             let shared = self.active.as_mut().and_then(|a| a.video.as_mut()).map(|video| if quiet { video.share_screen_without_prompt() } else { video.share_screen() });
             if let Some(Err(why)) = shared {
                 let name = self.active.as_ref().map(|a| a.peer_name.clone()).unwrap_or(shown);
+                if let Some(plain) = crate::privacy::told_to_them(&why) {
+                    self.send_control(CallSignal::Control(swarm_core::remote::Control::Refuse(plain.to_string())));
+                }
                 self.end_active();
                 return Note::error(format!("couldn't share your screen with {name}: {why}"));
             }

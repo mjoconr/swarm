@@ -1408,6 +1408,8 @@ export struct AccessShown {
     applies: bool,
     screen: bool,
     control: bool,
+    // 0 none, 1 Screen Recording, 2 Accessibility. A dialog with a button.
+    fix: int,
 }
 
 // Whatever's asking for an answer: a call ringing, a file offered, a
@@ -1829,6 +1831,8 @@ export global App {
     callback set-unattended(bool);
     // 0 Screen Recording, 1 Accessibility.
     callback open-privacy(int);
+    callback ask-privacy(int);
+    callback dismiss-privacy();
     callback recheck-privacy();
     callback first-run(string, string, string);
     callback restore-identity(string, string, string, string);
@@ -2423,15 +2427,17 @@ export component SettingsPage inherits VerticalLayout {
                     CheckBox { text: "installed automatically"; checked: App.settings.updates; toggled => { App.set-setting(Setting.updates, self.checked ? 1 : 0); } }
                 }
                 if App.access.applies: SettingRow {
-                    label: "Screen Recording"; help: "macOS asks this once. Without it, Swarm can't share the screen. Open Settings, turn Swarm on, then Check again. You may have to quit Swarm and open it once after turning it on.";
+                    label: "Screen Recording"; help: "Ask macOS puts Swarm in the Screen Recording list and shows the system question. Then turn Swarm on. Check again reads whether it's on. A later update keeps the tick. A copy installed by hand may need it again.";
                     Text { text: App.access.screen ? "allowed" : "not allowed yet"; vertical-alignment: center; color: App.access.screen ? Palette.foreground : Roles.status(NoteKind.warning); }
+                    Button { text: "Ask macOS"; clicked => { App.ask-privacy(0); root.done(); } }
                     Button { text: "Open Settings"; clicked => { App.open-privacy(0); root.done(); } }
                     Button { text: "Check again"; clicked => { App.recheck-privacy(); root.done(); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if App.access.applies: SettingRow {
-                    label: "Accessibility"; help: "macOS asks this once, so a trusted contact can use the mouse and keyboard. Open Settings, turn Swarm on, then Check again.";
+                    label: "Accessibility"; help: "Ask macOS puts Swarm in the Accessibility list and shows the system question, so a trusted contact can use the mouse and keyboard. Then turn Swarm on. Check again reads whether it's on. A later update keeps the tick. A copy installed by hand may need it again.";
                     Text { text: App.access.control ? "allowed" : "not allowed yet"; vertical-alignment: center; color: App.access.control ? Palette.foreground : Roles.status(NoteKind.warning); }
+                    Button { text: "Ask macOS"; clicked => { App.ask-privacy(1); root.done(); } }
                     Button { text: "Open Settings"; clicked => { App.open-privacy(1); root.done(); } }
                     Button { text: "Check again"; clicked => { App.recheck-privacy(); root.done(); } }
                     Rectangle { horizontal-stretch: 1; }
@@ -2645,6 +2651,21 @@ export component Asks inherits Rectangle {
             Button { text: "Reject"; primary: ring-choice == (App.ask.ring-video ? 2 : 1); clicked => { root.ring-act(2); } }
         }
         Text { text: "stops ringing in " + App.ask.ring-seconds + "s"; color: Dim.text; horizontal-alignment: center; }
+    }
+    if App.access.fix != 0 && !App.ask.ring-shown && !App.ask.screen-shown: Dialog {
+        title: App.access.fix == 1 ? "Screen Recording" : "Accessibility";
+        colour: Roles.status(NoteKind.warning);
+        Text {
+            text: App.access.fix == 1 ? "Swarm needs Screen Recording before it can share this screen. Ask macOS, then turn Swarm on in the list." : "Swarm needs Accessibility before someone can use your mouse and keyboard. Ask macOS, then turn Swarm on in the list.";
+            wrap: word-wrap; preferred-width: 360px;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button { text: "Ask macOS"; primary: true; clicked => { App.ask-privacy(App.access.fix == 1 ? 0 : 1); root.done(); } }
+            Button { text: "Open Settings"; clicked => { App.open-privacy(App.access.fix == 1 ? 0 : 1); root.done(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Not now"; clicked => { App.dismiss-privacy(); root.done(); } }
+        }
     }
     if App.ask.screen-shown && !App.ask.ring-shown: Dialog {
         title: "Screen share";

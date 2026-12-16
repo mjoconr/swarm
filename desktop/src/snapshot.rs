@@ -420,7 +420,7 @@ pub fn build(state: &mut State) -> Snapshot {
         session_offered: !cfg!(target_os = "android"),
         access: {
             let access = swarm_app::privacy::access();
-            crate::AccessShown { applies: access.applies, screen: access.screen, control: access.control }
+            crate::AccessShown { applies: access.applies, screen: access.screen, control: access.control, fix: state.privacy_fix }
         },
         detected_address: swarm_app::addrs::detected_address(),
         global_addresses: swarm_app::addrs::global_addresses().into_iter().map(|a| a.to_string()).collect(),

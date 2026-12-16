@@ -324,9 +324,12 @@ impl RemoteControl {
                 }
             }
             CallSignal::Control(Control::Refuse(why)) => {
+                let ours = self.watching.is_some_and(|(k, _)| k == key) || self.open_grant == Some(key);
                 if self.watching.is_some_and(|(k, _)| k == key) {
                     self.stop_watching();
-                    return Some(Note::warning(format!("{name}: {why}")));
+                }
+                if ours {
+                    return Some(Note::warning(why));
                 }
                 None
             }
@@ -456,10 +459,12 @@ impl RemoteControl {
         let mut injector = match (self.opener)() {
             Ok(injector) => injector,
             Err(why) => {
-                if !unasked {
-                    (self.send)(key, CallSignal::Control(Control::Refuse(format!("this desktop can't be controlled: {why}"))));
-                }
-                return Some(Note::error(format!("can't be controlled: {why}")));
+                let theirs = match crate::privacy::told_to_them(&why) {
+                    Some(plain) => plain.to_string(),
+                    None => format!("this desktop can't be controlled: {why}"),
+                };
+                (self.send)(key, CallSignal::Control(Control::Refuse(theirs)));
+                return Some(Note::error(why));
             }
         };
         if let Some(was) = self.controller.take() {

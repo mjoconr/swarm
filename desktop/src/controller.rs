@@ -163,6 +163,10 @@ pub enum Action {
     SetUnattended(bool),
     /// Open a macOS privacy pane: 0 the screen, 1 accessibility.
     OpenPrivacy(i32),
+    /// Ask macOS for that permission, so Swarm appears in the list.
+    AskPrivacy(i32),
+    /// Close the permission dialog.
+    DismissPrivacy,
     /// Read Screen Recording and Accessibility again.
     RecheckPrivacy,
     /// A line for the status line, from something that isn't a button.
@@ -346,6 +350,8 @@ pub struct State {
     pub locked: Option<String>,
     /// Rings while a call's ringing here (see `ring`).
     pub ringer: swarm_app::ringtone::Ringer,
+    /// A Mac permission the last attempt needed: 1 screen, 2 accessibility.
+    pub privacy_fix: i32,
 }
 
 /// What's showing before there's an identity to run with.
@@ -666,6 +672,7 @@ pub async fn run(ui: crate::Ui, mut actions: mpsc::UnboundedReceiver<Action>, co
         last_used: Instant::now(),
         locked: None,
         ringer: swarm_app::ringtone::Ringer::default(),
+        privacy_fix: 0,
     };
     state.refresh();
 
@@ -796,6 +803,12 @@ impl State {
 
     fn note(&mut self, note: Option<Note>) {
         if let Some(note) = note {
+            if let Some(pane) = swarm_app::privacy::fix_for(&note.text) {
+                self.privacy_fix = match pane {
+                    swarm_app::privacy::Pane::Screen => 1,
+                    swarm_app::privacy::Pane::Accessibility => 2,
+                };
+            }
             self.status = Some((note, Instant::now()));
         }
     }
@@ -1448,6 +1461,15 @@ impl State {
                 swarm_app::privacy::open(if which == 0 { swarm_app::privacy::Pane::Screen } else { swarm_app::privacy::Pane::Accessibility });
                 self.say(Note::info("System Settings is open. Turn Swarm on, then Check again."));
             }
+            Action::AskPrivacy(which) => {
+                let allowed = if which == 0 { swarm_app::privacy::request_screen_recording() } else { swarm_app::privacy::request_accessibility() };
+                if allowed {
+                    self.privacy_fix = 0;
+                }
+                self.refresh();
+                self.say(Note::info(if allowed { "macOS has allowed it" } else { "macOS showed the question. Turn Swarm on in the list, then Check again. You may have to quit Swarm and open it once." }));
+            }
+            Action::DismissPrivacy => self.privacy_fix = 0,
             Action::RecheckPrivacy => self.refresh(),
             Action::Say(note) => self.say(note),
             Action::PrepareSession(..) => {}
