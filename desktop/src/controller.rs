@@ -66,6 +66,8 @@ pub enum Action {
     Screen(swarm_core::screenask::ScreenKind),
     /// The screen question: allowed, or not.
     AnswerScreen(bool),
+    /// Which of their screens to look at. 0 is all of them.
+    ShowScreen(i32),
     HangUp,
     /// Removes whoever has this number from the conference.
     RemoveFromCall(i32),
@@ -1209,6 +1211,7 @@ impl State {
                 let note = self.calls.answer_screen(&node, allow);
                 self.note(note);
             }
+            Action::ShowScreen(which) => self.calls.show_screen(which.max(0) as u8),
             Action::Pick(kind, typed) => {
                 self.picking = (kind != 0).then_some((kind, typed));
             }

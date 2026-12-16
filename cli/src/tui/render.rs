@@ -1278,7 +1278,7 @@ pub(super) fn render_screen_ask(frame: &mut Frame, area: Rect, text: &str, detai
 /// incoming call.
 pub(super) fn render_control_ask(frame: &mut Frame, area: Rect, name: &str, screen: bool) {
     let lines = vec![
-        Line::from(Span::styled(if screen { format!("{name} asks to see and control your screen") } else { format!("{name} asks to control your screen") }, Style::default().add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(if screen { format!("{name} wants to see your whole screen and use your mouse and keyboard to help you") } else { format!("{name} wants to use your mouse and keyboard") }, Style::default().add_modifier(Modifier::BOLD))),
         Line::from(Span::styled(if screen { "allowing shares your screen with them, and gives them your mouse and keyboard" } else { "your mouse and keyboard, as if they were sitting at it" }, Style::default().fg(look::dim()))),
         Line::from(""),
         look::hints("a: allow   r: refuse"),

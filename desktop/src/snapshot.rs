@@ -456,6 +456,10 @@ pub fn build(state: &mut State) -> Snapshot {
         let secs = call.started_at.elapsed().as_secs();
         snap.call.screen = call.screen_side().is_some();
         snap.call.quiet = call.quiet();
+        if let Some((count, at)) = call.control.their_screens() {
+            snap.call.screen_count = count as i32;
+            snap.call.screen_at = at as i32;
+        }
         snap.call.text = match call.screen_side() {
             Some(swarm_app::calls::ScreenSide::Showing) => format!("● showing your screen to {}  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),
             Some(swarm_app::calls::ScreenSide::Viewing) => format!("● viewing {}'s screen  {:02}:{:02}", call.peer_name, secs / 60, secs % 60),

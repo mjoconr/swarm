@@ -1487,6 +1487,9 @@ export struct CallShown {
     screen: bool,
     // The microphone isn't on yet.
     quiet: bool,
+    // Screens they can show, and which is showing (0: all of them).
+    screen-count: int,
+    screen-at: int,
     // Why a screen can't be shared with the open contact.
     screen-why: string,
     remote-note: string,
@@ -1746,6 +1749,7 @@ export global App {
     callback screen-help();
     // The screen question: allowed, or not.
     callback answer-screen(bool);
+    callback show-screen(int);
     // Adds the peer with this name to the call.
     callback add-named(string);
     callback hang-up();
@@ -2657,13 +2661,13 @@ export component Asks inherits Rectangle {
     if App.call.control-asking != "" && !App.ask.ring-shown: Dialog {
         title: "Control of your screen";
         colour: Roles.status(NoteKind.warning);
-        Text { text: App.call.control-asking-screen ? App.call.control-asking + " asks to see and control your screen: Allow shares your screen with them, and gives them your mouse and keyboard, as if they were sitting at it." : App.call.control-asking + " asks to control your screen: your mouse and keyboard, as if they were sitting at it."; wrap: word-wrap; preferred-width: 360px; }
+        Text { text: App.call.control-asking-screen ? App.call.control-asking + " wants to see your whole screen and use your mouse and keyboard to help you." : App.call.control-asking + " wants to use your mouse and keyboard."; wrap: word-wrap; preferred-width: 360px; }
         Text { text: "While they control it, Take back control, at the top of the window, ends it. Using your own mouse pauses them."; color: Dim.text; wrap: word-wrap; }
         HorizontalLayout {
             spacing: 6px;
             Button { text: "Allow"; primary: true; clicked => { App.answer-control(true); root.done(); } }
             Rectangle { horizontal-stretch: 1; }
-            Button { text: "Refuse"; clicked => { App.answer-control(false); root.done(); } }
+            Button { text: "Not now"; clicked => { App.answer-control(false); root.done(); } }
         }
     }
     if App.ask.offer-shown && !App.ask.ring-shown: Dialog {

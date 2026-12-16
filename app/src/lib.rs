@@ -63,6 +63,7 @@ pub mod remote_x11;
 pub mod remote_win;
 pub mod ringtone;
 pub mod screen;
+pub mod screens;
 pub mod secret;
 pub mod sound;
 pub mod sidebar;

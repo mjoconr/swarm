@@ -197,6 +197,8 @@ pub struct RemoteControl {
     /// Watching a screen they offered to let us use, before we've asked:
     /// an Allow from them is taken (see `expect_grant`).
     open_grant: Option<[u8; 32]>,
+    /// How many screens they have, and which is showing (0: all of them).
+    their_screens: Option<(u8, u8)>,
 }
 
 /// Whoever's controlling our screen, and what's held down for them.
@@ -239,7 +241,7 @@ struct Pacer {
 
 impl RemoteControl {
     pub fn new(send: Sender, opener: Opener) -> RemoteControl {
-        RemoteControl { send, opener, asking: Vec::new(), wants_screen: HashSet::new(), controller: None, watching: None, held: HashSet::new(), screen_seen: false, allowed_at: None, pointer: Arc::new(Mutex::new(Pacer::default())), open_grant: None }
+        RemoteControl { send, opener, asking: Vec::new(), wants_screen: HashSet::new(), controller: None, watching: None, held: HashSet::new(), screen_seen: false, allowed_at: None, pointer: Arc::new(Mutex::new(Pacer::default())), open_grant: None, their_screens: None }
     }
 
     /// Sharing: the first who's asked and not been answered.
@@ -268,6 +270,11 @@ impl RemoteControl {
         self.watching
     }
 
+    /// How many screens they're showing, and which (0: all of them).
+    pub fn their_screens(&self) -> Option<(u8, u8)> {
+        self.their_screens
+    }
+
     /// What's come from `key` (called `name`) about control.
     /// `sharing`: our screen's size, while it's shared.
     pub fn on_signal(&mut self, key: [u8; 32], name: &str, signal: CallSignal, sharing: Option<(u32, u32)>) -> Option<Note> {
@@ -290,10 +297,10 @@ impl RemoteControl {
                 }
                 if sharing.is_none() {
                     self.wants_screen.insert(key);
-                    return Some(Note::warning(format!("{name} asks to see and control your screen")));
+                    return Some(Note::warning(format!("{name} wants to see your whole screen and use your mouse and keyboard to help you")));
                 }
                 self.wants_screen.remove(&key);
-                Some(Note::warning(format!("{name} asks to control your screen")))
+                Some(Note::warning(format!("{name} wants to use your mouse and keyboard")))
             }
             CallSignal::Control(Control::GiveBack) => {
                 self.asking.retain(|k| *k != key);
@@ -329,6 +336,20 @@ impl RemoteControl {
                     return Some(Note::info(format!("you're no longer controlling {name}'s screen")));
                 }
                 None
+            }
+            CallSignal::Control(Control::Show(which)) => {
+                crate::screens::choose(which);
+                None
+            }
+            CallSignal::Control(Control::Screens { count, showing }) => {
+                self.their_screens = Some((count, showing));
+                (count > 1).then(|| {
+                    if showing == 0 {
+                        Note::info(format!("showing all {count} of their screens"))
+                    } else {
+                        Note::info(format!("showing their screen {showing} of {count}"))
+                    }
+                })
             }
             CallSignal::Control(Control::Paused(paused)) => {
                 if let Some((_, state)) = self.watching.as_mut().filter(|(k, _)| *k == key) {
@@ -773,7 +794,7 @@ mod tests {
         assert_eq!(lab.done(), vec!["key 'x' false"]);
         assert!(lab.rc.controller().is_none() && lab.rc.asking().is_none());
         let note = lab.rc.on_signal(ANN, "Ann", ctl(Control::Ask), None).unwrap();
-        assert_eq!(note.text, "Ann asks to see and control your screen");
+        assert_eq!(note.text, "Ann wants to see your whole screen and use your mouse and keyboard to help you");
         assert!(lab.sent().is_empty());
         assert!(lab.rc.wants_screen(ANN));
         lab.rc.sharing_ended();

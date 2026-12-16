@@ -309,6 +309,8 @@ fn screen_control_frames_round_trip() {
         CallSignal::Control(Control::Stop),
         CallSignal::Control(Control::Paused(true)),
         CallSignal::Control(Control::Paused(false)),
+        CallSignal::Control(Control::Show(2)),
+        CallSignal::Control(Control::Screens { count: 2, showing: 0 }),
         CallSignal::Input(Input::Pointer { x: 0, y: 65535 }),
         CallSignal::Input(Input::Button { button: crate::remote::BUTTON_RIGHT, down: true }),
         CallSignal::Input(Input::Wheel { dx: -120, dy: 240 }),

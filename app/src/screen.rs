@@ -91,6 +91,38 @@ pub(crate) fn wayland() -> bool {
         || std::env::var("SWARM_SCREEN").is_ok_and(|v| v.starts_with("pipewire:"))
 }
 
+/// The monitors plugged in now, primary first. Empty where the desktop
+/// chooses the screen itself (Wayland's portal).
+pub(crate) fn monitors() -> Vec<crate::screens::Monitor> {
+    #[cfg(target_os = "linux")]
+    {
+        if wayland() || std::env::var_os("DISPLAY").is_none() {
+            return Vec::new();
+        }
+        let Ok((conn, screen)) = x11rb::connect(None) else { return Vec::new() };
+        return x11::monitors(&conn, screen);
+    }
+    #[cfg(windows)]
+    {
+        return gdi::monitors();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos::monitors();
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+/// Copies whichever screen is being shown, and returns its pixels.
+pub(crate) fn follow_screens() -> crate::screens::Rect {
+    let listed = monitors();
+    if !listed.is_empty() {
+        let _ = crate::screens::refresh(listed);
+    }
+    crate::screens::capture_rect()
+}
+
 /// Where on the desktop what's shared is (its primary monitor), as x, y,
 /// width and height in pixels, where that's known (X11 and Windows, so
 /// far).
@@ -428,6 +460,22 @@ pub(crate) mod x11 {
         }
     }
 
+    pub(super) fn monitors(conn: &RustConnection, screen: usize) -> Vec<crate::screens::Monitor> {
+        let root_screen = &conn.setup().roots[screen];
+        let mut out = Vec::new();
+        if let Ok(monitors) = conn.randr_get_monitors(root_screen.root, true).map_err(anyhow::Error::from).and_then(|c| c.reply().map_err(anyhow::Error::from)) {
+            for m in monitors.monitors {
+                let rect = crate::screens::Rect { x: m.x as i32, y: m.y as i32, width: m.width as u32, height: m.height as u32 };
+                out.push(crate::screens::Monitor { primary: m.primary, pixels: rect, input: rect });
+            }
+        }
+        if out.is_empty() {
+            let rect = crate::screens::Rect { x: 0, y: 0, width: root_screen.width_in_pixels as u32, height: root_screen.height_in_pixels as u32 };
+            out.push(crate::screens::Monitor { primary: true, pixels: rect, input: rect });
+        }
+        out
+    }
+
     /// Where on the X11 screen numbered `screen` what's shared is: its
     /// primary monitor (or, with none said to be, the first; or with no
     /// monitors known, the whole screen), as x, y, width and height.
@@ -448,6 +496,11 @@ pub(crate) mod x11 {
         }
 
         fn grab(&mut self) -> Result<Picture> {
+            let rect = super::follow_screens();
+            self.x = rect.x as i16;
+            self.y = rect.y as i16;
+            self.width = rect.width.max(1) as u16;
+            self.height = rect.height.max(1) as u16;
             let image = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, self.x, self.y, self.width, self.height, !0)?.reply()?;
             let (width, height) = (self.width as usize, self.height as usize);
             let bpp = self.bytes_per_pixel;
@@ -479,13 +532,14 @@ mod gdi {
     use super::{Grabber, ScreenInfo};
     use anyhow::{bail, Result};
     use swarm_core::video::Picture;
+    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
     };
     use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
+        DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO, MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CYSCREEN,
     };
 
     /// The primary monitor, through GDI: copied into a bitmap of our own,
@@ -496,11 +550,35 @@ mod gdi {
         screen: HDC,
         memory: HDC,
         bitmap: HBITMAP,
+        /// Where on the virtual desktop this bitmap starts. A monitor to
+        /// the left of the primary has a negative x.
+        x: i32,
+        y: i32,
         width: i32,
         height: i32,
     }
 
     impl GdiGrabber {
+        fn fit(&mut self, rect: crate::screens::Rect) -> Result<()> {
+            let (width, height) = (rect.width.max(1) as i32, rect.height.max(1) as i32);
+            if width == self.width && height == self.height && rect.x == self.x && rect.y == self.y {
+                return Ok(());
+            }
+            unsafe {
+                let bitmap = CreateCompatibleBitmap(self.screen, width, height);
+                if bitmap.is_invalid() {
+                    bail!("couldn't make room for the screen's picture");
+                }
+                let _ = DeleteObject(self.bitmap.into());
+                self.bitmap = bitmap;
+            }
+            self.x = rect.x;
+            self.y = rect.y;
+            self.width = width;
+            self.height = height;
+            Ok(())
+        }
+
         pub fn open() -> Result<GdiGrabber> {
             unsafe {
                 let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -524,7 +602,7 @@ mod gdi {
                     ReleaseDC(None, screen);
                     bail!("couldn't make room for the screen's picture");
                 }
-                Ok(GdiGrabber { screen, memory, bitmap, width, height })
+                Ok(GdiGrabber { screen, memory, bitmap, x: 0, y: 0, width, height })
             }
         }
     }
@@ -535,11 +613,17 @@ mod gdi {
         }
 
         fn grab(&mut self) -> Result<Picture> {
+            // The monitor's own rectangle, copied with BitBlt. This is not
+            // the Graphics Capture picker: nothing asks "entire screen or
+            // a window". The thread is per-monitor DPI aware, so a 150%
+            // screen and a 100% screen keep their own pixel sizes.
+            let rect = super::follow_screens();
+            self.fit(rect)?;
             let (width, height) = (self.width as usize, self.height as usize);
             let mut bgra = vec![0u8; width * height * 4];
             unsafe {
                 let old: HGDIOBJ = SelectObject(self.memory, self.bitmap.into());
-                let copied = BitBlt(self.memory, 0, 0, self.width, self.height, Some(self.screen), 0, 0, SRCCOPY | CAPTUREBLT);
+                let copied = BitBlt(self.memory, 0, 0, self.width, self.height, Some(self.screen), self.x, self.y, SRCCOPY | CAPTUREBLT);
                 if let Err(e) = copied {
                     SelectObject(self.memory, old);
                     return Err(e.into());
@@ -559,7 +643,7 @@ mod gdi {
                     } else {
                         (0, 0)
                     };
-                    let _ = DrawIconEx(self.memory, cursor.ptScreenPos.x - hot_x, cursor.ptScreenPos.y - hot_y, icon, 0, 0, 0, None, DI_NORMAL);
+                    let _ = DrawIconEx(self.memory, cursor.ptScreenPos.x - self.x - hot_x, cursor.ptScreenPos.y - self.y - hot_y, icon, 0, 0, 0, None, DI_NORMAL);
                 }
                 SelectObject(self.memory, old);
                 let mut header = BITMAPINFO {
@@ -585,6 +669,27 @@ mod gdi {
             }
             Ok(Picture::rgb(width, height, rgb))
         }
+    }
+
+    /// Every monitor, in virtual-screen pixels. No picker: this is the
+    /// list the desktop already has.
+    pub(super) fn monitors() -> Vec<crate::screens::Monitor> {
+        unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+            let out = &mut *(data.0 as *mut Vec<crate::screens::Monitor>);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let r = info.rcMonitor;
+                let rect = crate::screens::Rect { x: r.left, y: r.top, width: r.right.saturating_sub(r.left).max(0) as u32, height: r.bottom.saturating_sub(r.top).max(0) as u32 };
+                out.push(crate::screens::Monitor { primary: info.dwFlags & MONITORINFOF_PRIMARY != 0, pixels: rect, input: rect });
+            }
+            BOOL(1)
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut Vec<crate::screens::Monitor> as isize));
+        }
+        out
     }
 
     impl Drop for GdiGrabber {

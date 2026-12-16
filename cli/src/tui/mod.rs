@@ -981,6 +981,9 @@ impl App {
         let call = |out: &mut Vec<Button>| {
             if let Some(call) = self.calls.active() {
                 out.extend([b(if call.quiet() { "Add sound" } else { "Microphone" }, c('m')), b("Camera", c('w'))]);
+                if call.control.their_screens().is_some_and(|(count, _)| count > 1) {
+                    out.extend([b("Previous screen", KeyCode::Char('[')), b("Next screen", KeyCode::Char(']'))]);
+                }
                 if call.video.is_some() {
                     out.push(b("Share screen", c('e')));
                 }

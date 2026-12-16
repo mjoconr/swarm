@@ -31,7 +31,8 @@ impl Injector for MacInjector {
         self.point = (x, y);
         let dragging = !self.buttons.is_empty();
         let button = self.buttons.last().copied().map(mouse_button).unwrap_or(-1);
-        posted(unsafe { swarm_macos_post_mouse(x, y, button, 0, i32::from(dragging)) })
+        let (ax, ay) = crate::screens::pointer(x, y);
+        posted(unsafe { swarm_macos_post_mouse_at(ax as f64, ay as f64, button, 0, i32::from(dragging)) })
     }
 
     fn button(&mut self, button: u8, down: bool) -> Result<()> {
@@ -43,7 +44,8 @@ impl Injector for MacInjector {
             self.buttons.retain(|held| *held != button);
         }
         let (x, y) = self.point;
-        posted(unsafe { swarm_macos_post_mouse(x, y, mouse_button(button), i32::from(down), 0) })
+        let (ax, ay) = crate::screens::pointer(x, y);
+        posted(unsafe { swarm_macos_post_mouse_at(ax as f64, ay as f64, mouse_button(button), i32::from(down), 0) })
     }
 
     fn wheel(&mut self, dx: i32, dy: i32) -> Result<()> {
@@ -82,6 +84,7 @@ fn posted(status: i32) -> Result<()> {
 
 extern "C" {
     fn swarm_macos_post_mouse(x: f64, y: f64, button: i32, down: i32, dragging: i32) -> i32;
+    fn swarm_macos_post_mouse_at(x: f64, y: f64, button: i32, down: i32, dragging: i32) -> i32;
     fn swarm_macos_post_wheel(dx: i32, dy: i32) -> i32;
     fn swarm_macos_post_key(keycode: u16, down: i32) -> i32;
     fn swarm_macos_post_text(utf8: *const i8) -> i32;

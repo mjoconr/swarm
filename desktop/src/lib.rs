@@ -575,6 +575,7 @@ fn wire(ui: &App, tx: mpsc::UnboundedSender<Action>) {
     on!(on_screen_share, | | Action::Screen(swarm_core::screenask::ScreenKind::Share));
     on!(on_screen_help, | | Action::Screen(swarm_core::screenask::ScreenKind::Help));
     on!(on_answer_screen, |allow| Action::AnswerScreen(allow));
+    on!(on_show_screen, |which| Action::ShowScreen(which));
     on!(on_add_named, |name| Action::AddToCall(name.to_string()));
     on!(on_pick, |kind, typed| Action::Pick(kind, typed.to_string()));
     on!(on_open_chat, |name| Action::OpenChat(name.to_string()));

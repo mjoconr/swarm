@@ -1889,10 +1889,9 @@ impl Calls {
                     let _ = link.hang_up();
                     return None;
                 }
-                let unattended = self.screen_ask.as_ref().is_some_and(|a| a.unattended);
-                let grant = self.screen_ask.as_ref().is_some_and(|a| a.grant_control);
+                let grant = self.screen_ask.as_ref().is_some_and(|a| a.grant_control) || kind == ScreenKind::Help;
                 self.screen_ask = None;
-                Some(self.go_screen(node, sidebar, from, link, kind, kind != ScreenKind::Share, unattended || grant, grant))
+                Some(self.go_screen(node, sidebar, from, link, kind, kind != ScreenKind::Share, true, grant))
             }
             CallEvent::ScreenReady { peer_name, link, kind } => {
                 if !self.screen_out.as_ref().is_some_and(|(_, devices, _)| devices.contains(&peer_name)) {
@@ -1900,7 +1899,7 @@ impl Calls {
                     return None;
                 }
                 self.screen_out = None;
-                let note = self.go_screen(node, sidebar, peer_name, link, kind, kind == ScreenKind::Share, false, false);
+                let note = self.go_screen(node, sidebar, peer_name, link, kind, kind == ScreenKind::Share, true, false);
                 if kind == ScreenKind::Help && self.active.is_some() {
                     let asked = self.toggle_control();
                     return Some(asked.unwrap_or(note));
@@ -2084,6 +2083,9 @@ impl Calls {
             self.close_preview();
             self.open_preview();
         }
+        if crate::screens::take_news().is_some() {
+            self.announce_screens();
+        }
         if let Some(active) = self.active.as_mut() {
             if active.sharing_size().is_none() {
                 active.control.sharing_ended();
@@ -2230,6 +2232,27 @@ impl Calls {
 
     /// Starts or stops sharing the screen, in a video call. Says what
     /// happened, or why it couldn't.
+    /// The person watching asked to see screen `which` (0: all of them).
+    pub fn show_screen(&mut self, which: u8) {
+        self.send_control(CallSignal::Control(swarm_core::remote::Control::Show(which)));
+    }
+
+    fn announce_screens(&self) {
+        let listed = crate::screen::monitors();
+        if !listed.is_empty() {
+            let _ = crate::screens::refresh(listed);
+        }
+        let (count, showing) = crate::screens::summary();
+        self.send_control(CallSignal::Control(swarm_core::remote::Control::Screens { count, showing }));
+    }
+
+    fn send_control(&self, signal: CallSignal) {
+        let Some(active) = self.active.as_ref() else { return };
+        for link in &active.links {
+            let _ = link.commands.send(CallCommand::Signal(signal.clone()));
+        }
+    }
+
     /// Asks to control the screen shown large, or — asking or
     /// controlling already — gives it back.
     pub fn toggle_control(&mut self) -> Option<Note> {
@@ -2267,14 +2290,14 @@ impl Calls {
         if self.active.as_ref()?.sharing_size().is_none() {
             let shared = self.video_for_screen(node, sidebar).and_then(|()| {
                 let video = self.active.as_mut().and_then(|a| a.video.as_mut()).ok_or_else(|| "no video".to_string())?;
-                if unasked { video.share_screen_without_prompt() } else { video.share_screen() }
+                video.share_screen_without_prompt()
             });
             let active = self.active.as_mut()?;
             match shared {
                 Ok(true) => shared_now = true,
                 Ok(false) => {
                     active.pending_allow = Some(key);
-                    return Some(Note::info(format!("choose what to share with {name} in your desktop's dialog...")));
+                    return Some(Note::info(format!("your desktop is asking which screen to share with {name} — it remembers the choice next time")));
                 }
                 Err(why) => {
                     active.control.refuse_because(key, &format!("their screen couldn't be shared: {why}"));
@@ -2597,6 +2620,9 @@ impl Calls {
                     active.control.expect_grant(key);
                 }
             }
+        }
+        if showing {
+            self.announce_screens();
         }
         let line = kind.live_line(&shown, showing);
         Note::success(format!("{line} — no sound yet. Add sound when you want to talk."))

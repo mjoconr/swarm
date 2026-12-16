@@ -51,23 +51,17 @@ impl ScreenKind {
     pub fn prompt(self, name: &str) -> String {
         match self {
             ScreenKind::Share => format!("{name} wants to show you their screen"),
-            ScreenKind::View => format!("{name} asks to see your screen"),
-            ScreenKind::Help => format!("{name} asks to see and control your screen"),
+            ScreenKind::View => format!("{name} wants to see your whole screen"),
+            ScreenKind::Help => format!("{name} wants to see your whole screen and use your mouse and keyboard to help you"),
         }
     }
 
     /// The line under the question.
     pub fn detail(self) -> &'static str {
         match self {
-            ScreenKind::Share => {
-                "Allow, and you see their screen. Nobody's microphone is on, and the phone doesn't ring."
-            }
-            ScreenKind::View => {
-                "Allow shares your screen with them. They can see it. Nobody's microphone is on, and the phone doesn't ring."
-            }
-            ScreenKind::Help => {
-                "Allow shares your screen with them, and gives them your mouse and keyboard, as if they were sitting at it. Nobody's microphone is on, and the phone doesn't ring."
-            }
+            ScreenKind::Share => "Allow, and you see their screen. Nobody's microphone is on, and the phone doesn't ring.",
+            ScreenKind::View => "Allow, and they see your whole screen. They cannot use your mouse or keyboard. Nobody's microphone is on, and the phone doesn't ring.",
+            ScreenKind::Help => "Allow, and they see your whole screen and can use your mouse and keyboard. There isn't a second question, and you aren't asked which screen. Nobody's microphone is on, and the phone doesn't ring.",
         }
     }
 
@@ -139,11 +133,11 @@ mod tests {
     fn the_question_names_them_and_says_what_allow_does() {
         assert_eq!(
             ScreenKind::View.prompt("Mum"),
-            "Mum asks to see your screen"
+            "Mum wants to see your whole screen"
         );
         assert_eq!(
             ScreenKind::Help.prompt("Owen"),
-            "Owen asks to see and control your screen"
+            "Owen wants to see your whole screen and use your mouse and keyboard to help you"
         );
         assert!(ScreenKind::Share.detail().contains("microphone"));
         assert!(ScreenKind::Help.detail().contains("mouse and keyboard"));

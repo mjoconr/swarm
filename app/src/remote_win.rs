@@ -210,8 +210,11 @@ impl Injector for WinInjector {
     }
 
     fn pointer(&mut self, x: f64, y: f64) -> Result<()> {
-        let (x, y) = ((x * 65535.0).round() as i32, (y * 65535.0).round() as i32);
-        self.send(vec![mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x, y, 0)])
+        // Across the whole virtual desktop, so a monitor to the left of
+        // the primary (a negative origin) and one at a different scale
+        // still get the point. Not the Graphics Capture picker.
+        let (x, y) = crate::screens::windows_move(x, y);
+        self.send(vec![mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, x, y, 0)])
     }
 
     fn button(&mut self, button: u8, down: bool) -> Result<()> {

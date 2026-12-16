@@ -37,6 +37,13 @@ pub enum Control {
     /// Sharing: what's sent is being ignored for a moment (`true`: the
     /// one sharing is using their own mouse), or no longer (`false`).
     Paused(bool),
+    /// Watching: "show this screen". 0 is every screen together. 1 is
+    /// the primary, then the others. A build that doesn't know it
+    /// skips the signal.
+    Show(u8),
+    /// Sharing: how many screens there are, and which is showing
+    /// (0: all of them).
+    Screens { count: u8, showing: u8 },
 }
 
 /// Something done over a shared screen's picture, to be done on it.
@@ -125,6 +132,8 @@ impl Control {
             Control::Refuse(why) => w.u8(3).str(why),
             Control::Stop => w.u8(4),
             Control::Paused(paused) => w.u8(5).bool(*paused),
+            Control::Show(which) => w.u8(6).u8(*which),
+            Control::Screens { count, showing } => w.u8(7).u8(*count).u8(*showing),
         };
     }
 
@@ -144,6 +153,8 @@ impl Control {
             }
             4 => Control::Stop,
             5 => Control::Paused(r.bool()?),
+            6 => Control::Show(r.u8()?),
+            7 => Control::Screens { count: r.u8()?, showing: r.u8()? },
             _ => return Ok(None),
         }))
     }

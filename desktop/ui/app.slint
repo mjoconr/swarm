@@ -488,6 +488,10 @@ export component AppWindow inherits Window {
                                         if call-on: CallButton { on-dark: true; sides: 10px; text: App.call.quiet ? "Add sound" : "Microphone"; shortcut: "m"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); focus-keys(); } }
                                         if call-on: CallButton { on-dark: true; sides: 10px; text: "Camera"; shortcut: "w"; tone: App.call.local-on ? 3 : 0; clicked => { App.toggle-camera(); focus-keys(); } }
                                         if call-on: CallButton { on-dark: true; sides: 10px; text: "Share screen"; shortcut: "e"; tone: App.call.sharing ? 3 : 0; clicked => { App.toggle-screen(); focus-keys(); } }
+                                        if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "Screen 1"; tone: App.call.screen-at == 1 ? 3 : 0; clicked => { App.show-screen(1); focus-keys(); } }
+                                        if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "Screen 2"; tone: App.call.screen-at == 2 ? 3 : 0; clicked => { App.show-screen(2); focus-keys(); } }
+                                        if App.call.screen-count > 2: CallButton { on-dark: true; sides: 10px; text: "Screen 3"; tone: App.call.screen-at == 3 ? 3 : 0; clicked => { App.show-screen(3); focus-keys(); } }
+                                        if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "All"; tone: App.call.screen-at == 0 ? 3 : 0; clicked => { App.show-screen(0); focus-keys(); } }
                                         if call-on && (App.call.can-control || App.call.control-state != Controlling.no): CallButton {
                                             on-dark: true; sides: 10px;
                                             text: "Control"; tone: App.call.control-state == Controlling.asking ? 1 : App.call.control-state != Controlling.no ? 3 : 0;

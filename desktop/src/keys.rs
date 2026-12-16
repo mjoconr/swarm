@@ -194,7 +194,7 @@ pub fn keys(s: &Showing) -> Keys {
         return t.done(C::Swallow);
     }
     if s.control_asking {
-        t.key("a", "allow control", C::AllowControl).key("r", "refuse", C::RefuseControl).quiet(esc(), C::RefuseControl);
+        t.key("a", "allow control", C::AllowControl).key("r", "not now", C::RefuseControl).quiet(esc(), C::RefuseControl);
         return t.done(C::Swallow);
     }
     if s.offer_shown {

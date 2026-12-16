@@ -606,6 +606,18 @@ impl App {
             self.note(Some(note));
             return;
         }
+        let screens = self.calls.active().and_then(|call| call.control.their_screens()).filter(|(count, _)| *count > 1);
+        if let Some((count, showing)) = screens {
+            let next = match key.code {
+                KeyCode::Char(']') => Some(if showing == 0 { 1 } else if showing >= count { 0 } else { showing + 1 }),
+                KeyCode::Char('[') => Some(if showing == 0 { count } else if showing <= 1 { 0 } else { showing - 1 }),
+                _ => None,
+            };
+            if let Some(next) = next {
+                self.calls.show_screen(next);
+                return;
+            }
+        }
         if matches!(key.code, KeyCode::F(2) | KeyCode::F(3) | KeyCode::F(4)) && matches!(self.mode, MainMode::View | MainMode::Peers) && self.selected_peer().is_some() {
             if let Some(row) = self.selected_peer().cloned() {
                 let kind = match key.code {

@@ -235,7 +235,62 @@ static void stop_stream(SCStream *stream, SwarmScreenOutput *output) {
     }];
 }
 
-void *swarm_macos_screen_open(uint32_t *width, uint32_t *height, uint32_t fps, char *error, size_t error_size) {
+// Primary first, then the others in the order macOS lists them.
+static NSArray<SCDisplay *> *ordered_displays(SCShareableContent *content) {
+    NSMutableArray<SCDisplay *> *ordered = [NSMutableArray array];
+    CGDirectDisplayID main_display = CGMainDisplayID();
+    SCDisplay *primary = nil;
+    for (SCDisplay *candidate in content.displays) {
+        if (candidate.displayID == main_display) {
+            primary = candidate;
+        } else {
+            [ordered addObject:candidate];
+        }
+    }
+    if (primary) {
+        [ordered insertObject:primary atIndex:0];
+    }
+    return ordered;
+}
+
+int swarm_macos_displays(int32_t *x, int32_t *y, int32_t *w, int32_t *h, int32_t *pw, int32_t *ph, int32_t *primary, int cap) {
+    if (!x || !y || !w || !h || !pw || !ph || !primary || cap <= 0) {
+        return 0;
+    }
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(0, NULL, &count) != kCGErrorSuccess || count == 0) {
+        return 0;
+    }
+    if (count > 16) {
+        count = 16;
+    }
+    CGDirectDisplayID ids[16];
+    if (CGGetActiveDisplayList(count, ids, &count) != kCGErrorSuccess) {
+        return 0;
+    }
+    CGDirectDisplayID main_display = CGMainDisplayID();
+    int written = 0;
+    for (int pass = 0; pass < 2 && written < cap; pass++) {
+        for (uint32_t i = 0; i < count && written < cap; i++) {
+            int is_primary = ids[i] == main_display;
+            if ((pass == 0 && !is_primary) || (pass == 1 && is_primary)) {
+                continue;
+            }
+            CGRect bounds = CGDisplayBounds(ids[i]);
+            x[written] = (int32_t)bounds.origin.x;
+            y[written] = (int32_t)bounds.origin.y;
+            w[written] = (int32_t)bounds.size.width;
+            h[written] = (int32_t)bounds.size.height;
+            pw[written] = (int32_t)CGDisplayPixelsWide(ids[i]);
+            ph[written] = (int32_t)CGDisplayPixelsHigh(ids[i]);
+            primary[written] = is_primary;
+            written++;
+        }
+    }
+    return written;
+}
+
+void *swarm_macos_screen_open(uint32_t *width, uint32_t *height, uint32_t fps, int display_index, char *error, size_t error_size) {
     @autoreleasepool {
         SCContentFilter *filter = nil;
         SwarmScreenPicker *picker = nil;
@@ -259,16 +314,14 @@ void *swarm_macos_screen_open(uint32_t *width, uint32_t *height, uint32_t fps, c
                 return NULL;
             }
 
-            SCDisplay *display = nil;
-            CGDirectDisplayID main_display = CGMainDisplayID();
-            for (SCDisplay *candidate in content.displays) {
-                if (candidate.displayID == main_display) {
-                    display = candidate;
-                    break;
-                }
+            NSArray<SCDisplay *> *ordered = ordered_displays(content);
+            if (display_index < 1 || (NSUInteger)display_index > ordered.count) {
+                display_index = 1;
             }
-            pixels_wide = CGDisplayPixelsWide(main_display);
-            pixels_high = CGDisplayPixelsHigh(main_display);
+            SCDisplay *display = ordered.count ? ordered[(NSUInteger)display_index - 1] : nil;
+            CGDirectDisplayID chosen = display ? display.displayID : CGMainDisplayID();
+            pixels_wide = CGDisplayPixelsWide(chosen);
+            pixels_high = CGDisplayPixelsHigh(chosen);
             if (!display || !pixels_wide || !pixels_high) {
                 copy_error(error, error_size, @"macOS did not find the main display to share");
                 return NULL;
