@@ -2201,12 +2201,12 @@ mod tests {
         redraw();
         assert!(labelled(&ui, "Scan its code").is_some(), "or read from its code");
         click(ui.window(), middle(&labelled(&ui, "Remove…").expect("Remove…")));
-        click(ui.window(), middle(&labelled(&ui, "Relays for your other devices").expect("relaying")));
+        click(ui.window(), middle(&labelled(&ui, "Pass connections on for your other devices").expect("relaying")));
         app.set_dd(crate::DeviceDetails { name: "desktop".into(), this: true, linked: false, ..phone });
         redraw();
         assert!(labelled(&ui, "This device").is_some() && labelled(&ui, "Edit").is_some(), "renamed here");
         assert!(labelled(&ui, "Max sending").is_some() && labelled(&ui, "Max receiving").is_some());
-        assert!(labelled(&ui, "Remove…").is_none() && labelled(&ui, "Relays for your other devices").is_none() && labelled(&ui, "Set its address").is_none() && labelled(&ui, "Scan its code").is_none());
+        assert!(labelled(&ui, "Remove…").is_none() && labelled(&ui, "Pass connections on for your other devices").is_none() && labelled(&ui, "Set its address").is_none() && labelled(&ui, "Scan its code").is_none());
         app.set_dd(crate::DeviceDetails::default());
         app.set_pd(crate::PeerDetails { me: true, ..Default::default() });
         app.set_device_code("swarm-device:abc?a=fd99::1&s=xyz".into());

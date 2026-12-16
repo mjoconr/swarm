@@ -402,10 +402,10 @@ enum DeviceCommand {
         #[arg(value_parser = ["on", "off"])]
         on: String,
     },
-    /// Let another of your devices control this one's shared screen as
-    /// soon as it asks (`on`), or ask each time (`off`), as `swarm
-    /// contact control` does for a contact. By name, or the start of its
-    /// key.
+    /// Let another of your devices see this whole screen and use the
+    /// mouse and keyboard as soon as it asks (`on`), or ask each time
+    /// (`off`), as `swarm contact control` does for a contact. By name,
+    /// or the start of its key.
     Control {
         device: String,
         #[arg(value_parser = ["on", "off"])]
@@ -544,10 +544,12 @@ enum ContactCommand {
         #[arg(long, default_value_os_t = swarm_app::paths::data_dir().join("peers"))]
         out: PathBuf,
     },
-    /// Let this contact control your shared screen as soon as they ask,
-    /// with no Allow to press (`on`), or ask each time (`off`): for
-    /// someone you trust to help when you can't see the screen. Only
-    /// while you're sharing it with them; Stop still works.
+    /// Let this contact see your whole screen and use your mouse and
+    /// keyboard as soon as they ask (`on`), or ask each time (`off`).
+    /// That is View screen, Help their computer, and control during a
+    /// call. The whole screen is shared, with no question about which
+    /// one. Help without asking (`swarm contact unattended`) does this
+    /// too, and also answers their calls.
     Control {
         name: String,
         #[arg(value_parser = ["on", "off"])]

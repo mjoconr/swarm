@@ -2183,16 +2183,18 @@ export component ContactDetails inherits VerticalLayout {
     }
     ChoiceLine { label: "Their calls"; label-width: root.label-width; model: Answering.choices; current: App.pd.answer-index; chosen(i) => { App.set-answer(i); root.done(); } }
     if !root.phone: DetailRow {
-        label: "Auto allow control";
-        help: "Lets them see and use your screen as soon as they ask in a call: it's shared with them if it isn't already, with no Allow to press. Help without asking also answers their calls, so nothing is pressed here at all. A bar stays on screen while they're connected, with End. Unticking that makes them ring and ask again, and turns this off too.";
-        CheckBox { text: ""; accessible-label: "Auto allow control"; checked: App.pd.control; toggled => { App.set-control(self.checked); root.done(); } }
-        CheckBox { text: "Help without asking"; accessible-label: "Always allow this contact to connect, view and control"; checked: App.pd.unattended; toggled => { App.set-unattended(self.checked); root.done(); } }
-        Rectangle { horizontal-stretch: 1; }
+        label: "When they ask";
+        help: "Let them see my whole screen and use my mouse and keyboard: when they press View screen or Help their computer, or ask during a call, they get your whole screen and your mouse and keyboard straight away. You don't press Allow, and you're not asked which screen. On some Linux computers the desktop asks which screen the first time, then remembers. Help without asking does that too, and also answers their calls, so nothing is pressed here at all. A bar stays on screen while they're connected, with End. Unticking Help without asking makes them ring and ask again, and turns the other tick off too.";
+        VerticalLayout {
+            alignment: start; spacing: 4px;
+            CheckBox { text: "Let them see my whole screen and use my mouse and keyboard"; checked: App.pd.control; toggled => { App.set-control(self.checked); root.done(); } }
+            CheckBox { text: "Help without asking"; checked: App.pd.unattended; toggled => { App.set-unattended(self.checked); root.done(); } }
+        }
     }
     DetailRow {
-        label: "Auto save files";
+        label: "Their files";
         help: "Files they send are saved in this folder straight away, without asking. Off, you're asked each time.";
-        VerticalLayout { alignment: center; CheckBox { text: ""; checked: App.pd.saving; toggled => { App.auto-save(self.checked); root.done(); } } }
+        VerticalLayout { alignment: center; CheckBox { text: "Save their files without asking"; checked: App.pd.saving; toggled => { App.auto-save(self.checked); root.done(); } } }
         if App.pd.saving: TextInput { text: App.pd.receive; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; vertical-alignment: center; }
         if App.pd.saving: Button { text: "Change…"; clicked => { App.save-folder(); root.done(); } }
         if !App.pd.saving: Rectangle { horizontal-stretch: 1; }
@@ -2292,26 +2294,23 @@ export component DevicePanel inherits VerticalLayout {
     if App.dd.this: DetailRow {
         label: "Receive only"; label-width: root.label-width;
         help: "With its screen off, this device dials no one: your other devices and contacts connect to it, and it waits for them. With the screen on, or in a call, it dials as usual, so a contact behind a port forward is found directly. It saves a phone's battery when another of your devices can always reach it (over a VPN home, say). A computer, which has no screen to say so, never dials.";
-        CheckBox { text: ""; accessible-label: "Receive connections only"; checked: App.dd.receive-only; toggled => { App.device-receive-only(self.checked); root.done(); } }
+        CheckBox { text: "Don't dial anyone while the screen is off"; checked: App.dd.receive-only; toggled => { App.device-receive-only(self.checked); root.done(); } }
         Rectangle { horizontal-stretch: 1; }
     }
     if !App.dd.this: ChoiceLine { label: "Its calls"; label-width: root.label-width; model: Answering.choices; current: App.dd.answer-index; chosen(i) => { App.set-answer(i); root.done(); } }
     if !App.dd.this && !Look.phone: DetailRow {
-        label: "Help without asking"; label-width: root.label-width;
-        help: "Answers its calls, and lets it see and use this computer as soon as it asks, with nothing to press here. A bar stays on screen while it's connected. Untick to make it ring and ask again.";
-        CheckBox { text: ""; accessible-label: "Always allow this device to connect, view and control"; checked: App.dd.unattended; toggled => { App.set-unattended(self.checked); root.done(); } }
-        Rectangle { horizontal-stretch: 1; }
-    }
-    if !App.dd.this && !Look.phone: DetailRow {
-        label: "Auto allow control"; label-width: root.label-width;
-        help: "Lets it see and use your screen as soon as it asks in a call: it's shared if it isn't already, with no Allow to press, so nobody need be at this end. Take back control, or moving your own mouse, still works as ever.";
-        CheckBox { text: ""; accessible-label: "Auto allow control"; checked: App.dd.control; toggled => { App.set-control(self.checked); root.done(); } }
-        Rectangle { horizontal-stretch: 1; }
+        label: "When it asks"; label-width: root.label-width;
+        help: "Let it see this whole screen and use the mouse and keyboard: when that device asks to see this screen or to use this computer, it gets the whole screen and the mouse and keyboard straight away. Help without asking does that too, and also answers its calls. A bar stays on screen while it's connected. Untick Help without asking to make it ring and ask again.";
+        VerticalLayout {
+            alignment: start; spacing: 4px;
+            CheckBox { text: "Let it see this whole screen and use the mouse and keyboard"; checked: App.dd.control; toggled => { App.set-control(self.checked); root.done(); } }
+            CheckBox { text: "Help without asking"; checked: App.dd.unattended; toggled => { App.set-unattended(self.checked); root.done(); } }
+        }
     }
     if App.dd.linked: DetailRow {
         label: "Relays for others"; label-width: root.label-width;
         help: "Passes connections on between your other devices and contacts who can't reach each other directly. It can't read what it passes on.";
-        CheckBox { text: ""; accessible-label: "Relays for your other devices"; checked: App.dd.relay; toggled => { App.device-relay(self.checked); root.done(); } }
+        CheckBox { text: "Pass connections on for your other devices"; checked: App.dd.relay; toggled => { App.device-relay(self.checked); root.done(); } }
         Rectangle { horizontal-stretch: 1; }
     }
     if !App.dd.this: Rectangle { height: 4px; }

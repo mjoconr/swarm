@@ -1403,9 +1403,9 @@ impl App {
 /// The button that turns control without asking on or off.
 fn control_button(on: bool) -> &'static str {
     if on {
-        "Ask before control"
+        "Ask before they use it"
     } else {
-        "Control unasked"
+        "Let them use my screen"
     }
 }
 

@@ -55,6 +55,9 @@ struct ScreenPrompt {
     deadline: Instant,
     /// Allowed without a prompt: Help without asking is on for them.
     unattended: bool,
+    /// They may see this whole screen and use the mouse and keyboard
+    /// without a second question (see `settings::auto_control`).
+    grant_control: bool,
 }
 
 impl ScreenPrompt {
@@ -556,6 +559,8 @@ pub struct Active {
     /// Someone allowed to see and control the screen, waiting for the
     /// desktop's dialog to give it (see `Calls::allow_control`).
     pending_allow: Option<[u8; 32]>,
+    /// `pending_allow` is a grant of the mouse, not an answer to an ask.
+    pending_grant: bool,
     /// Where `control` sends: each link's commands, by key.
     control_links: Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], mpsc::UnboundedSender<CallCommand>>>>,
     /// A screen shared with no call: whose, and whether the microphone
@@ -1539,7 +1544,7 @@ impl Calls {
         if let Some(why) = self.why_not_screen(node, row) {
             return Note::info(why);
         }
-        let mut devices: Vec<String> = row.entries.iter().filter(|n| node.peer_status(n).is_some_and(|s| s.online)).cloned().collect();
+        let devices: Vec<String> = row.entries.iter().filter(|n| node.peer_status(n).is_some_and(|s| s.online)).cloned().collect();
         if devices.is_empty() {
             return Note::info(format!("{} isn't connected — they need to be online", row.label));
         }
@@ -1885,8 +1890,9 @@ impl Calls {
                     return None;
                 }
                 let unattended = self.screen_ask.as_ref().is_some_and(|a| a.unattended);
+                let grant = self.screen_ask.as_ref().is_some_and(|a| a.grant_control);
                 self.screen_ask = None;
-                Some(self.go_screen(node, sidebar, from, link, kind, kind != ScreenKind::Share, unattended))
+                Some(self.go_screen(node, sidebar, from, link, kind, kind != ScreenKind::Share, unattended || grant, grant))
             }
             CallEvent::ScreenReady { peer_name, link, kind } => {
                 if !self.screen_out.as_ref().is_some_and(|(_, devices, _)| devices.contains(&peer_name)) {
@@ -1894,7 +1900,7 @@ impl Calls {
                     return None;
                 }
                 self.screen_out = None;
-                let note = self.go_screen(node, sidebar, peer_name, link, kind, kind == ScreenKind::Share, false);
+                let note = self.go_screen(node, sidebar, peer_name, link, kind, kind == ScreenKind::Share, false, false);
                 if kind == ScreenKind::Help && self.active.is_some() {
                     let asked = self.toggle_control();
                     return Some(asked.unwrap_or(note));
@@ -1917,22 +1923,25 @@ impl Calls {
     }
 
     /// They ask to share a screen. No ringtone. Help without asking
-    /// allows it straight away; otherwise the question waits.
+    /// allows any of it straight away. Letting them see the whole screen
+    /// and use the mouse (`settings::auto_control`) allows View and Help
+    /// the same way. Anything else waits for Allow.
     fn on_screen_ask(&mut self, node: &NodeHandle, sidebar: &Sidebar, from: String, kind: ScreenKind, request: u32) -> Option<Note> {
         if self.busy() {
             let _ = node.answer_screen(&from, request, false);
             return None;
         }
         let key = key_of(sidebar, &from).or_else(|| swarm_core::node::devices::call_device(&from));
-        let unattended = key.is_some_and(|key| swarm_core::settings::unattended(&node.paths().settings(), &key));
+        let settings = node.paths().settings();
+        let unattended = key.is_some_and(|key| swarm_core::settings::unattended(&settings, &key));
+        let grant_control = key.is_some_and(|key| hands_over_screen(&settings, &key, kind));
         let shown = shown_name(sidebar, &from);
-        self.screen_ask = Some(ScreenPrompt { from: shown.clone(), name: from.clone(), kind, request, deadline: Instant::now() + call::RING_TIMEOUT, unattended });
-        if unattended {
+        self.screen_ask = Some(ScreenPrompt { from: shown.clone(), name: from.clone(), kind, request, deadline: Instant::now() + call::RING_TIMEOUT, unattended, grant_control });
+        if unattended || grant_control {
             let _ = node.answer_screen(&from, request, true);
             return Some(Note::info(match kind {
                 ScreenKind::Share => format!("{shown} is showing you their screen"),
-                ScreenKind::View => format!("letting {shown} see your screen"),
-                ScreenKind::Help => format!("letting {shown} see and use your screen"),
+                ScreenKind::View | ScreenKind::Help => format!("letting {shown} see and use your whole screen"),
             }));
         }
         Some(Note::warning(kind.prompt(&shown)))
@@ -2091,8 +2100,11 @@ impl Calls {
                 match video.screen_opened() {
                     Some(Ok(())) => {
                         if let Some(key) = active.pending_allow.take() {
+                            let grant = active.pending_grant;
+                            active.pending_grant = false;
                             let name = active.name_of(&key);
-                            let said = active.control.allow(key, active.sharing_size().is_some());
+                            let sharing = active.sharing_size().is_some();
+                            let said = if grant { active.control.grant(key, sharing) } else { active.control.allow(key, sharing) };
                             if active.control.controller().is_some_and(|(k, _)| k == key) {
                                 return Some(said.unwrap_or_else(|| Note::warning(format!("sharing your screen with {name}, who is controlling it"))));
                             }
@@ -2102,7 +2114,11 @@ impl Calls {
                     }
                     Some(Err(why)) => {
                         if let Some(key) = active.pending_allow.take() {
-                            active.control.refuse_because(key, &format!("their screen couldn't be shared: {why}"));
+                            let grant = active.pending_grant;
+                            active.pending_grant = false;
+                            if !grant {
+                                active.control.refuse_because(key, &format!("their screen couldn't be shared: {why}"));
+                            }
                         }
                         return Some(Note::error(format!("couldn't share your screen: {why}")));
                     }
@@ -2320,7 +2336,11 @@ impl Calls {
             video.stop_sharing();
             active.control.sharing_ended();
             if let Some(key) = active.pending_allow.take() {
-                active.control.refuse_because(key, "their screen wasn't shared after all");
+                let grant = active.pending_grant;
+                active.pending_grant = false;
+                if !grant {
+                    active.control.refuse_because(key, "their screen wasn't shared after all");
+                }
             }
             return Some(Note::info(if was_asking { "not sharing your screen after all" } else { "stopped sharing your screen" }));
         }
@@ -2478,16 +2498,18 @@ impl Calls {
             }),
             Arc::new(crate::remote::open_injector),
         );
-        self.active = Some(Active { peer_name: shown_name(sidebar, &peer_name), started_at: Instant::now(), video: call_video, audio, links: Vec::new(), mics, conference, relays: Relays::default(), answered: answering, traffic: Default::default(), talking: Arc::default(), shown: Default::default(), own, control, pending_allow: None, control_links, screen: None, sound: true, help_key: None });
+        self.active = Some(Active { peer_name: shown_name(sidebar, &peer_name), started_at: Instant::now(), video: call_video, audio, links: Vec::new(), mics, conference, relays: Relays::default(), answered: answering, traffic: Default::default(), talking: Arc::default(), shown: Default::default(), own, control, pending_allow: None, pending_grant: false, control_links, screen: None, sound: true, help_key: None });
         self.add_link(node, sidebar, peer_name, link);
         self.ask_for_links(node, sidebar);
         note
     }
 
     /// A screen session is live: no microphone, the screen one way.
-    /// `showing`: this side's screen is the one shared. `unattended`:
-    /// share it without the desktop's picker, where that picker can be skipped.
-    fn go_screen(&mut self, node: &NodeHandle, sidebar: &Sidebar, peer_name: String, link: CallLink, kind: ScreenKind, showing: bool, unattended: bool) -> Note {
+    /// `showing`: this side's screen is the one shared. `quiet`: share it
+    /// without a picker (the whole primary display; on Wayland the portal
+    /// still asks the first time, then remembers). `grant_control`: they
+    /// also get the mouse and keyboard, without a second question.
+    fn go_screen(&mut self, node: &NodeHandle, sidebar: &Sidebar, peer_name: String, link: CallLink, kind: ScreenKind, showing: bool, quiet: bool, grant_control: bool) -> Note {
         self.stop_listening();
         let shown = shown_name(sidebar, &peer_name);
         let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<Vec<f32>>();
@@ -2536,6 +2558,7 @@ impl Calls {
             own,
             control,
             pending_allow: None,
+            pending_grant: false,
             control_links,
             screen: Some(side),
             sound: false,
@@ -2544,16 +2567,35 @@ impl Calls {
         self.add_link(node, sidebar, peer_name, link);
         let _ = self.start_video_now(node, sidebar, false);
         if showing {
-            let shared = self.active.as_mut().and_then(|a| a.video.as_mut()).map(|video| if unattended { video.share_screen_without_prompt() } else { video.share_screen() });
+            let shared = self.active.as_mut().and_then(|a| a.video.as_mut()).map(|video| if quiet { video.share_screen_without_prompt() } else { video.share_screen() });
             if let Some(Err(why)) = shared {
                 let name = self.active.as_ref().map(|a| a.peer_name.clone()).unwrap_or(shown);
                 self.end_active();
                 return Note::error(format!("couldn't share your screen with {name}: {why}"));
             }
         }
-        if showing && kind == ScreenKind::Help {
+        if showing && (grant_control || kind == ScreenKind::Help) {
             if let Some(active) = self.active.as_mut() {
                 active.help_key = active.links.first().map(|l| l.key);
+            }
+        }
+        if showing && grant_control {
+            if let Some(active) = self.active.as_mut() {
+                if let Some(key) = active.links.first().map(|l| l.key) {
+                    if active.sharing_size().is_some() {
+                        let _ = active.control.grant(key, true);
+                    } else {
+                        active.pending_allow = Some(key);
+                        active.pending_grant = true;
+                    }
+                }
+            }
+        }
+        if !showing {
+            if let Some(active) = self.active.as_mut() {
+                if let Some(key) = active.links.first().map(|l| l.key) {
+                    active.control.expect_grant(key);
+                }
             }
         }
         let line = kind.live_line(&shown, showing);
@@ -2858,6 +2900,18 @@ pub fn group_contacts<'a>(node: &NodeHandle, sidebar: &'a Sidebar, id: &swarm_co
     keys.iter().filter_map(|k| sidebar.peer_by_key(k)).collect()
 }
 
+/// Whether `peer` may see this whole screen and use the mouse and
+/// keyboard as soon as they ask to view it or to help. Share (they show
+/// their screen to us) still waits, unless Help without asking is on.
+fn hands_over_screen(settings: &std::path::Path, peer: &[u8; 32], kind: ScreenKind) -> bool {
+    hands_over_kind(kind) && swarm_core::settings::auto_control(settings, peer)
+}
+
+/// View and Help hand over this screen. Share is them showing theirs.
+fn hands_over_kind(kind: ScreenKind) -> bool {
+    matches!(kind, ScreenKind::View | ScreenKind::Help)
+}
+
 fn hang_up_rings(node: &NodeHandle, devices: &[String]) {
     for device in devices {
         if let Some(handle) = node.call_handle(device) {
@@ -3088,6 +3142,15 @@ mod tests {
         assert_eq!(file_goes_to(&[a, b], &[c], Some(b)), Some(b), "not in the call: whoever's large");
         assert_eq!(file_goes_to(&[a, b], &[], None), Some(a), "no chat, no video: the first");
         assert_eq!(file_goes_to(&[], &[c], None), None, "no one in the call");
+    }
+
+    /// The one tick that lets them see the whole screen and use the mouse
+    /// covers View and Help. Them showing their screen to us still asks.
+    #[test]
+    fn view_and_help_hand_over_the_whole_screen_and_share_does_not() {
+        assert!(hands_over_kind(ScreenKind::View));
+        assert!(hands_over_kind(ScreenKind::Help));
+        assert!(!hands_over_kind(ScreenKind::Share));
     }
 
     /// Someone reached through another of your devices is shown so in

@@ -41,15 +41,17 @@ pub async fn answer_calls(node: node::NodeHandle, peers_path: PathBuf, mut call_
             }
             other => {
                 refresh(&node, &peers_path, &mut sidebar);
-                if let node::CallEvent::ScreenAsked { from, request, .. } = &other {
+                if let node::CallEvent::ScreenAsked { from, request, kind, .. } = &other {
                     let from = from.clone();
                     let request = *request;
+                    let kind = *kind;
                     let settings = crate::paths().settings();
                     let key = node::devices::call_device(&from).or_else(|| {
                         swarm_core::peers::load(&peers_path).ok().and_then(|all| all.into_iter().find(|p| p.handle() == from || node.same_person(&p.handle()).contains(&from)).map(|p| p.public_key))
                     });
                     let unattended = key.is_some_and(|key| swarm_core::settings::unattended(&settings, &key));
-                    if !unattended {
+                    let hands_over = key.is_some_and(|key| swarm_core::settings::auto_control(&settings, &key) && matches!(kind, swarm_core::screenask::ScreenKind::View | swarm_core::screenask::ScreenKind::Help));
+                    if !unattended && !hands_over {
                         let _ = node.answer_screen(&from, request, false);
                         eprintln!("{from} asked to share a screen, and nobody is here to press Allow");
                         continue;

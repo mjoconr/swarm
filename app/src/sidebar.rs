@@ -111,10 +111,11 @@ impl PeerRow {
     }
 }
 
-/// Whether someone may control your shared screen unasked, said short.
+/// Whether someone may see the whole screen and use the mouse unasked,
+/// said short.
 pub fn auto_control_text(on: bool) -> &'static str {
     if on {
-        "allowed without asking"
+        "whole screen and mouse, without asking"
     } else {
         "asked each time"
     }

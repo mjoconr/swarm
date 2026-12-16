@@ -194,6 +194,9 @@ pub struct RemoteControl {
     screen_seen: bool,
     allowed_at: Option<Instant>,
     pointer: Arc<Mutex<Pacer>>,
+    /// Watching a screen they offered to let us use, before we've asked:
+    /// an Allow from them is taken (see `expect_grant`).
+    open_grant: Option<[u8; 32]>,
 }
 
 /// Whoever's controlling our screen, and what's held down for them.
@@ -236,7 +239,7 @@ struct Pacer {
 
 impl RemoteControl {
     pub fn new(send: Sender, opener: Opener) -> RemoteControl {
-        RemoteControl { send, opener, asking: Vec::new(), wants_screen: HashSet::new(), controller: None, watching: None, held: HashSet::new(), screen_seen: false, allowed_at: None, pointer: Arc::new(Mutex::new(Pacer::default())) }
+        RemoteControl { send, opener, asking: Vec::new(), wants_screen: HashSet::new(), controller: None, watching: None, held: HashSet::new(), screen_seen: false, allowed_at: None, pointer: Arc::new(Mutex::new(Pacer::default())), open_grant: None }
     }
 
     /// Sharing: the first who's asked and not been answered.
@@ -301,19 +304,18 @@ impl RemoteControl {
                 }
                 None
             }
-            CallSignal::Control(Control::Allow) => match self.watching {
-                Some((k, Watching::Asking)) if k == key => {
-                    self.watching = Some((key, Watching::Controlling));
-                    self.allowed_at = Some(Instant::now());
-                    self.pointer.locked().to = Some(key);
-                    Some(Note::success(format!("you're controlling {name}'s screen")))
+            CallSignal::Control(Control::Allow) => {
+                let offered = self.open_grant == Some(key);
+                match self.watching {
+                    Some((k, Watching::Asking)) if k == key => self.take_control(key, name),
+                    Some((k, _)) if k == key => None,
+                    _ if offered => self.take_control(key, name),
+                    _ => {
+                        (self.send)(key, CallSignal::Control(Control::GiveBack));
+                        None
+                    }
                 }
-                Some((k, _)) if k == key => None,
-                _ => {
-                    (self.send)(key, CallSignal::Control(Control::GiveBack));
-                    None
-                }
-            },
+            }
             CallSignal::Control(Control::Refuse(why)) => {
                 if self.watching.is_some_and(|(k, _)| k == key) {
                     self.stop_watching();
@@ -385,22 +387,57 @@ impl RemoteControl {
         }
     }
 
+    /// Watching: they may hand us their mouse and keyboard without us
+    /// having asked (their "whole screen" setting). An Allow from `key`
+    /// is taken; any other Allow is still given back.
+    pub fn expect_grant(&mut self, key: [u8; 32]) {
+        self.open_grant = Some(key);
+    }
+
+    fn take_control(&mut self, key: [u8; 32], name: &str) -> Option<Note> {
+        self.open_grant = None;
+        self.watching = Some((key, Watching::Controlling));
+        self.allowed_at = Some(Instant::now());
+        self.pointer.locked().to = Some(key);
+        Some(Note::success(format!("you're controlling {name}'s screen")))
+    }
+
     /// Sharing: lets the one who asked control our screen — and stops
     /// whoever was.
     pub fn allow(&mut self, key: [u8; 32], sharing: bool) -> Option<Note> {
-        if !self.asking.contains(&key) {
+        self.let_control(key, sharing, false)
+    }
+
+    /// Sharing: lets `key` use the mouse and keyboard even though they
+    /// have not asked yet. Their setting says a request to see the screen
+    /// includes that. If they're already controlling it, this does nothing.
+    pub fn grant(&mut self, key: [u8; 32], sharing: bool) -> Option<Note> {
+        self.let_control(key, sharing, true)
+    }
+
+    fn let_control(&mut self, key: [u8; 32], sharing: bool, unasked: bool) -> Option<Note> {
+        if self.controller.as_ref().is_some_and(|c| c.key == key) {
+            self.asking.retain(|k| *k != key);
+            self.wants_screen.remove(&key);
+            return None;
+        }
+        if !unasked && !self.asking.contains(&key) {
             return None;
         }
         self.asking.retain(|k| *k != key);
         self.wants_screen.remove(&key);
         if !sharing {
-            (self.send)(key, CallSignal::Control(Control::Refuse("the screen isn't being shared".to_string())));
+            if !unasked {
+                (self.send)(key, CallSignal::Control(Control::Refuse("the screen isn't being shared".to_string())));
+            }
             return None;
         }
         let mut injector = match (self.opener)() {
             Ok(injector) => injector,
             Err(why) => {
-                (self.send)(key, CallSignal::Control(Control::Refuse(format!("this desktop can't be controlled: {why}"))));
+                if !unasked {
+                    (self.send)(key, CallSignal::Control(Control::Refuse(format!("this desktop can't be controlled: {why}"))));
+                }
                 return Some(Note::error(format!("can't be controlled: {why}")));
             }
         };
@@ -513,6 +550,7 @@ impl RemoteControl {
 
     fn stop_watching(&mut self) {
         self.watching = None;
+        self.open_grant = None;
         self.screen_seen = false;
         self.allowed_at = None;
         self.held.clear();
@@ -950,5 +988,26 @@ mod tests {
         assert!(near(on_screen(0, 32768, 1920, 1200), (0.0, 0.5)), "a point on a bar is the nearest edge");
         assert!(near(on_screen(65535, 16384, 5120, 1440), (1.0, 0.0)));
         assert!(near(on_screen(0, 32768, 5120, 1440), (0.0, 0.5)));
+    }
+
+    /// A setting that hands over the mouse without them asking: Allow is
+    /// taken only after we've said we'll accept it, and then their input
+    /// is done. An Allow from anyone else is given back.
+    #[test]
+    fn a_grant_of_the_mouse_is_taken_only_when_this_screen_was_offered() {
+        let (mut lab, _) = lab(true);
+        lab.rc.on_signal(ANN, "Ann", ctl(Control::Allow), SCREEN);
+        assert_eq!(lab.sent(), vec![(ANN, ctl(Control::GiveBack))]);
+        assert!(lab.rc.watching().is_none());
+        lab.rc.expect_grant(ANN);
+        let note = lab.rc.on_signal(ANN, "Ann", ctl(Control::Allow), SCREEN).unwrap();
+        assert_eq!(note.text, "you're controlling Ann's screen");
+        assert!(matches!(lab.rc.watching(), Some((k, Watching::Controlling)) if k == ANN));
+        lab.rc.grant(BOB, true);
+        assert_eq!(lab.sent(), vec![(BOB, ctl(Control::Allow))]);
+        lab.input(BOB, Input::Text("typed".into()));
+        assert_eq!(lab.done(), vec!["text typed"]);
+        lab.rc.grant(BOB, true);
+        assert!(lab.sent().is_empty(), "granting twice doesn't allow them again");
     }
 }
