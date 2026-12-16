@@ -1789,7 +1789,7 @@ mod tests {
         app.on_stop_control({ let stops = stops.clone(); move || stops.set(stops.get() + 1) });
         app.set_call(crate::CallShown { video_shown: true, sharing: true, control_asking: "Ann".into(), ..app.get_call() });
         redraw();
-        assert!(labelled(&ui, "Ann asks to control your screen: your mouse and keyboard, as if they were sitting at it.").is_some());
+        assert!(labelled(&ui, "Ann wants to use your mouse and keyboard.").is_some());
         click(ui.window(), middle(&labelled(&ui, "Allow").expect("Allow")));
         typed(ui.window(), "r");
         assert_eq!(*answers.borrow(), [true, false]);

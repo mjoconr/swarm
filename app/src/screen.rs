@@ -532,7 +532,7 @@ mod gdi {
     use super::{Grabber, ScreenInfo};
     use anyhow::{bail, Result};
     use swarm_core::video::Picture;
-    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
         DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
@@ -674,15 +674,16 @@ mod gdi {
     /// Every monitor, in virtual-screen pixels. No picker: this is the
     /// list the desktop already has.
     pub(super) fn monitors() -> Vec<crate::screens::Monitor> {
-        unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows_core::BOOL {
             let out = &mut *(data.0 as *mut Vec<crate::screens::Monitor>);
-            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(monitor, &mut info).as_bool() {
                 let r = info.rcMonitor;
                 let rect = crate::screens::Rect { x: r.left, y: r.top, width: r.right.saturating_sub(r.left).max(0) as u32, height: r.bottom.saturating_sub(r.top).max(0) as u32 };
                 out.push(crate::screens::Monitor { primary: info.dwFlags & MONITORINFOF_PRIMARY != 0, pixels: rect, input: rect });
             }
-            BOOL(1)
+            windows_core::BOOL(1)
         }
         let mut out = Vec::new();
         unsafe {
