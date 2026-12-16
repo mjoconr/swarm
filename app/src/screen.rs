@@ -674,7 +674,7 @@ mod gdi {
     /// Every monitor, in virtual-screen pixels. No picker: this is the
     /// list the desktop already has.
     pub(super) fn monitors() -> Vec<crate::screens::Monitor> {
-        unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows_core::BOOL {
+        unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows::core::BOOL {
             let out = &mut *(data.0 as *mut Vec<crate::screens::Monitor>);
             let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
             info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -683,7 +683,7 @@ mod gdi {
                 let rect = crate::screens::Rect { x: r.left, y: r.top, width: r.right.saturating_sub(r.left).max(0) as u32, height: r.bottom.saturating_sub(r.top).max(0) as u32 };
                 out.push(crate::screens::Monitor { primary: info.dwFlags & MONITORINFOF_PRIMARY != 0, pixels: rect, input: rect });
             }
-            windows_core::BOOL(1)
+            windows::core::BOOL(1)
         }
         let mut out = Vec::new();
         unsafe {
