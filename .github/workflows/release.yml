@@ -29,7 +29,7 @@ jobs:
     name: Linux x86-64
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -57,13 +57,13 @@ jobs:
           cp target/release/swarm dist/swarm-headless
           chmod +x dist/swarm dist/swarm-headless
 
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/swarm
             dist/swarm-headless
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
           path: |
@@ -74,7 +74,7 @@ jobs:
     name: Windows x86-64
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -116,11 +116,11 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/swarm.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64
           path: dist/swarm.exe
@@ -150,7 +150,7 @@ jobs:
             cargo_target: ""
             brew: cmake nasm pkg-config opus
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -226,13 +226,13 @@ jobs:
         shell: bash --noprofile --norc -eo pipefail {0}
         run: packaging/macos/delete-keychain.sh
 
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/Swarm-${{ matrix.arch }}-apple-darwin.app.zip
             dist/Swarm-${{ matrix.arch }}-apple-darwin.dmg
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}
           path: |
@@ -244,9 +244,9 @@ jobs:
     needs: windows
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: windows-x86_64
           path: packaging/windows/payload
@@ -257,11 +257,11 @@ jobs:
           SWARM_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: ./packaging/windows/build-installer.ps1
 
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/Swarm-x86_64-windows-setup.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64-setup
           path: dist/Swarm-x86_64-windows-setup.exe
@@ -276,9 +276,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: downloaded
           merge-multiple: true
@@ -297,13 +297,13 @@ jobs:
           SWARM_MINISIGN_SECRET: ${{ secrets.SWARM_MINISIGN_SECRET }}
         run: packaging/update/sign.sh
 
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/SHA256SUMS
 
       - name: Attest update signature
         if: hashFiles('dist/SHA256SUMS.minisig') != ''
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/SHA256SUMS.minisig
 
