@@ -3,9 +3,11 @@
 This is the design note for an iPhone build, and the description of the
 first slice that is in the tree now. The slice is a foreground app: the
 shared phone window, an identity created or restored on the phone, and
-text chat while the app is open. Calls, the camera, file picking,
+text chat while the app is open. Call audio, file picking,
 notifications and ringing are marked `TODO(ios)` and refuse with a
-sentence the window can show. Nothing here keeps the process alive
+sentence the window can show. The camera is AVFoundation: the back
+camera reads a QR code, and a call can use the front or the back.
+Nothing here keeps the process alive
 after iOS suspends it.
 
 Android is the model. `android/` is a thin wrapper around the same
@@ -30,10 +32,10 @@ Android, so the folder does not depend on a Unix home directory. The
 log is `.swarm/log` in the same place. The store is the same encrypted
 store as everywhere else.
 
-A call is placed by the real call code and then ended, because opening
-the microphone returns the `TODO(ios)` error. The other side sees the
-call end rather than hang. `SWARM_CAMERA=test` still draws a test
-pattern; a real camera is not opened.
+A call is placed by the real call code. Opening the microphone still
+returns the `TODO(ios)` error, so the call ends rather than hang. The
+camera does open: the back camera for a QR code, and the front or the
+back for a video call. `SWARM_CAMERA=test` still draws a test pattern.
 
 On any system that is not iOS the `swarm-ios` binary only prints how to
 build it, so `cargo test` on a computer still compiles the workspace.
@@ -48,6 +50,9 @@ That writes an unsigned simulator app to `target/ios/Swarm.app` and
 prints the path. `tools/build-ios.sh --device` is the same for an
 arm64 device, still unsigned. `ios/project.yml` is an XcodeGen spec
 that runs the same script, for someone who wants Xcode's Run button.
+Xcode exports `SDKROOT` into that script. The script drops it before
+Opus's `configure`, so an Intel Mac can build from Xcode in one step.
+A failed build puts `ios/Info.plist` back if a step changed it.
 The CI job runs the script for the simulator and does not sign.
 
 The bundle id is `SWARM_IOS_BUNDLE_ID`, default `net.pineview.swarm`.
@@ -107,6 +112,13 @@ nobody has yet watched a passphrase typed on it. That is the first
 thing to check on a simulator: the Android bug was a password field
 losing the last composed word.
 
+Slint's iOS backend already reads and writes
+`UIPasteboard.generalPasteboard`, which is how Copy on a chat line and
+a field's own paste work. The system Paste menu does not appear on a
+Slint text field, so the iPhone window has a Paste button beside the
+device link, a contact's code, the passphrase, the 12 recovery words,
+and the message box. Those buttons use the same pasteboard.
+
 ## Audio
 
 Calls are Opus at 48 kHz, already in `swarm-core`, with the echo
@@ -133,10 +145,11 @@ reason the Android script builds Opus first.
 ## Camera and video
 
 `app/src/camera_macos.rs` is AVFoundation on macOS. The iPhone capture
-session is the same framework with a different permission prompt and
-`UIKit` sample buffers. `app/src/camera_ios.rs` is the stub: it lists
-no cameras. The test pattern still works, because that path never
-opens a device.
+session is the same framework (`app/src/camera_ios.m`), with the iOS
+permission prompt and the phone's front and back cameras. Pictures are
+turned upright for how the phone is held. If the person has said no,
+the window says to allow Camera in Settings, not a technical error.
+The test pattern still works, because that path never opens a device.
 
 Video on the graphics chip goes through `swarm_core::video::Hardware`.
 Android's implementation is `media/src/video_android.rs` (MediaCodec,
@@ -323,7 +336,7 @@ real identity on a device build.
 | Notifications while the app is open | A small hook, User Notifications, the same shape as `notifyMessage`. They do not arrive once the app is suspended. |
 | Ringtone while the app is open | Play the samples `ringtone` already produces, through the audio session. |
 | Call audio | The Android microphone bridge, in `AVAudioSession` terms: the session, then the Core Audio stream `cpal` can open, then interruptions. Opus and the echo canceller stay. |
-| Camera | A port of `camera_macos.rs` onto the iOS capture session, plus the permission prompt. |
+| Camera | AVFoundation, in `camera_ios`. Back camera for a QR code, front or back for a call. Permission denied is a plain sentence. |
 | VideoToolbox | A new file the size of `video_android.rs`, plus decode. OpenH264 remains the fallback and is what a call would use until then. |
 | Screen sharing | ReplayKit, if a phone should share its screen at all. |
 | Multicast on a device | The sockets are already shared. The work is Apple's entitlement, a profile that contains it, and a device test. |

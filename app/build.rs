@@ -26,7 +26,8 @@ fn main() {
     let build = std::env::var("SWARM_BUILD_NUMBER").ok();
     let build_number = stamped_build_number(build.as_deref());
     println!("cargo:rustc-env=SWARM_BUILD_NUMBER={build_number}");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "macos" {
         println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
         let target = std::env::var("TARGET").expect("Cargo target");
         let minimum = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "14.0".into());
@@ -39,6 +40,29 @@ fn main() {
             &["AppKit", "AVFoundation", "ApplicationServices", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "ScreenCaptureKit"],
         );
     }
+    if os == "ios" {
+        println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
+        let target = std::env::var("TARGET").expect("Cargo target");
+        let (sdk, clang_target) = ios_clang_target(&target);
+        build_apple(sdk, &["-target", &clang_target], "swarm_ios", &["camera_ios", "clipboard_ios"], &["AVFoundation", "CoreMedia", "CoreVideo", "Foundation", "UIKit"]);
+    }
+}
+
+/// Clang's target for a Rust iOS triple. The simulator triples are not
+/// the names clang accepts (`aarch64-apple-ios-sim`, and `x86_64-apple-ios`
+/// which is the Intel simulator).
+#[allow(dead_code)]
+fn ios_clang_target(rust_target: &str) -> (&'static str, String) {
+    let simulator = rust_target.ends_with("-sim") || rust_target == "x86_64-apple-ios";
+    let arch = if rust_target.starts_with("aarch64") {
+        "arm64"
+    } else if rust_target.starts_with("x86_64") {
+        "x86_64"
+    } else {
+        panic!("unsupported iOS target {rust_target}");
+    };
+    let clang = if simulator { format!("{arch}-apple-ios16.0-simulator") } else { format!("{arch}-apple-ios16.0") };
+    (if simulator { "iphonesimulator" } else { "iphoneos" }, clang)
 }
 
 fn build_apple(sdk: &str, target_args: &[&str], library: &str, sources: &[&str], frameworks: &[&str]) {
@@ -52,6 +76,7 @@ fn build_apple(sdk: &str, target_args: &[&str], library: &str, sources: &[&str],
     let mut objects = Vec::new();
     for name in sources {
         let source = format!("src/{name}.m");
+        println!("cargo:rerun-if-changed={source}");
         let object = out.join(format!("{name}.o"));
         let status = Command::new("xcrun")
             .args(["--sdk", sdk, "clang"])

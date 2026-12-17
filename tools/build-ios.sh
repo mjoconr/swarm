@@ -90,8 +90,30 @@ ios_build_number() {
   printf '%s\n' "$build"
 }
 
+# The source Info.plist keeps Xcode's $(PRODUCT_...) placeholders. A
+# failed build, including Opus's configure, must not leave that file
+# rewritten. The built app's plist is a different path.
+guard_source_plist() {
+  local source="$ROOT/ios/Info.plist"
+  local backup
+  backup=$(mktemp "${TMPDIR:-/tmp}/swarm-info.XXXXXX")
+  cp "$source" "$backup"
+  # shellcheck disable=SC2064
+  trap 'if ! cmp -s "'"$source"'" "'"$backup"'"; then cp "'"$backup"'" "'"$source"'"; echo "Restored ios/Info.plist (a build step had changed it)." >&2; fi; rm -f "'"$backup"'"; true' EXIT
+}
+
+refuse_source_plist() {
+  local dest=$1
+  local source=$ROOT/ios/Info.plist
+  if [[ $dest -ef $source ]]; then
+    echo "Refusing to modify the source Info.plist at $source" >&2
+    exit 1
+  fi
+}
+
 if [[ $mode == stamp ]]; then
   plist="${TARGET_BUILD_DIR:?--stamp-version needs TARGET_BUILD_DIR}/${INFOPLIST_PATH:?--stamp-version needs INFOPLIST_PATH}"
+  refuse_source_plist "$plist"
   if [[ ! -f $plist ]]; then
     echo "No built Info.plist at $plist" >&2
     exit 1
@@ -103,9 +125,19 @@ if [[ $mode == stamp ]]; then
   exit 0
 fi
 
+guard_source_plist
+
 # Opus's own build (inside audiopus_sys) links whatever pkg-config finds.
 # On a Mac that is the Homebrew library, which is the wrong platform, so
 # Opus is built here for the iOS SDK and the crate is pointed at it.
+#
+# Xcode's Run Script exports SDKROOT (and CC, CFLAGS, CPP, ...) for the
+# app target. Opus's configure then runs its C preprocessor check without
+# -arch. On an Intel Mac that is x86_64 against the iPhoneOS SDK, which
+# fails: configure: error: C preprocessor "/lib/cpp" fails sanity check.
+# Drop that environment inside the build and pass the iOS SDK only
+# through the flags below. Unsetting SDKROOT before configure is what
+# makes a one-step Xcode build work.
 build_opus() {
   local cargo_target=$1 sdk=$2 arch=$3 min_flag=$4
   local deps=$ROOT/target/ios-deps/$cargo_target
@@ -157,10 +189,19 @@ build_opus() {
         export PATH="$libtool_bin:$PATH"
       fi
     fi
+    # See build_opus. Xcode's compiler environment must not reach configure.
+    unset SDKROOT CC CXX CPP CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LD || true
+    unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH || true
+    unset MACOSX_DEPLOYMENT_TARGET || true
     sh autogen.sh >/dev/null
     export IPHONEOS_DEPLOYMENT_TARGET=$MIN_OS
-    export CC=$clang
+    export CC="$clang"
     export CFLAGS="-arch $arch -isysroot $sdk_path $min_flag -O2 -fPIC"
+    export CPPFLAGS="-arch $arch -isysroot $sdk_path $min_flag"
+    # configure's preprocessor check uses CPP and CPPFLAGS, not CFLAGS.
+    # Without -arch here it falls through to /lib/cpp and fails on an
+    # Intel Mac whose SDKROOT was the iPhoneOS SDK.
+    export CPP="$clang -E"
     export LDFLAGS="-arch $arch -isysroot $sdk_path $min_flag"
     export AR
     AR=$(xcrun --find ar)
@@ -181,6 +222,10 @@ build_opus() {
 cargo_one() {
   local cargo_target=$1 sdk=$2 arch=$3 min_flag=$4 release_flag=$5
   rustup target add "$cargo_target" >/dev/null
+  # A leaked SDKROOT makes host build scripts compile against the iOS SDK,
+  # and makes Opus's configure fail its preprocessor check. build_opus
+  # drops it again inside its own shell.
+  unset SDKROOT || true
   build_opus "$cargo_target" "$sdk" "$arch" "$min_flag"
   # shellcheck disable=SC1091
   . "$ROOT/tools/remap.sh"
@@ -225,6 +270,7 @@ write_plist() {
   local dest=$1 executable=$2 version build
   version=$(ios_version)
   build=$(ios_build_number)
+  refuse_source_plist "$dest"
   BUNDLE_ID=$BUNDLE_ID EXECUTABLE_NAME=$executable MARKETING_VERSION=$version \
     CURRENT_PROJECT_VERSION=$build PRODUCT_NAME=Swarm OUT=$dest python3 -c '
 import os

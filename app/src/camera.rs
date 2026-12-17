@@ -1,6 +1,6 @@
 //! Webcam capture for the TUI's camera preview (`w`) and video calls:
-//! V4L2 on Linux, Media Foundation on Windows, AVFoundation on macOS,
-//! and Camera2 on Android. iOS (`camera_ios`) lists none yet.
+//! V4L2 on Linux, Media Foundation on Windows, AVFoundation on macOS
+//! and iOS, and Camera2 on Android.
 //! Like audio, capture belongs to the front end — core
 //! will only ever see frames handed to it.
 //!
@@ -31,7 +31,7 @@ mod avfoundation;
 mod ios;
 
 use anyhow::Result;
-#[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "macos", target_os = "ios")))]
 use anyhow::bail;
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -197,7 +197,7 @@ fn look_for_cameras() -> Vec<Found> {
 
 /// Names and how each is opened, as `Found`: a name shared with one
 /// before it gets a number ("C922 2").
-#[cfg_attr(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos", target_os = "ios")), allow(dead_code))]
 fn numbered(cameras: Vec<(String, String)>) -> Vec<Found> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -211,7 +211,7 @@ fn numbered(cameras: Vec<(String, String)>) -> Vec<Found> {
 
 /// The camera a QR code's read with: the first facing away (a phone's
 /// back camera) — a call's is usually the one facing you. None: as a call.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 fn for_reading(found: &[Found]) -> Option<&Found> {
     found.iter().find(|f| f.name.starts_with("back camera"))
 }
@@ -230,7 +230,7 @@ pub fn chosen_trouble() -> Option<String> {
 }
 
 /// The chosen camera, if it started; why not noted otherwise.
-#[cfg(any(target_os = "linux", windows, target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", windows, target_os = "android", target_os = "macos", target_os = "ios"))]
 fn chosen_started(started: Result<Camera>) -> Option<Camera> {
     let trouble = started.as_ref().err().map(|e| format!("{e:#}"));
     if let Ok(mut noted) = CHOSEN_TROUBLE.lock() {
@@ -437,6 +437,12 @@ impl Camera {
                 return Ok(camera);
             }
         }
+        #[cfg(target_os = "ios")]
+        if std::env::var("SWARM_CAMERA").map_or(true, |s| s.is_empty()) {
+            if let Some(Ok(camera)) = for_reading(&found()).map(|back| Camera::start_ios(Some(back.open.clone()), best_size())) {
+                return Ok(camera);
+            }
+        }
         Camera::open()
     }
 
@@ -452,8 +458,7 @@ impl Camera {
     pub fn open_at(want: Size) -> Result<Camera> {
         let choice = std::env::var("SWARM_CAMERA").ok().filter(|s| !s.is_empty());
         let in_settings = || chosen().and_then(|name| found().into_iter().find(|camera| camera.name == name));
-        // iOS (and any other target with no camera yet) never calls this.
-        #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
         let _ = &in_settings;
         match choice.as_deref() {
             Some("test") => Ok(Camera::start_test_pattern(want, false)),
@@ -483,7 +488,12 @@ impl Camera {
                 None => Camera::start_avfoundation(None, want),
             },
             #[cfg(target_os = "ios")]
-            _ => bail!("TODO(ios): no camera yet. AVFoundation isn't wired up. SWARM_CAMERA=test shows a test pattern"),
+            Some(other) => Camera::start_ios(Some(other.to_string()), want),
+            #[cfg(target_os = "ios")]
+            None => match in_settings().map(|camera| Camera::start_ios(Some(camera.open), want)).and_then(chosen_started) {
+                Some(camera) => Ok(camera),
+                None => Camera::start_ios(None, want),
+            },
             #[cfg(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos", target_os = "ios")))]
             _ => bail!("cameras aren't supported on this system yet — SWARM_CAMERA=test shows a test pattern"),
             #[cfg(target_os = "linux")]
@@ -666,6 +676,16 @@ impl Camera {
         let (started, thread) = android::start(choice, want, latest.clone(), captured.clone(), stop.clone())?;
         let info = CameraInfo { device: started.device, name: started.name, width: started.width, height: started.height, format: "YUV_420_888".into(), faces_away: started.faces_away };
         Ok(Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread) })
+    }
+
+    #[cfg(target_os = "ios")]
+    fn start_ios(choice: Option<String>, want: Size) -> Result<Camera> {
+        let latest = watch::Sender::new(None);
+        let captured = Arc::new(Captured::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let opened = Instant::now();
+        let (info, thread) = ios::start(choice, want, latest.clone(), captured.clone(), stop.clone())?;
+        Ok(Camera { info, asked: want, opened, latest, captured, stop, thread: Some(thread) })
     }
 
     #[cfg(target_os = "macos")]
@@ -866,6 +886,20 @@ fn yuyv_to_i420(buf: &[u8], width: usize, height: usize, stride: usize) -> Frame
     Frame::i420(width, height, data)
 }
 
+/// What to say when iOS won't open the camera. Plain words: the person
+/// can follow them. `code` is what `swarm_camera_authorize` returns
+/// when it isn't a yes. Shown on its own, or after "couldn't open the
+/// camera:".
+#[cfg(any(target_os = "ios", test))]
+fn ios_refused(code: i32) -> &'static str {
+    match code {
+        -2 => "Swarm isn't set up to use the camera",
+        -1 => "Allow the camera when iPhone asks, then try again",
+        -3 => "The camera isn't available on this iPhone",
+        _ => "Allow the camera in Settings. Tap Swarm, then turn Camera on",
+    }
+}
+
 /// How far the phone's screen is turned (see `turn_for`), as the app
 /// last said.
 static DISPLAY_ROTATION: AtomicU32 = AtomicU32::new(0);
@@ -984,6 +1018,20 @@ fn turn_plane(plane: Plane, w: usize, h: usize, turn: u32, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// iOS says why the camera wasn't opened in words a person can follow.
+    #[test]
+    fn an_iphone_refused_the_camera_in_plain_words() {
+        for code in [-3, -2, -1, 0, 4] {
+            let said = ios_refused(code);
+            assert!(!said.to_ascii_lowercase().contains("todo"), "{said}");
+            assert!(!said.contains("AVFoundation") && !said.contains("SWARM_CAMERA"), "{said}");
+        }
+        assert_eq!(ios_refused(0), "Allow the camera in Settings. Tap Swarm, then turn Camera on");
+        assert_eq!(ios_refused(-1), "Allow the camera when iPhone asks, then try again");
+        assert_eq!(ios_refused(-3), "The camera isn't available on this iPhone");
+        assert_eq!(ios_refused(-2), "Swarm isn't set up to use the camera");
+    }
 
     /// A phone's cameras by the names a call's list gives them; others
     /// by their own.

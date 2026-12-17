@@ -345,13 +345,14 @@ export component PhoneWindow inherits Window {
                     padding: 8px; spacing: 6px;
                     Panel { title: "Your posts · anyone"; detail: App.me.followers-text; vertical-stretch: 1; PostList { touch: true; posts: App.my-public; empty: "nothing yet"; } }
                     Panel { title: "Your posts · contacts only"; vertical-stretch: 1; PostList { touch: true; posts: App.my-private; empty: "nothing yet"; } }
-                    TypingBox {
+                    post-box := TypingBox {
                         title: "New post"; placeholder: "Write a post"; enter-sends: false; lines-high: 100px;
                         text <=> post-draft; focus-token: post-token;
                         done-typing => { focus-keys(); }
                     }
                     HorizontalLayout {
                         spacing: 6px; alignment: end;
+                        if Look.ios: Button { text: "Paste"; clicked => { post-box.paste-clipboard(); } }
                         Button { text: "Post to contacts"; enabled: post-draft != ""; clicked => { App.post(post-draft, false); post-draft = ""; focus-keys(); } }
                         Button { text: "Post to anyone"; enabled: post-draft != ""; clicked => { App.post(post-draft, true); post-draft = ""; focus-keys(); } }
                     }
@@ -371,7 +372,8 @@ export component PhoneWindow inherits Window {
                     if App.peer.tab == 0 && App.peer.state != PeerState.removed: HorizontalLayout {
                         spacing: 6px;
                         VerticalLayout { alignment: end; Button { text: "File"; clicked => { App.send-file(); } } }
-                        TypingBox {
+                        if Look.ios: VerticalLayout { alignment: end; Button { text: "Paste"; clicked => { composer.paste-clipboard(); } } }
+                        composer := TypingBox {
                             horizontal-stretch: 1;
                             placeholder: "Message " + App.peer.name; text <=> draft;
                             send(t) => { App.send(t); } done-typing => { focus-keys(); }
@@ -396,7 +398,8 @@ export component PhoneWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 6px;
-                        TypingBox {
+                        if Look.ios: VerticalLayout { alignment: end; Button { text: "Paste"; clicked => { group-composer.paste-clipboard(); } } }
+                        group-composer := TypingBox {
                             horizontal-stretch: 1;
                             placeholder: "Message " + App.channel.name; text <=> draft;
                             send(t) => { App.send(t); } done-typing => { focus-keys(); }
@@ -466,11 +469,11 @@ export component PhoneWindow inherits Window {
 
                 if peer-form != 0: Page {
                     if peer-form == 1: CodeScanner { }
-                                Labelled { label: peer-form == 2 ? "Their new code (paste a swarm: code they've sent)" : "Their code (paste a swarm: code)"; exact: true; text <=> f-code; }
+                                Labelled { label: peer-form == 2 ? "Their new code (paste a swarm: code they've sent)" : "Their code (paste a swarm: code)"; exact: true; paste: true; text <=> f-code; }
                                 if code-read.note != "": Text { text: code-read.note; wrap: word-wrap; font-size: 12px; color: code-read.ok ? Dim.text : Roles.status(NoteKind.warning); }
                     if peer-form != 3: Labelled { label: "Name"; text <=> f-name; }
-                    Labelled { label: "Address (several separated by commas)"; exact: true; text <=> f-address; }
-                    Labelled { label: "Public key"; exact: true; text <=> f-key; }
+                    Labelled { label: "Address (several separated by commas)"; exact: true; paste: true; text <=> f-address; }
+                    Labelled { label: "Public key"; exact: true; paste: true; text <=> f-key; }
                     if peer-form != 3: Labelled { label: "Cover rate (e.g. 64k, or 64k require)"; exact: true; text <=> f-cover; }
                     if peer-form == 2: Labelled { label: "Save their files to this folder without asking (blank: ask)"; exact: true; text <=> f-receive; }
                     HorizontalLayout {

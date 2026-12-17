@@ -362,6 +362,10 @@ where
     let weak = ui.as_weak();
     ui.global::<App>().on_command_for(move |text| weak.upgrade().map_or(KeyCommand::None, |ui| keys::command_for(&ui.global::<App>(), &text)));
     ui.global::<App>().on_read_code(|text, key| read_code(&text, &key));
+    ui.global::<App>().on_clipboard_text(|| swarm_app::clipboard::get().unwrap_or_default().into());
+    ui.global::<App>().on_copy_text(|text| {
+        swarm_app::clipboard::set(&text);
+    });
     ui.global::<App>().on_complete_name(|text| snapshot::complete_name(&text));
     let weak = ui.as_weak();
     ui.global::<App>().on_chat_text(move |from, to| {
@@ -484,7 +488,9 @@ pub fn run_ios() -> anyhow::Result<()> {
         }
         std::env::set_var("SWARM_LOG", &log);
     }
-    run_in(PhoneWindow::new()?, None, false)
+    let window = PhoneWindow::new()?;
+    window.global::<Look>().set_ios(true);
+    run_in(window, None, false)
 }
 
 /// The window the controller drives, whichever it is: what it shows is

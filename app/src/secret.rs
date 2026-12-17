@@ -11,6 +11,11 @@ use crate::launch::{self, UnlockFailed};
 
 const SERVICE: &str = "com.cwne88.swarm";
 
+/// Where the passphrase is kept, in a sentence: a phone, or a computer.
+fn place() -> &'static str {
+    if cfg!(target_os = "ios") { "phone" } else { "computer" }
+}
+
 /// Where a remembered passphrase is kept. Tests use a memory one; the
 /// app uses the operating system's.
 pub trait Store {
@@ -104,7 +109,7 @@ pub fn open_with(path: &Path, store: &impl Store) -> Result<Option<Identity>, St
         Ok(identity) => Ok(Some(identity)),
         Err(UnlockFailed::WrongPassphrase) => {
             let _ = store.forget();
-            Err("the passphrase remembered on this computer no longer opens Swarm".into())
+            Err(format!("the passphrase remembered on this {} no longer opens Swarm", place()))
         }
         Err(UnlockFailed::Other(e)) => Err(format!("{e:#}")),
     }
@@ -120,7 +125,7 @@ pub fn keep(passphrase: &str, remember: bool, at_login: bool) -> Option<String> 
     let mut notes = Vec::new();
     if remember {
         if let Err(e) = save(passphrase) {
-            notes.push(format!("the passphrase couldn't be saved in this computer's keychain: {e}"));
+            notes.push(format!("the passphrase couldn't be saved on this {}: {e}", place()));
         }
     }
     if at_login {
