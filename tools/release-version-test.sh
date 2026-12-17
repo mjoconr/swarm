@@ -100,8 +100,19 @@ grep -q 'Set :CFBundleVersion $build' "$root/tools/build-ios.sh" || fail "the iP
 grep -q 'CURRENT_PROJECT_VERSION=$build' "$root/tools/build-ios.sh" || fail "the iPhone plist build is not the build number"
 grep -q 'CFBundleShortVersionString' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost CFBundleShortVersionString"
 grep -q 'CFBundleVersion' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost CFBundleVersion"
+grep -q 'CFBundleDisplayName' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost the display name"
+grep -q 'UIApplicationSceneManifest' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost the scene manifest"
+grep -q 'SlintWindowSceneDelegate' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost SlintWindowSceneDelegate"
+grep -q 'NSCameraUsageDescription' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost the camera reason"
+grep -q 'NSMicrophoneUsageDescription' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost the microphone reason"
+grep -q 'NSLocalNetworkUsageDescription' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost the local network reason"
 grep -q -- '--stamp-version' "$root/ios/project.yml" || fail "Xcode does not stamp the iPhone version"
 grep -q 'CURRENT_PROJECT_VERSION: "0"' "$root/ios/project.yml" || fail "the iPhone project build number is not 0"
+grep -q 'INFOPLIST_FILE: Info.plist' "$root/ios/project.yml" || fail "xcodegen is not pointed at the hand-written Info.plist"
+grep -q 'GENERATE_INFOPLIST_FILE: NO' "$root/ios/project.yml" || fail "Xcode would generate an Info.plist over the hand-written one"
+if grep -Eq '^[[:space:]]+info:' "$root/ios/project.yml"; then
+  fail "ios/project.yml info key makes xcodegen overwrite Info.plist"
+fi
 
 iss=$root/packaging/windows/swarm.iss
 grep -q 'AppVersion={#MyAppVersion}' "$iss" || fail "AppVersion is not MyAppVersion"

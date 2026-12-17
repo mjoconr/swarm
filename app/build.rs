@@ -44,7 +44,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
         let target = std::env::var("TARGET").expect("Cargo target");
         let (sdk, clang_target) = ios_clang_target(&target);
-        build_apple(sdk, &["-target", &clang_target], "swarm_ios", &["camera_ios", "clipboard_ios"], &["AVFoundation", "CoreMedia", "CoreVideo", "Foundation", "UIKit"]);
+        build_apple(sdk, &["-target", &clang_target], "swarm_ios", &["camera_ios", "clipboard_ios"], &["AVFoundation", "Accelerate", "CoreMedia", "CoreVideo", "Foundation", "UIKit"]);
     }
 }
 

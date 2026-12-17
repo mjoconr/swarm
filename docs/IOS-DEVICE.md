@@ -58,6 +58,10 @@ works while the app is open.
        xcodegen generate
        open Swarm.xcodeproj
 
+   `xcodegen generate` leaves `Info.plist` as it is. The scene manifest,
+   the camera, microphone and local-network reasons, and the display
+   name live in that file.
+
 5. Select the Swarm target, then Signing & Capabilities. Leave
    "Automatically manage signing" on. The team should already be
    `D4M4UVCKA6` and the bundle identifier `net.pineview.swarm`. If
