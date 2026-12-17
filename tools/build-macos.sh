@@ -207,14 +207,20 @@ fi
 if [[ ${min_os%%.*} -lt ${minimum_supported_os%%.*} ]]; then
   min_os=$minimum_supported_os
 fi
-# A release tag (SWARM_RELEASE_VERSION=v4.0.5) is the bundle version.
-# Anything else is the Cargo version. Both strings are three numbers:
-# Apple rejects anything else at notarization, and this is written
-# before the bundle is signed.
+# A release tag (SWARM_RELEASE_VERSION=v4.0.5) is the short version
+# (CFBundleShortVersionString). Anything else is the Cargo version.
+# CFBundleVersion is the build number (SWARM_BUILD_NUMBER, or 0): one
+# integer that only goes up. Apple rejects anything else at
+# notarization, and both are written before the bundle is signed.
 . tools/release-version.sh
 version=$(release_version cli/Cargo.toml)
+build=$(build_number)
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "Refusing a bundle version Apple would reject: ${version:-empty}" >&2
+  exit 1
+fi
+if [[ ! "$build" =~ ^[0-9]+$ ]]; then
+  echo "Refusing a bundle build number Apple would reject: ${build:-empty}" >&2
   exit 1
 fi
 
@@ -272,7 +278,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>$version</string>
   <key>CFBundleVersion</key>
-  <string>$version</string>
+  <string>$build</string>
   <key>LSMinimumSystemVersion</key>
   <string>$min_os</string>
   <key>NSCameraUsageDescription</key>

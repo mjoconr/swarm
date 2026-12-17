@@ -8,11 +8,12 @@
 /// The Help tab, the manual and `swarm --version` show it with the version.
 pub const BUILT: &str = env!("SWARM_BUILT");
 
-/// Swarm's version and when this build was made.
-/// A tag build is that tag: "4.0.5 (built YYYY-MM-DD HH:MM)".
-/// Any other build is the Cargo package version. The updater compares
-/// `update::FULL_VERSION`, which is this version without the date.
-pub const VERSION: &str = concat!(env!("SWARM_VERSION"), " (built ", env!("SWARM_BUILT"), ")");
+/// Swarm's version, its build number, and when this build was made.
+/// A tag build is that tag: "4.0.5 (152) (built YYYY-MM-DD HH:MM)".
+/// Any other build is the Cargo package version. The number in brackets
+/// is the Actions run number, or 0 for a local build. The updater compares
+/// `update::FULL_VERSION`, which is this version without the number or the date.
+pub const VERSION: &str = concat!(env!("SWARM_VERSION"), " (", env!("SWARM_BUILD_NUMBER"), ") (built ", env!("SWARM_BUILT"), ")");
 
 pub mod actions;
 pub mod addrs;
@@ -84,7 +85,7 @@ mod tests {
 
     #[test]
     fn the_shown_version_is_the_full_stamp_and_the_build_date() {
-        assert_eq!(VERSION, format!("{} (built {})", update::FULL_VERSION, BUILT));
+        assert_eq!(VERSION, format!("{} ({}) (built {})", update::FULL_VERSION, env!("SWARM_BUILD_NUMBER"), BUILT));
         assert_eq!(manual::version(), format!("Version {VERSION}"));
         assert_eq!(update::FULL_VERSION, env!("SWARM_VERSION"));
         // The updater compares the bare stamp. The date around it is not a release.
@@ -114,5 +115,27 @@ mod version_stamp {
         assert_eq!(stamped_version(Some("v"), "4.0.0"), "4.0.0");
         assert_eq!(stamped_version(Some("not-a-version"), "4.0.0"), "4.0.0");
         assert_eq!(stamped_version(Some("V4.0.5"), "4.0.0"), "4.0.0");
+    }
+
+    #[test]
+    fn the_build_number_is_digits_or_zero() {
+        assert_eq!(stamped_build_number(Some("152")), "152");
+        assert_eq!(stamped_build_number(Some("  152  ")), "152");
+        assert_eq!(stamped_build_number(Some("152\n")), "152");
+        assert_eq!(stamped_build_number(Some("\n152\n")), "152");
+        assert_eq!(stamped_build_number(Some("0152")), "152");
+        assert_eq!(stamped_build_number(Some("000152")), "152");
+        assert_eq!(stamped_build_number(Some("1")), "1");
+        assert_eq!(stamped_build_number(Some("0")), "0");
+        assert_eq!(stamped_build_number(Some("00")), "0");
+        assert_eq!(stamped_build_number(Some("")), "0");
+        assert_eq!(stamped_build_number(Some("   ")), "0");
+        assert_eq!(stamped_build_number(Some("4.0.9")), "0");
+        assert_eq!(stamped_build_number(Some("v152")), "0");
+        assert_eq!(stamped_build_number(Some("-1")), "0");
+        assert_eq!(stamped_build_number(Some("152abc")), "0");
+        assert_eq!(stamped_build_number(Some("15\n2")), "0");
+        assert_eq!(stamped_build_number(Some("+152")), "0");
+        assert_eq!(stamped_build_number(None), "0");
     }
 }

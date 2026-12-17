@@ -52,9 +52,12 @@ The CI job runs the script for the simulator and does not sign.
 
 The bundle id is `SWARM_IOS_BUNDLE_ID`, default `net.pineview.swarm`.
 The minimum iOS version is 16, in the script, in `ios/Info.plist`, and
-in `ios/project.yml`. The version in the built Info.plist is
-`SWARM_RELEASE_VERSION` when that is three numbers (the same rule as
-the Mac bundle and the APK), and `ios/Cargo.toml` otherwise.
+in `ios/project.yml`. The short version in the built Info.plist
+(`CFBundleShortVersionString`) is `SWARM_RELEASE_VERSION` when that is
+three numbers (the same rule as the Mac bundle and the APK), and
+`ios/Cargo.toml` otherwise. The build (`CFBundleVersion`) is
+`SWARM_BUILD_NUMBER`, the GitHub Actions run number, or 0 when that
+is unset. The Mac bundle uses the same pair.
 
 ## How Slint runs on iOS
 

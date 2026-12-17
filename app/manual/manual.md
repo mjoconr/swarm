@@ -259,7 +259,7 @@ This manual is built into Swarm, so it is always with the program, on every devi
 - **In the terminal interface** – 5, ? or F1 opens it. Up and Down choose a section, Page Up and Page Down scroll the page, and Esc goes back. Pictures are shown in the window and on the phone; the terminal says where one is.
 - **On the command line** – `swarm manual` prints the whole manual, to read with a pager (`swarm manual | less`) or keep as a file.
 In a group, /help lists its commands, and on the command line `swarm help <command>` explains any command.
-The manual starts with this copy's version and when it was built. `swarm --version` prints the same line. If something works on one of your devices but not another, check they have the same version.
+The manual starts with this copy's version, the build number in brackets, and when it was built. `swarm --version` prints the same line. If something works on one of your devices but not another, check they have the same version.
 
 # User profile and settings
 
@@ -738,5 +738,5 @@ Every command reads the passphrase from standard input. When a Swarm is already 
 | `swarm device list / add / rename / remove / relay / address / answer / control` | your devices |
 | `swarm video-check` | test video on this computer's graphics chip |
 | `swarm manual` | print this manual |
-| `swarm --version` | this copy's version, and when it was built |
+| `swarm --version` | this copy's version, the build number, and when it was built |
 | `swarm help <command>` | explains any of them |

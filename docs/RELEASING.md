@@ -229,6 +229,13 @@ pre-release is ignored. A tag build stamps `SWARM_RELEASE_VERSION` from
 the tag, so the binary knows which release it is even when
 `Cargo.toml` still says an older patch.
 
+The Mac About box shows that short version and then the build number
+in brackets, as in "Version 4.0.9 (152)". `CFBundleShortVersionString`
+stays the tag. `CFBundleVersion` is `SWARM_BUILD_NUMBER`, which the
+workflow sets from `github.run_number`, so the number only goes up.
+A build that is not on Actions uses 0. The iPhone app writes the same
+two strings. The updater still compares the short version only.
+
 The secret is `SWARM_MINISIGN_SECRET`. It is the whole secret-key file
 from minisign, generated with no password so the workflow can sign
 without a prompt. The matching public key is committed as

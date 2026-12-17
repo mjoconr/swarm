@@ -1,5 +1,6 @@
 #!/bin/bash
 # The bundle version: a v1.2.3 tag, otherwise the Cargo package version.
+# The build number: the Actions run number, otherwise 0.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -37,6 +38,36 @@ check 4.0.0 4a0b5
 check 4.0.0 4.0.5extra
 check 4.0.0 1.2.3.4
 
+check_build() {
+  local expect=$1
+  shift
+  local got
+  got=$(SWARM_BUILD_NUMBER="$1" build_number)
+  [[ $got == "$expect" ]] || fail "SWARM_BUILD_NUMBER=${1-<unset>} -> '$got', expected $expect"
+}
+
+check_build 152 152
+check_build 152 '  152  '
+check_build 152 $'152\n'
+check_build 152 $'\n152\n'
+check_build 152 0152
+check_build 152 000152
+check_build 1 1
+check_build 0 0
+check_build 0 00
+check_build 0 ''
+check_build 0 '   '
+check_build 0 4.0.9
+check_build 0 v152
+check_build 0 -1
+check_build 0 152abc
+check_build 0 $'15\n2'
+check_build 0 +152
+
+unset SWARM_BUILD_NUMBER
+got=$(build_number)
+[[ $got == 0 ]] || fail "unset build number -> '$got', expected 0"
+
 unset SWARM_RELEASE_VERSION
 got=$(release_version "$cargo")
 [[ $got == 4.0.0 ]] || fail "unset -> '$got', expected the Cargo version 4.0.0"
@@ -55,14 +86,22 @@ fi
 # The Mac bundle, the installer, the APK and the iPhone app all ask this
 # script (or, on Windows, the same three-number rule) for the version they show.
 grep -q 'release_version cli/Cargo.toml' "$root/tools/build-macos.sh" || fail "build-macos.sh does not stamp the bundle version"
+grep -q 'build_number' "$root/tools/build-macos.sh" || fail "build-macos.sh does not stamp the build number"
 grep -q 'CFBundleShortVersionString' "$root/tools/build-macos.sh" || fail "Info.plist lost CFBundleShortVersionString"
 grep -q 'CFBundleVersion' "$root/tools/build-macos.sh" || fail "Info.plist lost CFBundleVersion"
+grep -q '<string>$version</string>' "$root/tools/build-macos.sh" || fail "CFBundleShortVersionString is not the release version"
+grep -q '<string>$build</string>' "$root/tools/build-macos.sh" || fail "CFBundleVersion is not the build number"
 grep -q 'release_version android/Cargo.toml' "$root/tools/build-android.sh" || fail "build-android.sh does not stamp versionName"
 grep -q 'android:versionName=' "$root/tools/build-android.sh" || fail "build-android.sh does not write versionName"
 grep -q 'release_version ios/Cargo.toml' "$root/tools/build-ios.sh" || fail "build-ios.sh does not stamp the bundle version"
+grep -q 'ios_build_number' "$root/tools/build-ios.sh" || fail "build-ios.sh does not stamp the build number"
+grep -q 'Set :CFBundleShortVersionString $version' "$root/tools/build-ios.sh" || fail "the iPhone short version is not the release version"
+grep -q 'Set :CFBundleVersion $build' "$root/tools/build-ios.sh" || fail "the iPhone build number is not CFBundleVersion"
+grep -q 'CURRENT_PROJECT_VERSION=$build' "$root/tools/build-ios.sh" || fail "the iPhone plist build is not the build number"
 grep -q 'CFBundleShortVersionString' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost CFBundleShortVersionString"
 grep -q 'CFBundleVersion' "$root/ios/Info.plist" || fail "the iPhone Info.plist lost CFBundleVersion"
 grep -q -- '--stamp-version' "$root/ios/project.yml" || fail "Xcode does not stamp the iPhone version"
+grep -q 'CURRENT_PROJECT_VERSION: "0"' "$root/ios/project.yml" || fail "the iPhone project build number is not 0"
 
 iss=$root/packaging/windows/swarm.iss
 grep -q 'AppVersion={#MyAppVersion}' "$iss" || fail "AppVersion is not MyAppVersion"
@@ -70,5 +109,8 @@ grep -q 'VersionInfoVersion={#MyAppVersion}' "$iss" || fail "the installer file 
 grep -q 'VersionInfoProductVersion={#MyAppVersion}' "$iss" || fail "the installer product version is not MyAppVersion"
 grep -q '/DMyAppVersion=' "$root/packaging/windows/build-installer.ps1" || fail "the installer script does not pass /DMyAppVersion"
 grep -q 'SWARM_RELEASE_VERSION' "$root/.github/workflows/release.yml" || fail "release.yml does not set SWARM_RELEASE_VERSION"
+build_lines=$(grep -c 'SWARM_BUILD_NUMBER: ${{ github.run_number }}' "$root/.github/workflows/release.yml" || true)
+[[ $build_lines -ge 3 ]] || fail "release.yml passes the build number $build_lines times, expected the Linux, Windows and macOS jobs"
+grep -q 'SWARM_BUILD_NUMBER: ${{ github.run_number }}' "$root/.github/workflows/ci.yml" || fail "ci.yml does not pass github.run_number as SWARM_BUILD_NUMBER"
 
 echo "release version ok"

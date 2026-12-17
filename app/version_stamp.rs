@@ -12,3 +12,24 @@ pub fn stamped_version(release: Option<&str>, cargo: &str) -> String {
     });
     stamped.unwrap_or_else(|| cargo.to_string())
 }
+
+/// Build number stamped beside the version (`SWARM_BUILD_NUMBER`).
+///
+/// CI sets this from the GitHub Actions run number. A string of digits
+/// is kept, with leading zeros removed, so it only goes up and is a
+/// legal `CFBundleVersion`. Anything else, including unset, is `0`.
+/// The updater does not compare this. `tools/release-version.sh` uses
+/// the same rule for the Mac and iPhone bundles.
+pub fn stamped_build_number(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return "0".into();
+    };
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return "0".into();
+    }
+    match raw.trim_start_matches('0') {
+        "" => "0".into(),
+        trimmed => trimmed.to_string(),
+    }
+}

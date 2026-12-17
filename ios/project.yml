@@ -18,10 +18,11 @@ settings:
   base:
     PRODUCT_BUNDLE_IDENTIFIER: net.pineview.swarm
     PRODUCT_NAME: Swarm
-    # Cargo fallback shown in the target. The built Info.plist is rewritten
-    # from SWARM_RELEASE_VERSION (or this version) by --stamp-version.
+    # Cargo fallback shown in the target. --stamp-version rewrites the
+    # short version from SWARM_RELEASE_VERSION (or this version) and the
+    # build number from SWARM_BUILD_NUMBER (or 0).
     MARKETING_VERSION: "4.0.0"
-    CURRENT_PROJECT_VERSION: "4.0.0"
+    CURRENT_PROJECT_VERSION: "0"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     TARGETED_DEVICE_FAMILY: "1,2"
     DEVELOPMENT_TEAM: D4M4UVCKA6
