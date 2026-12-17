@@ -23,6 +23,7 @@ pub mod avatar;
 pub mod calls;
 pub mod camera;
 pub mod chat;
+pub mod clipboard;
 pub mod colours;
 pub mod contact;
 pub mod commands;

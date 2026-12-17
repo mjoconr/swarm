@@ -1454,7 +1454,7 @@ impl State {
                 self.refresh();
             }
             Action::ForgetPassphrase => match swarm_app::secret::forget() {
-                Ok(()) => self.say(Note::info("the passphrase is no longer remembered on this computer")),
+                Ok(()) => self.say(Note::info(if cfg!(target_os = "ios") { "the passphrase is no longer remembered on this phone" } else { "the passphrase is no longer remembered on this computer" })),
                 Err(e) => self.say(Note::error(format!("couldn't forget the passphrase: {e}"))),
             },
             Action::OpenPrivacy(which) => {

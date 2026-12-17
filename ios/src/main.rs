@@ -1,8 +1,8 @@
 //! The iPhone app. On iOS it opens the shared phone window (the same one
 //! Android uses) and leaves the platform pieces that are still to be
 //! written as explicit gaps: links, the ringtone, notifications, and
-//! CallKit. Camera, call audio, file picking and VideoToolbox are
-//! refused in `swarm-app` with the same `TODO(ios)` mark.
+//! CallKit. Call audio, file picking and VideoToolbox are refused in
+//! `swarm-app` with the same `TODO(ios)` mark. The camera is AVFoundation.
 //!
 //! On any other system the binary only says how to build the real one.
 

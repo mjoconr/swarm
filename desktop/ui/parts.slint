@@ -219,6 +219,8 @@ export global Tip {
 // one thing at a time, and tapped rather than pointed at.
 export global Look {
     in-out property <bool> phone;
+    // The iPhone app: Paste buttons, and wording that isn't a computer's.
+    in-out property <bool> ios;
 }
 
 // A setting's name: the mouse over it (a tap, on a phone) shows its help
@@ -529,10 +531,55 @@ export component Labelled inherits VerticalLayout {
     in property <string> label;
     in-out property <string> text;
     in property <bool> exact;
+    // A Paste button beside it, on iPhone.
+    in property <bool> paste;
     spacing: 4px;
     Text { text: label; color: Dim.text; font-size: 12px; }
-    edit := LineEdit { text <=> root.text; input-method-hints: root.exact ? Typing.exact : Typing.name; }
+    HorizontalLayout {
+        spacing: 8px;
+        edit := LineEdit { text <=> root.text; input-method-hints: root.exact ? Typing.exact : Typing.name; horizontal-stretch: 1; }
+        if Look.ios && root.paste: Button {
+            text: "Paste";
+            clicked => {
+                let t = App.clipboard-text();
+                if (t != "") { root.text = t; }
+            }
+        }
+    }
     public function focus-it() { edit.focus(); }
+}
+
+// A single line with Paste beside it on iPhone. Slint doesn't show the
+// system Paste menu there, so the button reads the clipboard.
+export component Pastable inherits HorizontalLayout {
+    in-out property <string> text;
+    in property <InputType> kind: InputType.text;
+    in property <string> placeholder;
+    in property <InputMethodHints> hints: Typing.exact;
+    in property <bool> focus-now;
+    property <string> hint;
+    callback accepted();
+    spacing: 8px;
+    VerticalLayout {
+        horizontal-stretch: 1; spacing: 2px;
+        edit := LineEdit {
+            text <=> root.text;
+            input-type: root.kind;
+            placeholder-text: root.placeholder;
+            input-method-hints: root.hints;
+            accepted => { root.accepted(); }
+            init => { if (root.focus-now) { self.focus(); } }
+        }
+        if root.hint != "": Text { text: root.hint; color: Dim.text; font-size: 12px; wrap: word-wrap; }
+    }
+    if Look.ios: Button {
+        text: "Paste";
+        clicked => {
+            let t = App.clipboard-text();
+            if (t == "") { root.hint = "Nothing to paste."; }
+            else { root.hint = ""; root.text = t; }
+        }
+    }
 }
 
 // A tab of the top line: lit and underlined while it's the view, and
@@ -1120,6 +1167,13 @@ export component TypingBox inherits Panel {
         TouchArea { width: parent.width; height: parent.height; mouse-cursor: MouseCursor.text; clicked => { edit.focus(); } enabled: !edit.has-focus; }
     }
     public function focus-it() { edit.focus(); }
+    // The iPhone has no system Paste menu on this box.
+    public function paste-clipboard() {
+        let t = App.clipboard-text();
+        if (t == "") { return; }
+        if (root.text == "") { root.text = t; }
+        else { root.text += t; }
+    }
 }
 
 // A list of posts, newest first: when, then the text. As a chat's lines
@@ -1593,6 +1647,11 @@ export global App {
     // A code pasted into Add a contact or Edit (the text; the key of the
     // contact edited, "" adding), read.
     pure callback read-code(string, string) -> CodeRead;
+    // The clipboard, for Paste on iPhone. Empty when there's nothing to
+    // paste, or this isn't the phone. Copy from a chat line still uses
+    // the field's own copy, which on iPhone is the same pasteboard.
+    callback clipboard-text() -> string;
+    callback copy-text(string);
     // Tab in the typing box: the text with the name at its end completed
     // to one in this chat, "" if none fits (see `chat::complete`).
     callback complete-name(string) -> string;
@@ -1904,6 +1963,7 @@ export component FirstRunCard inherits VerticalLayout {
     in-out property <int> step;
     in-out property <bool> remember;
     in-out property <bool> login;
+    property <string> remember-label: Look.ios ? "Remember on this phone" : "Remember on this computer";
     if step == 0: Panel {
         title: "Welcome to Swarm";
         VerticalLayout {
@@ -1924,7 +1984,7 @@ export component FirstRunCard inherits VerticalLayout {
             if step == 2: Text { text: "On another of your devices, in Contacts choose Add a device, at the end of DEVICES under You. Scan its code with this device's camera, or paste the line under it here."; wrap: word-wrap; color: Dim.text; }
             if step == 2 && !App.first-run-scanning: HorizontalLayout {
                 spacing: 8px;
-                LineEdit { text <=> App.first-run-code; input-method-hints: Typing.exact; placeholder-text: "swarm-device:…"; horizontal-stretch: 1; init => { self.focus(); } }
+                Pastable { text <=> App.first-run-code; placeholder: "swarm-device:…"; focus-now: true; horizontal-stretch: 1; }
                 Button { text: "Scan a QR code"; enabled: !App.first-run-busy; clicked => { App.scan(true); } }
             }
             if step == 2 && App.first-run-scanning: Rectangle {
@@ -1939,12 +1999,12 @@ export component FirstRunCard inherits VerticalLayout {
             }
             if step == 1: Labelled { label: "Your name (optional)"; text <=> new-name; }
             if step == 2: Labelled { label: "This device's name (optional)"; text <=> new-name; }
-            Text { text: "Choose a passphrase. Swarm asks for it each time it starts, unless Remember on this computer is ticked. Everything Swarm keeps on this device is locked with it. Four or five random words, or a sentence of your own, will do."; wrap: word-wrap; color: Dim.text; }
+            Text { text: Look.ios ? "Choose a passphrase. Swarm asks for it each time it starts, unless Remember on this phone is ticked. Everything Swarm keeps on this phone is locked with it. Four or five random words, or a sentence of your own, will do." : "Choose a passphrase. Swarm asks for it each time it starts, unless Remember on this computer is ticked. Everything Swarm keeps on this device is locked with it. Four or five random words, or a sentence of your own, will do."; wrap: word-wrap; color: Dim.text; }
             Text { text: "Passphrase"; color: Dim.text; font-size: 12px; }
-            LineEdit { text <=> pass; input-type: password; init => { if (step == 1) { self.focus(); } } }
+            Pastable { text <=> pass; kind: password; focus-now: step == 1; }
             Text { text: "The same again"; color: Dim.text; font-size: 12px; }
-            LineEdit {
-                text <=> pass-again; input-type: password;
+            Pastable {
+                text <=> pass-again; kind: password;
                 accepted => {
                     App.prepare-session(remember, login);
                     if (step == 1) { App.first-run(new-name, pass, pass-again); }
@@ -1952,9 +2012,10 @@ export component FirstRunCard inherits VerticalLayout {
                 }
             }
             if suggested != "": Text { text: "Suggested: " + suggested + " (put in both fields: write it down somewhere, or choose your own)"; wrap: word-wrap; }
-            if App.session-offered: CheckBox { text: "Remember on this computer"; checked <=> remember; }
-            if App.session-offered: CheckBox { text: "Start Swarm when I log in"; checked <=> login; }
-            if App.session-offered: Text { text: "Remember keeps the passphrase in this computer's keychain, so Swarm opens once you've logged in. Leave both unticked on a computer other people can use."; wrap: word-wrap; color: Dim.text; font-size: 12px; }
+            if App.session-offered: CheckBox { text: root.remember-label; checked <=> remember; }
+            if App.session-offered && !Look.ios: CheckBox { text: "Start Swarm when I log in"; checked <=> login; }
+            if App.session-offered && !Look.ios: Text { text: "Remember keeps the passphrase in this computer's keychain, so Swarm opens once you've logged in. Leave both unticked on a computer other people can use."; wrap: word-wrap; color: Dim.text; font-size: 12px; }
+            if App.session-offered && Look.ios: Text { text: "Remember keeps the passphrase on this phone, so Swarm opens without asking. Leave it unticked if other people use this phone."; wrap: word-wrap; color: Dim.text; font-size: 12px; }
             if App.first-run-busy: Text { text: "Asking your other device…"; wrap: word-wrap; color: Dim.text; }
             if App.first-run-error != "": Text { text: App.first-run-error; wrap: word-wrap; color: Roles.status(NoteKind.error); }
             HorizontalLayout {
@@ -1966,7 +2027,7 @@ export component FirstRunCard inherits VerticalLayout {
             }
             if step == 2: Rectangle { height: 6px; }
             if step == 2: Text { text: "Or, with no other device to hand, type your 12 recovery words (the first four letters of each are enough), with the passphrase above:"; wrap: word-wrap; color: Dim.text; }
-            if step == 2: LineEdit { text <=> restore-words; input-method-hints: Typing.exact; placeholder-text: "12 words"; }
+            if step == 2: Pastable { text <=> restore-words; placeholder: "12 words"; }
             if step == 2: HorizontalLayout { alignment: start; Button { text: "Bring it back"; enabled: restore-words != "" && pass != "" && !App.first-run-busy; clicked => { App.prepare-session(remember, login); App.restore-identity(restore-words, new-name, pass, pass-again); } } }
         }
     }
@@ -1980,7 +2041,7 @@ export component LockedCard inherits VerticalLayout {
         VerticalLayout {
             spacing: 10px; alignment: start;
             Text { text: "Passphrase"; color: Dim.text; font-size: 12px; }
-            LineEdit { text <=> pass; input-type: password; accepted => { App.unlock(pass); pass = ""; } init => { self.focus(); } }
+            Pastable { text <=> pass; kind: password; focus-now: true; accepted => { App.unlock(pass); pass = ""; } }
             if App.first-run-error != "": Text { text: App.first-run-error; wrap: word-wrap; color: Roles.status(NoteKind.error); }
             HorizontalLayout { alignment: start; Button { text: "Unlock"; primary: true; enabled: pass != ""; clicked => { App.unlock(pass); pass = ""; } } }
         }
@@ -1995,23 +2056,25 @@ export component UnlockCard inherits VerticalLayout {
     in-out property <string> restore-words;
     in-out property <bool> remember;
     in-out property <bool> login;
+    property <string> remember-label: Look.ios ? "Remember on this phone" : "Remember on this computer";
     Panel {
         title: "Unlock Swarm";
         VerticalLayout {
             spacing: 10px; alignment: start;
             Text { text: "Passphrase"; color: Dim.text; font-size: 12px; }
-            LineEdit { text <=> pass; input-type: password; accepted => { App.prepare-session(remember, login); App.unlock(pass); } init => { self.focus(); } }
-            if App.session-offered: CheckBox { text: "Remember on this computer"; checked <=> remember; }
-            if App.session-offered: CheckBox { text: "Start Swarm when I log in"; checked <=> login; }
+            Pastable { text <=> pass; kind: password; focus-now: true; accepted => { App.prepare-session(remember, login); App.unlock(pass); } }
+            if App.session-offered: CheckBox { text: root.remember-label; checked <=> remember; }
+            if App.session-offered && !Look.ios: CheckBox { text: "Start Swarm when I log in"; checked <=> login; }
+            if App.session-offered && Look.ios: Text { text: "Remember keeps the passphrase on this phone, so Swarm opens without asking. Leave it unticked if other people use this phone."; wrap: word-wrap; color: Dim.text; font-size: 12px; }
             if App.first-run-error != "": Text { text: App.first-run-error; wrap: word-wrap; color: Roles.status(NoteKind.error); }
             HorizontalLayout { alignment: start; Button { text: "Unlock"; primary: true; enabled: pass != ""; clicked => { App.prepare-session(remember, login); App.unlock(pass); } } }
             Rectangle { height: 6px; }
             Text { text: "Forgotten it? Type your 12 recovery words and choose a new passphrase:"; wrap: word-wrap; color: Dim.text; }
-            LineEdit { text <=> restore-words; input-method-hints: Typing.exact; placeholder-text: "12 words"; }
+            Pastable { text <=> restore-words; placeholder: "12 words"; }
             Text { text: "New passphrase"; color: Dim.text; font-size: 12px; }
-            LineEdit { text <=> pass-again; input-type: password; }
+            Pastable { text <=> pass-again; kind: password; }
             Text { text: "The same again"; color: Dim.text; font-size: 12px; }
-            LineEdit { text <=> pass-new-again; input-type: password; }
+            Pastable { text <=> pass-new-again; kind: password; }
             HorizontalLayout {
                 alignment: start; spacing: 8px;
                 Button { text: "Set the new passphrase"; enabled: restore-words != "" && pass-again != ""; clicked => { App.prepare-session(remember, login); App.reset-passphrase(restore-words, pass-again, pass-new-again); } }
@@ -2035,11 +2098,11 @@ export component WordsCard inherits VerticalLayout {
                 }
             }
             Text { text: "Write these 12 words down and keep them somewhere safe and private. They're the only way to get your identity back if this device is lost, and anyone who has them can be you."; wrap: word-wrap; }
-            Text { text: "Copying them saves typing, but anything else on this device can read the clipboard, and some clipboard managers keep it for good: paste them somewhere safe, then copy something else over them."; wrap: word-wrap; color: Dim.text; }
+            Text { text: Look.ios ? "Copying them puts them on the clipboard, where another app can read them. Paste them somewhere safe, then copy something else." : "Copying them saves typing, but anything else on this device can read the clipboard, and some clipboard managers keep it for good: paste them somewhere safe, then copy something else over them."; wrap: word-wrap; color: Dim.text; }
             Rectangle { height: 0px; words-copy := TextInput { text: App.recovery-line; read-only: true; visible: false; } }
             HorizontalLayout {
                 alignment: start; spacing: 8px;
-                Button { text: words-copied ? "Copied" : "Copy the words"; clicked => { words-copy.select-all(); words-copy.copy(); words-copied = true; } }
+                Button { text: words-copied ? "Copied" : "Copy the words"; clicked => { App.copy-text(App.recovery-line); words-copy.select-all(); words-copy.copy(); words-copied = true; } }
                 Button { text: "I've written them down"; primary: true; clicked => { App.words-written(); } }
             }
         }
@@ -2089,6 +2152,7 @@ export component YouEditor inherits VerticalLayout {
     SettingRow {
         label: "Manually set IP address"; help: "Where you can be reached that this device can't see for itself: your router's public address with a port forwarded to one of your devices, say, or a host name for it. Several are separated by commas; add :port if it isn't 1977. It's first in your code wherever you show it, on all your devices, so anyone who scans your code sees it.";
         LineEdit { text <=> new-manual; input-method-hints: Typing.exact; placeholder-text: App.me.manual != "" ? App.me.manual : "none"; horizontal-stretch: 1; accepted => { if (new-manual != "") { App.set-manual-address(new-manual); new-manual = ""; root.done(); } } }
+        if Look.ios: Button { text: "Paste"; clicked => { let t = App.clipboard-text(); if (t != "") { new-manual = t; } } }
         Button { text: "Set"; enabled: new-manual != ""; clicked => { App.set-manual-address(new-manual); new-manual = ""; root.done(); } }
         if App.me.manual != "": Button { text: "Clear"; clicked => { App.set-manual-address(""); root.done(); } }
     }
@@ -2115,6 +2179,7 @@ export component AddressSetter inherits HorizontalLayout {
         text <=> root.typed; input-method-hints: Typing.exact; placeholder-text: "IP address or host name"; horizontal-stretch: 1;
         accepted => { if (root.typed != root.current && (root.typed != "" || root.clearable)) { root.set(root.typed); } }
     }
+    if Look.ios: Button { text: "Paste"; clicked => { let t = App.clipboard-text(); if (t != "") { root.typed = t; } } }
     Button { text: "Set address"; enabled: root.typed != root.current && (root.typed != "" || root.clearable); clicked => { root.set(root.typed); } }
     HelpLabel { label: ""; help: root.help; }
 }
@@ -2395,7 +2460,7 @@ export component SettingsPage inherits VerticalLayout {
                     ComboBox { horizontal-stretch: 1; model: ["system", "light", "dark"]; current-index: App.theme; selected => { App.set-setting(Setting.theme, self.current-index); } }
                 }
                 SettingRow {
-                    label: "Text size"; help: "Ctrl + and Ctrl − change it too, and Ctrl 0 puts it back to 100%.";
+                    label: "Text size"; help: Look.ios ? "How large the writing is." : "Ctrl + and Ctrl − change it too, and Ctrl 0 puts it back to 100%.";
                     ComboBox { horizontal-stretch: 1; model: ["90%", "100%", "115%", "130%", "150%", "175%", "200%"]; current-index: App.settings.text-size; selected => { App.set-setting(Setting.text-size, self.current-index); } }
                 }
                 SettingRow {
@@ -2414,16 +2479,17 @@ export component SettingsPage inherits VerticalLayout {
                     CheckBox { text: "shown"; checked: App.settings.call-info; toggled => { App.set-setting(Setting.call-details, self.checked ? 1 : 0); } }
                 }
                 if App.session-offered: SettingRow {
-                    label: "Passphrase on this computer"; help: "Kept in this computer's keychain, so Swarm opens once you've logged in. Forget takes it out. Tick Remember on the unlock screen to put it back.";
+                    label: Look.ios ? "Passphrase on this phone" : "Passphrase on this computer";
+                    help: Look.ios ? "Kept on this phone, so Swarm opens without asking. Forget takes it out. Tick Remember on the unlock screen to put it back." : "Kept in this computer's keychain, so Swarm opens once you've logged in. Forget takes it out. Tick Remember on the unlock screen to put it back.";
                     if App.settings.remembered: Button { text: "Forget"; clicked => { App.forget-passphrase(); root.done(); } }
                     if !App.settings.remembered: Text { text: "not remembered"; vertical-alignment: center; color: Dim.text; }
                     Rectangle { horizontal-stretch: 1; }
                 }
-                if App.session-offered: SettingRow {
+                if App.session-offered && !Look.ios: SettingRow {
                     label: "Start at login"; help: "Opens Swarm when you log in to this computer. Quitting still quits it, until the next login.";
                     CheckBox { text: "on"; checked: App.settings.login; toggled => { App.set-setting(Setting.login, self.checked ? 1 : 0); } }
                 }
-                if App.session-offered: SettingRow {
+                if App.session-offered && !Look.ios: SettingRow {
                     label: "Updates"; help: "Looks for a newer Swarm from this computer's own releases, checks the download, and installs it the next time Swarm starts. Nothing to click. Off, and it stays as it is. If GitHub can't be reached, Swarm carries on.";
                     CheckBox { text: "installed automatically"; checked: App.settings.updates; toggled => { App.set-setting(Setting.updates, self.checked ? 1 : 0); } }
                 }
