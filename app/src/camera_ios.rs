@@ -3,12 +3,15 @@
 //! The same capture session as macOS (`camera_macos`), with the iOS
 //! permission question and the phone's two cameras. The back one reads a
 //! QR code. A call uses the front one unless Settings chose another.
-//! Pictures are turned upright for how the phone is held. The window
-//! mirrors a front camera; these frames are not.
+//! Pictures are turned upright for how the phone is held, by the capture
+//! connection (`videoRotationAngle`), and scaled to 720p by the camera.
+//! The window mirrors a front camera; these frames are not.
 //!
-//! `SWARM_CAMERA=test` still shows a test pattern, and never opens this.
+//! While a code is being scanned, `AVCaptureMetadataOutput` reads it.
+//! The strings land in `HardwareCodes` and the software reader is not
+//! run. `SWARM_CAMERA=test` still shows a test pattern, and never opens this.
 
-use super::{ios_refused, CameraInfo, Captured, Found, Frame, Size, WANT_FPS};
+use super::{ios_refused, CameraInfo, Captured, Found, Frame, HardwareCodes, Size, WANT_FPS};
 use anyhow::{anyhow, bail, Result};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr::NonNull;
@@ -21,6 +24,7 @@ use tokio::sync::watch;
 
 type DeviceCallback = extern "C" fn(*mut c_void, *const c_char, *const c_char);
 type FrameCallback = extern "C" fn(*mut c_void, *const u8, usize, usize, usize);
+type CodeCallback = extern "C" fn(*mut c_void, *const c_char);
 
 extern "C" {
     fn swarm_camera_devices(emit: DeviceCallback, context: *mut c_void);
@@ -30,8 +34,11 @@ extern "C" {
         width: u32,
         height: u32,
         fps: u32,
+        scan: c_int,
         error: *mut *mut c_char,
     ) -> *mut c_void;
+    fn swarm_camera_reads_codes(handle: *mut c_void) -> c_int;
+    fn swarm_camera_codes(handle: *mut c_void, emit: CodeCallback, context: *mut c_void);
     fn swarm_camera_take(
         handle: *mut c_void,
         millis: u32,
@@ -84,16 +91,21 @@ fn candidates(choice: Option<&str>) -> Result<Vec<Found>> {
     }
 }
 
-/// No bigger than 1080p. A phone turns every frame and shows it, and 4K
-/// is more than a call needs.
+/// No bigger than 720p. The camera scales to that in hardware. 1080p and
+/// 4K, copied a pixel at a time into the window, came through too slowly
+/// to follow the phone, for a code and for a call.
 fn phone_size((width, height): Size) -> Size {
     let width = width.max(1);
-    let cap = 1920.min(width);
+    let cap = 1280.min(width);
     let height = ((height as u64 * cap as u64) / width as u64).max(1) as u32;
     (cap, height)
 }
 
-struct NativeCamera(NonNull<c_void>);
+struct NativeCamera {
+    handle: NonNull<c_void>,
+    /// Apple's QR detector is on this session.
+    reads_codes: bool,
+}
 
 struct FrameSlot<'a> {
     memory: &'a mut Recycled,
@@ -110,12 +122,11 @@ extern "C" fn receive_frame(
     if pixels.is_null() || width == 0 || height == 0 || width > 4096 || height > 4096 {
         return;
     }
-    let row_bytes = width * 4;
-    if stride < row_bytes {
+    let Some(row_bytes) = width.checked_mul(3) else {
         return;
-    }
+    };
     let Some(len) = stride
-        .checked_mul(height - 1)
+        .checked_mul(height.saturating_sub(1))
         .and_then(|n| n.checked_add(row_bytes))
     else {
         return;
@@ -129,24 +140,34 @@ extern "C" fn receive_frame(
             std::slice::from_raw_parts(pixels, len),
         )
     };
+    // Already RGB, from Accelerate. Copy the rows; don't swap channels.
     let mut rgb = slot.memory.bytes();
-    rgb.resize(width * height * 3, 0);
-    for (y, row) in rgb.chunks_exact_mut(width * 3).enumerate() {
-        let source = &bytes[y * stride..][..row_bytes];
-        for (rgb, bgra) in row.chunks_exact_mut(3).zip(source.chunks_exact(4)) {
-            rgb.copy_from_slice(&[bgra[2], bgra[1], bgra[0]]);
-        }
+    if !super::copy_rgb(bytes, width, height, stride, &mut rgb) {
+        return;
     }
     slot.picture = Some(Frame::rgb(width, height, rgb));
 }
 
 impl NativeCamera {
-    fn open(id: &str, (width, height): Size) -> Result<Self> {
+    fn open(id: &str, (width, height): Size, scan: bool) -> Result<Self> {
         let id = CString::new(id)?;
         let mut error = std::ptr::null_mut();
-        let camera = unsafe { swarm_camera_open(id.as_ptr(), width, height, WANT_FPS, &mut error) };
+        let camera = unsafe {
+            swarm_camera_open(
+                id.as_ptr(),
+                width,
+                height,
+                WANT_FPS,
+                scan as c_int,
+                &mut error,
+            )
+        };
         if let Some(camera) = NonNull::new(camera) {
-            return Ok(Self(camera));
+            let reads_codes = unsafe { swarm_camera_reads_codes(camera.as_ptr()) } != 0;
+            return Ok(Self {
+                handle: camera,
+                reads_codes,
+            });
         }
         if error.is_null() {
             bail!("The camera didn't start. Try again.");
@@ -166,7 +187,7 @@ impl NativeCamera {
         };
         let status = unsafe {
             swarm_camera_take(
-                self.0.as_ptr(),
+                self.handle.as_ptr(),
                 100,
                 receive_frame,
                 (&mut slot as *mut FrameSlot<'_>).cast(),
@@ -177,11 +198,39 @@ impl NativeCamera {
         }
         Ok(slot.picture)
     }
+
+    /// QR strings Apple has read since the last look. Empty when the
+    /// detector is on and nothing is in frame.
+    fn codes(&self) -> Vec<String> {
+        if !self.reads_codes {
+            return Vec::new();
+        }
+        extern "C" fn emit(context: *mut c_void, text: *const c_char) {
+            if text.is_null() {
+                return;
+            }
+            let text = unsafe { CStr::from_ptr(text) };
+            let Ok(text) = text.to_str() else { return };
+            if text.len() > 16 * 1024 {
+                return;
+            }
+            unsafe { &mut *context.cast::<Vec<String>>() }.push(text.to_string());
+        }
+        let mut found = Vec::new();
+        unsafe {
+            swarm_camera_codes(
+                self.handle.as_ptr(),
+                emit,
+                (&mut found as *mut Vec<String>).cast(),
+            )
+        };
+        found
+    }
 }
 
 impl Drop for NativeCamera {
     fn drop(&mut self) {
-        unsafe { swarm_camera_close(self.0.as_ptr()) };
+        unsafe { swarm_camera_close(self.handle.as_ptr()) };
     }
 }
 
@@ -199,6 +248,7 @@ fn open(
     choice: Option<String>,
     want: Size,
     memory: &mut Recycled,
+    scan: bool,
 ) -> Result<(NativeCamera, CameraInfo, Frame)> {
     let cameras = candidates(choice.as_deref())?;
     let allowed = unsafe { swarm_camera_authorize() };
@@ -208,7 +258,7 @@ fn open(
     let want = phone_size(want);
     let mut tried = Vec::new();
     for Found { name, open } in cameras {
-        match NativeCamera::open(&open, want).and_then(|camera| {
+        match NativeCamera::open(&open, want, scan).and_then(|camera| {
             let frame = first_picture(&camera, memory)?;
             Ok((camera, frame))
         }) {
@@ -230,32 +280,44 @@ fn open(
     bail!("The camera didn't start ({})", tried.join("; "))
 }
 
+fn note_codes(camera: &NativeCamera, codes: &Option<Arc<HardwareCodes>>) {
+    let Some(codes) = codes else { return };
+    if camera.reads_codes {
+        codes.set(camera.codes());
+    }
+}
+
 pub(super) fn start(
     choice: Option<String>,
     want: Size,
     latest: watch::Sender<Option<Arc<Frame>>>,
     captured: Arc<Captured>,
     stop: Arc<AtomicBool>,
-) -> Result<(CameraInfo, JoinHandle<()>)> {
+    codes: Option<Arc<HardwareCodes>>,
+) -> Result<(CameraInfo, bool, JoinHandle<()>)> {
     let (ready, opened) = mpsc::sync_channel(1);
+    let scan = codes.is_some();
     let thread = thread::spawn(move || {
         let mut memory = Recycled::default();
-        let (camera, info, first) = match open(choice, want, &mut memory) {
+        let (camera, info, first) = match open(choice, want, &mut memory, scan) {
             Ok(started) => started,
             Err(error) => {
                 let _ = ready.send(Err(error));
                 return;
             }
         };
+        let reads = camera.reads_codes;
         latest.send_replace(Some(memory.share(first)));
         captured.add();
-        if ready.send(Ok(info)).is_err() {
+        if ready.send(Ok((info, reads))).is_err() {
             return;
         }
         let mut last = Instant::now();
         while !stop.load(Ordering::Relaxed) {
+            note_codes(&camera, &codes);
             match camera.take(&mut memory) {
                 Ok(Some(frame)) => {
+                    note_codes(&camera, &codes);
                     latest.send_replace(Some(memory.share(frame)));
                     captured.add();
                     last = Instant::now();
@@ -266,7 +328,7 @@ pub(super) fn start(
         }
     });
     match opened.recv() {
-        Ok(Ok(info)) => Ok((info, thread)),
+        Ok(Ok((info, reads))) => Ok((info, reads, thread)),
         result => {
             let _ = thread.join();
             Err(result

@@ -629,7 +629,7 @@ export component CallStage inherits Rectangle {
         width: tile-w; height: tile-h;
         background: #202020;
         clip: true;
-        if tile.note == "": Image { source: tile.own ? App.local-frame : tile.picture; image-fit: contain; width: parent.width; height: parent.height; }
+        if tile.note == "": Image { source: tile.own ? App.local-frame : tile.picture; image-fit: Look.phone ? cover : contain; width: parent.width; height: parent.height; }
         if tile.note != "": NoPicture {
             width: parent.width; height: parent.height - 20px;
             note: tile.pictured ? "" : tile.note; avatar: tile.avatar; pictured: tile.pictured; font-size: 11px;
@@ -671,6 +671,24 @@ export component ContactCode inherits VerticalLayout {
     if !root.theirs: Text { text: "Anyone who sees the code, in a screenshot or a video call, sees your addresses."; color: Dim.text; font-size: 11px; wrap: word-wrap; }
 }
 
+// The camera's picture. A phone holds it in portrait, so a wide 16:9 box
+// with the picture contained leaves a strip in the dark. A square, covered,
+// is a viewfinder. A computer's camera is wide, and stays in 16:9.
+component CameraPreview inherits Rectangle {
+    in property <length> widest: 100000px;
+    in property <color> fill: #202020;
+    clip: true;
+    max-width: root.widest;
+    height: Look.phone ? min(self.width, 480px) : self.width * 9 / 16;
+    background: Look.phone ? #000000 : root.fill;
+    Image {
+        source: App.preview-frame;
+        image-fit: Look.phone ? cover : contain;
+        width: parent.width;
+        height: parent.height;
+    }
+}
+
 // The camera, reading a QR code: Add a peer's form's filled from it once
 // it's read; for another of your devices (`device`), its addresses are
 // added and tried.
@@ -685,11 +703,7 @@ export component CodeScanner inherits VerticalLayout {
             clicked => { if (root.device) { App.scan-device(); } else { App.scan(true); } }
         }
     }
-    if App.me.scanning: Rectangle {
-        height: self.width * 9 / 16;
-        background: #202020;
-        Image { source: App.preview-frame; image-fit: contain; width: parent.width; height: parent.height; }
-    }
+    if App.me.scanning: CameraPreview { }
     if App.me.scanning: HorizontalLayout {
         spacing: 8px;
         Text { text: root.device ? "Hold its code, under You on that device, up to the camera." : "Hold their code up to the camera."; color: Dim.text; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
@@ -1987,11 +2001,7 @@ export component FirstRunCard inherits VerticalLayout {
                 Pastable { text <=> App.first-run-code; placeholder: "swarm-device:…"; focus-now: true; horizontal-stretch: 1; }
                 Button { text: "Scan a QR code"; enabled: !App.first-run-busy; clicked => { App.scan(true); } }
             }
-            if step == 2 && App.first-run-scanning: Rectangle {
-                height: self.width * 9 / 16;
-                background: #202020;
-                Image { source: App.preview-frame; image-fit: contain; width: parent.width; height: parent.height; }
-            }
+            if step == 2 && App.first-run-scanning: CameraPreview { }
             if step == 2 && App.first-run-scanning: HorizontalLayout {
                 spacing: 8px;
                 Text { text: "Hold your other device's code up to the camera."; color: Dim.text; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
@@ -2592,11 +2602,7 @@ export component SettingsPage inherits VerticalLayout {
                     padding-left: Look.phone ? 0px : 188px; spacing: 0px;
                     VerticalLayout {
                         spacing: 4px; horizontal-stretch: 1;
-                        Rectangle {
-                            height: self.width * 9 / 16; max-width: 640px;
-                            background: #000000; clip: true;
-                            Image { source: App.preview-frame; image-fit: contain; width: parent.width; height: parent.height; }
-                        }
+                        CameraPreview { widest: 640px; fill: #000000; }
                         Text { text: App.preview-info; color: Dim.text; font-size: 12px; wrap: word-wrap; }
                     }
                 }

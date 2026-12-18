@@ -31,13 +31,18 @@ settings:
     "CODE_SIGN_IDENTITY[sdk=iphoneos*]": "Apple Development"
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # The hand-written Info.plist (scene manifest, camera and microphone
+    # reasons, local network, display name). Do not add an `info` key:
+    # XcodeGen treats that as a plist to generate, and `xcodegen generate`
+    # overwrites this file with its template. GENERATE_INFOPLIST_FILE is
+    # off so Xcode reads the file as it is.
+    INFOPLIST_FILE: Info.plist
+    GENERATE_INFOPLIST_FILE: NO
 targets:
   Swarm:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
-    info:
-      path: Info.plist
     sources:
       - path: ../assets/icon/ios/Assets.xcassets
         buildPhase: resources

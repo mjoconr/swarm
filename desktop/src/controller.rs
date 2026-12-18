@@ -423,12 +423,26 @@ async fn unlock_or_make(identity_path: &std::path::Path, actions: &mut mpsc::Unb
             tokio::select! {
                 action = actions.recv() => action?,
                 () = tokio::time::sleep(SCAN_EVERY) => {
-                    let Some(camera) = &scanner else { continue };
-                    let Some(picture) = camera.latest().filter(|p| looked_at.as_ref().is_none_or(|l| !Arc::ptr_eq(l, p))) else { continue };
-                    looked_at = Some(picture.clone());
-                    frame(picture.clone(), !camera.info().faces_away);
-                    let read = tokio::task::block_in_place(|| swarm_app::contact::qr_texts(&picture));
-                    let Some(code) = read.into_iter().find(|t| swarm_core::node::joining::JoinCode::parse(t).is_ok()) else { continue };
+                    let found = {
+                        let Some(camera) = scanner.as_ref() else { continue };
+                        let from_picture = if let Some(picture) = camera.latest().filter(|p| looked_at.as_ref().is_none_or(|l| !Arc::ptr_eq(l, p))) {
+                            looked_at = Some(picture.clone());
+                            frame(picture.clone(), !camera.info().faces_away);
+                            // An iPhone reads the code itself. Searching the
+                            // picture as well is the slow path, and it's
+                            // what every other camera still does.
+                            if camera.qr_codes().is_none() {
+                                let read = tokio::task::block_in_place(|| swarm_app::contact::qr_texts(&picture));
+                                read.into_iter().find(|t| swarm_core::node::joining::JoinCode::parse(t).is_ok())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        from_picture.or_else(|| camera.qr_codes().and_then(|codes| codes.into_iter().find(|t| swarm_core::node::joining::JoinCode::parse(t).is_ok())))
+                    };
+                    let Some(code) = found else { continue };
                     close(&mut scanner);
                     showing = Before::FirstRun(String::new());
                     let mut snap = showing.snapshot(&suggested);
@@ -1875,15 +1889,21 @@ impl State {
         self.refresh();
     }
 
-    /// While scanning, the camera's newest picture searched for a contact
-    /// line's QR code; one found fills Add a peer, and the camera's let go.
+    /// While scanning, a contact line's QR code: on an iPhone, the text
+    /// Apple's detector read; otherwise the camera's newest picture,
+    /// searched. One found fills Add a peer, and the camera's let go.
     fn read_code(&mut self) {
         if !self.scanning {
             return;
         }
-        let picture = self.calls.preview().and_then(|p| p.as_ref().ok()).and_then(|c| c.latest());
-        let Some(picture) = picture else { return };
-        let Some(contact) = tokio::task::block_in_place(|| swarm_app::contact::read(&picture)) else { return };
+        let Some(Ok(camera)) = self.calls.preview() else { return };
+        let contact = if let Some(codes) = camera.qr_codes() {
+            codes.iter().find_map(|text| swarm_app::contact::parse(text))
+        } else {
+            let Some(picture) = camera.latest() else { return };
+            tokio::task::block_in_place(|| swarm_app::contact::read(&picture))
+        };
+        let Some(contact) = contact else { return };
         if self.scanning_device {
             if let Some(device) = self.selected_device() {
                 self.say(swarm_app::actions::add_device_code(&self.node, &device, &contact));

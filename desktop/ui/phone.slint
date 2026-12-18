@@ -559,7 +559,7 @@ export component PhoneWindow inherits Window {
             height: self.wide ? self.long * 9 / 16 : self.long;
             x: parent.width - self.width - 12px; y: root.top-inset + 12px;
             background: #202020;
-            if App.call.local-on: Image { source: App.local-frame; image-fit: contain; width: parent.width; height: parent.height; }
+            if App.call.local-on: Image { source: App.local-frame; image-fit: cover; width: parent.width; height: parent.height; }
             if !App.call.local-on: NoPicture { note: App.me.pictured ? "" : "camera off"; avatar: App.my-avatar; pictured: App.me.pictured; width: parent.width; height: parent.height; }
             LevelBar { x: 4px; y: parent.height - 7px; width: parent.width - 8px; on-dark: true; level: App.own-level; }
             Rectangle { border-width: 1px; border-color: #000000; }

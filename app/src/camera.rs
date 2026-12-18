@@ -37,8 +37,7 @@ use anyhow::bail;
 use anyhow::Context;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::path::Path;
-use std::sync::OnceLock;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
@@ -410,6 +409,53 @@ impl Captured {
     }
 }
 
+/// QR text an iPhone's camera has read itself (`AVCaptureMetadataOutput`),
+/// while a code is being scanned. Replaced as the detector reports.
+pub(super) struct HardwareCodes(Mutex<Vec<String>>);
+
+impl HardwareCodes {
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    fn share() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Vec::new())))
+    }
+
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(super) fn set(&self, next: Vec<String>) {
+        let Ok(mut held) = self.0.lock() else { return };
+        if *held != next {
+            *held = next;
+        }
+    }
+
+    fn get(&self) -> Vec<String> {
+        self.0.lock().map(|held| held.clone()).unwrap_or_default()
+    }
+}
+
+/// Packed RGB rows (as the iPhone camera hands them on, after Accelerate)
+/// copied into `into`. `false` when the buffer isn't that shape.
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(super) fn copy_rgb(pixels: &[u8], width: usize, height: usize, stride: usize, into: &mut Vec<u8>) -> bool {
+    let Some(row_bytes) = width.checked_mul(3) else { return false };
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || stride < row_bytes {
+        return false;
+    }
+    let Some(len) = stride.checked_mul(height - 1).and_then(|n| n.checked_add(row_bytes)) else { return false };
+    if pixels.len() < len || len > isize::MAX as usize {
+        return false;
+    }
+    let Some(bytes) = width.checked_mul(height).and_then(|n| n.checked_mul(3)) else { return false };
+    into.resize(bytes, 0);
+    if stride == row_bytes {
+        into.copy_from_slice(&pixels[..bytes]);
+        return true;
+    }
+    for (y, row) in into.chunks_exact_mut(row_bytes).enumerate() {
+        row.copy_from_slice(&pixels[y * stride..][..row_bytes]);
+    }
+    true
+}
+
 pub struct Camera {
     info: CameraInfo,
     asked: Size,
@@ -417,6 +463,10 @@ pub struct Camera {
     latest: watch::Sender<Option<Arc<Frame>>>,
     captured: Arc<Captured>,
     stop: Arc<AtomicBool>,
+    /// QR strings this camera reads itself. `None` on every camera but an
+    /// iPhone's while a code is being scanned: the picture is searched
+    /// in software then (`contact::qr_texts`).
+    codes: Option<Arc<HardwareCodes>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -439,7 +489,10 @@ impl Camera {
         }
         #[cfg(target_os = "ios")]
         if std::env::var("SWARM_CAMERA").map_or(true, |s| s.is_empty()) {
-            if let Some(Ok(camera)) = for_reading(&found()).map(|back| Camera::start_ios(Some(back.open.clone()), best_size())) {
+            // The back camera, with Apple's QR detector. `SWARM_CAMERA=test`
+            // skips this and the picture is read in software, as elsewhere.
+            let back = for_reading(&found()).map(|camera| camera.open.clone());
+            if let Ok(camera) = Camera::start_ios(back, best_size(), true) {
                 return Ok(camera);
             }
         }
@@ -488,11 +541,11 @@ impl Camera {
                 None => Camera::start_avfoundation(None, want),
             },
             #[cfg(target_os = "ios")]
-            Some(other) => Camera::start_ios(Some(other.to_string()), want),
+            Some(other) => Camera::start_ios(Some(other.to_string()), want, false),
             #[cfg(target_os = "ios")]
-            None => match in_settings().map(|camera| Camera::start_ios(Some(camera.open), want)).and_then(chosen_started) {
+            None => match in_settings().map(|camera| Camera::start_ios(Some(camera.open), want, false)).and_then(chosen_started) {
                 Some(camera) => Ok(camera),
-                None => Camera::start_ios(None, want),
+                None => Camera::start_ios(None, want, false),
             },
             #[cfg(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos", target_os = "ios")))]
             _ => bail!("cameras aren't supported on this system yet — SWARM_CAMERA=test shows a test pattern"),
@@ -556,6 +609,14 @@ impl Camera {
     /// The newest frame captured, if any has been yet.
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.latest.borrow().clone()
+    }
+
+    /// QR strings this camera has read itself. `None` when it doesn't
+    /// (every camera but an iPhone's, while scanning): search the picture
+    /// in software. `Some`, even empty, means the hardware detector is
+    /// watching and software would only repeat it.
+    pub fn qr_codes(&self) -> Option<Vec<String>> {
+        self.codes.as_ref().map(|codes| codes.get())
     }
 
     /// Follows the newest frame as it changes — for a video call.
@@ -655,7 +716,7 @@ impl Camera {
                 }
             })
         };
-        Ok(Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread) })
+        Ok(Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread), codes: None })
     }
 
     #[cfg(windows)]
@@ -665,7 +726,7 @@ impl Camera {
         let stop = Arc::new(AtomicBool::new(false));
         let (started, thread) = mf::start(choice, want, latest.clone(), captured.clone(), stop.clone())?;
         let info = CameraInfo { device: started.device, name: started.name, width: started.width, height: started.height, format: started.format, faces_away: false };
-        Ok(Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread) })
+        Ok(Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread), codes: None })
     }
 
     #[cfg(target_os = "android")]
@@ -675,17 +736,18 @@ impl Camera {
         let stop = Arc::new(AtomicBool::new(false));
         let (started, thread) = android::start(choice, want, latest.clone(), captured.clone(), stop.clone())?;
         let info = CameraInfo { device: started.device, name: started.name, width: started.width, height: started.height, format: "YUV_420_888".into(), faces_away: started.faces_away };
-        Ok(Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread) })
+        Ok(Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread), codes: None })
     }
 
     #[cfg(target_os = "ios")]
-    fn start_ios(choice: Option<String>, want: Size) -> Result<Camera> {
+    fn start_ios(choice: Option<String>, want: Size, scan: bool) -> Result<Camera> {
         let latest = watch::Sender::new(None);
         let captured = Arc::new(Captured::default());
         let stop = Arc::new(AtomicBool::new(false));
         let opened = Instant::now();
-        let (info, thread) = ios::start(choice, want, latest.clone(), captured.clone(), stop.clone())?;
-        Ok(Camera { info, asked: want, opened, latest, captured, stop, thread: Some(thread) })
+        let codes = scan.then(HardwareCodes::share);
+        let (info, reads, thread) = ios::start(choice, want, latest.clone(), captured.clone(), stop.clone(), codes.clone())?;
+        Ok(Camera { info, asked: want, opened, latest, captured, stop, codes: if reads { codes } else { None }, thread: Some(thread) })
     }
 
     #[cfg(target_os = "macos")]
@@ -695,7 +757,7 @@ impl Camera {
         let stop = Arc::new(AtomicBool::new(false));
         let opened = Instant::now();
         let (info, thread) = avfoundation::start(choice, want, latest.clone(), captured.clone(), stop.clone())?;
-        Ok(Camera { info, asked: want, opened, latest, captured, stop, thread: Some(thread) })
+        Ok(Camera { info, asked: want, opened, latest, captured, stop, thread: Some(thread), codes: None })
     }
 
     /// The test pattern; `busy`, with grain all over, so it takes all the
@@ -735,7 +797,7 @@ impl Camera {
                 }
             })
         };
-        Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread) }
+        Camera { info, asked: want, opened: Instant::now(), latest, captured, stop, thread: Some(thread), codes: None }
     }
 }
 
@@ -1220,6 +1282,29 @@ mod tests {
         let big = shrink(Frame::rgb(3840, 2160, rgb), (1920, 1080));
         assert_eq!((big.width, big.height), (1920, 1080));
         assert_eq!(big.pixel(0, 0), [50, 0, 0]);
+    }
+
+    /// What the iPhone camera hands on is RGB already: rows are copied,
+    /// channels left as they are, including a stride wider than the row.
+    #[test]
+    fn packed_rgb_is_copied_as_it_is() {
+        let pixels = [10, 20, 30, 40, 50, 60];
+        let mut into = Vec::new();
+        assert!(copy_rgb(&pixels, 2, 1, 6, &mut into));
+        assert_eq!(into, pixels);
+        let padded = [1, 2, 3, 0, 0, 4, 5, 6, 0, 0];
+        assert!(copy_rgb(&padded, 1, 2, 5, &mut into));
+        assert_eq!(into, [1, 2, 3, 4, 5, 6]);
+        assert!(!copy_rgb(&pixels, 2, 1, 4, &mut into));
+    }
+
+    /// A camera that doesn't read codes itself says so, so the picture
+    /// is searched in software (a test pattern, and every camera but
+    /// an iPhone's while scanning).
+    #[test]
+    fn a_camera_without_a_detector_has_no_codes() {
+        let camera = Camera::start_test_pattern((640, 480), false);
+        assert!(camera.qr_codes().is_none());
     }
 
 }
