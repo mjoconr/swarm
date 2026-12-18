@@ -223,7 +223,8 @@ static void encodeCallback(void *refcon, void *source, OSStatus status, VTEncode
 
 - (NSData *)parameterSets:(CMFormatDescriptionRef)format {
     size_t count = 0;
-    size_t lengthSize = 4;
+    // The header length is an int, not a size_t: CoreMedia's out-parameter.
+    int lengthSize = 4;
     OSStatus status = self.hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &count, &lengthSize)
                                 : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &count, &lengthSize);
     if (status != noErr || count == 0) {
