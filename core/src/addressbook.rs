@@ -18,7 +18,7 @@
 //! show where they are now apart from where they've been. It isn't an
 //! address, so a reader that doesn't know it skips it.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 pub const MAX_PER_PEER: usize = 64;
@@ -163,6 +163,71 @@ pub fn dialable(addresses: &[String], scopes: &[u32]) -> Vec<SocketAddr> {
     out
 }
 
+/// How soon `addr` is worth trying, against the others: on this network
+/// first (loopback, private or shared IPv4, unique-local IPv6), then a
+/// global one, and a link-local one last — it only works on the right
+/// interface, and a dial lists every interface.
+fn dial_rank(addr: SocketAddr) -> u8 {
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_loopback() || ip.is_private() || is_shared_v4(ip) => 0,
+        IpAddr::V6(ip) if ip.is_loopback() || is_ula(ip) => 0,
+        IpAddr::V4(ip) if ip.is_link_local() => 2,
+        IpAddr::V6(ip) if ip.is_unicast_link_local() => 2,
+        _ => 1,
+    }
+}
+
+/// `100.64/10`: a shared address, as CGNAT and some VPNs use.
+fn is_shared_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (64..128).contains(&b)
+}
+
+/// Unique-local IPv6 (`fc00::/7`).
+fn is_ula(ip: Ipv6Addr) -> bool {
+    ip.octets()[0] & 0xfe == 0xfc
+}
+
+/// `addrs` in the order to dial them. One address on this network, then
+/// one global address, then the rest of each, then link-local. The first
+/// success is kept (`dial_any`), so the network you're on is taken when
+/// it answers, and a global path — which used to be listed first, and
+/// kept whenever its handshake finished before the LAN was even tried —
+/// starts one step later instead of ahead of every LAN address. `prefer`
+/// (the path that answered last time) stays the first of its kind, so it
+/// is still tried first when nothing nearer is known, and does not go
+/// ahead of a nearer address when one is.
+pub fn order_dials(addrs: Vec<SocketAddr>, prefer: Option<SocketAddr>) -> Vec<SocketAddr> {
+    let mut ranks: [Vec<SocketAddr>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for addr in addrs {
+        let rank = dial_rank(addr) as usize;
+        if !ranks[rank].contains(&addr) {
+            ranks[rank].push(addr);
+        }
+    }
+    if let Some(prefer) = prefer {
+        let rank = dial_rank(prefer) as usize;
+        ranks[rank].retain(|addr| *addr != prefer);
+        ranks[rank].insert(0, prefer);
+    }
+    let [near, global, link_local] = ranks;
+    let mut out = Vec::new();
+    if let Some(addr) = near.first().copied() {
+        out.push(addr);
+    }
+    if let Some(addr) = global.first().copied()
+        && !out.contains(&addr)
+    {
+        out.push(addr);
+    }
+    for addr in near.into_iter().skip(1).chain(global.into_iter().skip(1)).chain(link_local) {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +270,35 @@ mod tests {
         assert_eq!(told(&dir, &key).unwrap().at, 200);
         assert_eq!(load(&dir, &key)[0], "192.168.1.5");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lan_address_is_dialled_before_a_global_one_and_link_local_last() {
+        let addrs = vec![
+            "[2001:db8::1]:1977".parse().unwrap(),
+            "192.168.1.5:1977".parse().unwrap(),
+            "[fe80::1]:1977".parse().unwrap(),
+            "8.8.8.8:1977".parse().unwrap(),
+            "[fd00::1]:1977".parse().unwrap(),
+        ];
+        let shown: Vec<String> = order_dials(addrs, None).iter().map(|a| a.to_string()).collect();
+        assert_eq!(shown, vec!["192.168.1.5:1977", "[2001:db8::1]:1977", "[fd00::1]:1977", "8.8.8.8:1977", "[fe80::1]:1977"]);
+    }
+
+    #[test]
+    fn a_global_path_that_worked_does_not_go_ahead_of_a_lan_address() {
+        let lan: SocketAddr = "192.168.1.5:1977".parse().unwrap();
+        let global: SocketAddr = "[2001:db8::1]:1977".parse().unwrap();
+        let ordered = order_dials(vec![global, lan], Some(global));
+        assert_eq!(ordered[0], lan, "the LAN is tried first, even though the global path answered last time");
+        assert_eq!(ordered[1], global, "and the global path is next, not after every other LAN address");
+    }
+
+    #[test]
+    fn the_path_that_worked_stays_first_when_nothing_nearer_is_known() {
+        let older: SocketAddr = "[2001:db8::2]:1977".parse().unwrap();
+        let worked: SocketAddr = "[2001:db8::1]:1977".parse().unwrap();
+        assert_eq!(order_dials(vec![older, worked], Some(worked))[0], worked);
     }
 
     #[test]

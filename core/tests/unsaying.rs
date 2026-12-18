@@ -157,11 +157,12 @@ async fn a_message_deleted_before_it_reached_them_never_does() {
     assert!(!has(&laptop, &owen, "hasty words"), "she never had it");
 }
 
-/// A post Owen deletes goes from his other device as they next swap
-/// posts, and from Alice's copy as she next looks (asking either of
+/// A post Owen writes reaches his other device at once (he tells it, it
+/// asks), not at the next 30-second swap, and one he deletes goes the
+/// same way. Alice's copy drops it as she next looks (asking either of
 /// them, once both have it); his others stay.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_post_deleted_goes_from_the_users_devices_and_a_contacts_copy() {
+async fn a_post_reaches_the_other_device_at_once_and_a_deleted_one_goes() {
     use swarm_core::node::PostsResult;
     use swarm_core::posts::{self, Visibility};
     let desk = start("desk3").await;
@@ -169,10 +170,19 @@ async fn a_post_deleted_goes_from_the_users_devices_and_a_contacts_copy() {
     let laptop = start("laptop3").await;
     add(&desk, &laptop, "alice");
     add(&laptop, &desk, "owen");
+    wait_for("both of Owen's devices to be linked", || {
+        let desk = desk.handle.devices();
+        let phone = phone.handle.devices();
+        desk.devices.len() == 2 && phone.devices.len() == 2 && desk.devices.iter().all(|d| d.online) && phone.devices.iter().all(|d| d.online)
+    })
+    .await;
     posts::add(&desk.paths.posts(), &desk.identity, "news for all", Visibility::Public).unwrap();
     posts::add(&desk.paths.posts(), &desk.identity, "a second thought", Visibility::Private).unwrap();
+    desk.handle.posts_changed();
     let texts = |node: &TestNode| posts::all(&node.paths.posts()).unwrap().into_iter().map(|p| p.text).collect::<Vec<_>>();
-    wait_up_to(450, "the phone to have both posts", || texts(&phone).len() == 2).await;
+    let started = std::time::Instant::now();
+    wait_up_to(20, "the phone to have both posts", || texts(&phone).len() == 2).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "posts reached the other device in {:?}, which is the old 30s swap", started.elapsed());
     wait_for("Alice to reach Owen", || laptop.handle.peer_status("owen").is_some_and(|s| s.online)).await;
     let fetched = |result: PostsResult| match result {
         PostsResult::Live(posts) => posts.into_iter().map(|p| p.text).collect::<Vec<_>>(),
@@ -183,8 +193,30 @@ async fn a_post_deleted_goes_from_the_users_devices_and_a_contacts_copy() {
     let second = posts::all(&desk.paths.posts()).unwrap().into_iter().find(|p| p.text == "a second thought").unwrap().signature;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     assert!(posts::delete(&desk.paths.posts(), &desk.identity, &second, now).unwrap());
-    wait_up_to(450, "gone from his phone", || texts(&phone) == ["news for all"]).await;
+    desk.handle.posts_changed();
+    let started = std::time::Instant::now();
+    wait_up_to(20, "gone from his phone", || texts(&phone) == ["news for all"]).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "the deletion reached the other device in {:?}, which is the old 30s swap", started.elapsed());
     assert_eq!(fetched(laptop.handle.fetch_posts("owen").await.unwrap()), ["news for all"], "gone from Alice's copy");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(texts(&desk), ["news for all"], "and not brought back from the phone");
+}
+
+/// A chat line Owen sends reaches Alice, and his other device, as soon
+/// as the links are up: it is pushed, not held for a poll.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_message_reaches_the_peer_and_the_other_device_at_once() {
+    let desk = start("desk4").await;
+    let phone = second_device(&desk, "phone4").await;
+    let alice = start("alice4").await;
+    add(&desk, &alice, "alice");
+    add(&alice, &desk, "owen");
+    let her = alice.identity.public_key_bytes();
+    let him = desk.identity.public_key_bytes();
+    wait_for("the phone to know Alice", || phone.handle.knows("alice")).await;
+    wait_for("Alice to be reachable", || desk.handle.peer_status("alice").is_some_and(|s| s.online && !s.not_added)).await;
+    let started = std::time::Instant::now();
+    assert_eq!(desk.handle.send_message("alice", "right away").await.unwrap(), node::Delivery::Delivered);
+    wait_up_to(20, "Alice and the phone to have it", || has(&alice, &him, "right away") && has(&phone, &her, "right away")).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "the line took {:?} to reach the other side and the other device", started.elapsed());
 }

@@ -950,7 +950,7 @@ const ALL_TAGS: &[u8] = &[
     TAG_ADDRESSES, TAG_CARD, TAG_CALL_RESUME, TAG_CALL_CAMERA_OFF, TAG_CALL_SCREEN, TAG_CALL_CONFERENCE, TAG_CALL_ROSTER, TAG_CALL_HEARING, TAG_CALL_FORWARD,
     TAG_CALL_RELAYED, TAG_TIMER, TAG_CALL_DECODES, TAG_CALL_SHOWN_IN, TAG_CALL_VIA, TAG_PROFILE_CHANGED, TAG_CALL_CONTROL, TAG_CALL_INPUT, TAG_PEERS_BOOK,
     TAG_REMOVED, TAG_DEVICE_LIST, TAG_DEVICE_ADDRESSES, TAG_REQUESTS_BOOK, TAG_REACHING, TAG_CALL_THROUGH, TAG_CALL_ROOM, TAG_FILE_THROUGH, TAG_CALL_CONFERENCE_LINK,
-    TAG_MANUAL_ADDRESS, TAG_DISCOVERABLE, TAG_RECEIVE_LIMIT, TAG_REACHING_DELAYS,
+    TAG_MANUAL_ADDRESS, TAG_DISCOVERABLE, TAG_POSTS_CHANGED, TAG_RECEIVE_LIMIT, TAG_REACHING_DELAYS,
 ];
 
 /// One frame of every kind, and of every kind within one (each roster
@@ -1096,6 +1096,7 @@ fn every_frame() -> Vec<(&'static str, Frame)> {
         ("card", Frame::Notice(Notice::Card(crate::card::Card { from: [1; 32], to: [8; 32], at: 1, addresses: vec!["2001:db8::5".into()], signature: [2; 64] }))),
         ("timer", Frame::Notice(Notice::Timer(crate::disappearing::Timer { seconds: 86_400, set_at: 1_700_000_000, by: [9; 32] }))),
         ("profile changed", Frame::Notice(Notice::ProfileChanged)),
+        ("posts changed", Frame::Notice(Notice::PostsChanged)),
         ("reaching", Frame::Notice(Notice::Reaching(vec![[1; 32], [2; 32]]))),
         ("reaching delays", Frame::Notice(Notice::ReachingDelays(vec![([1; 32], 30)]))),
         ("call through", Frame::Notice(Notice::CallThrough { contact: [5; 32], signal: CallSignal::Audio(vec![1, 2, 3]) })),

@@ -1081,7 +1081,10 @@ impl App {
         self.focus = Focus::Nav;
         let visibility = if public { Visibility::Public } else { Visibility::Private };
         match posts::add(&paths().posts(), &self.identity, &text, visibility) {
-            Ok(()) => self.set_status(StatusKind::Success, format!("posted ({})", if public { "public" } else { "private" })),
+            Ok(()) => {
+                self.node.posts_changed();
+                self.set_status(StatusKind::Success, format!("posted ({})", if public { "public" } else { "private" }));
+            }
             Err(e) => self.set_status(StatusKind::Error, format!("failed to post: {e:#}")),
         }
     }

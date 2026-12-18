@@ -51,13 +51,15 @@ pub fn delete_line(node: &NodeHandle, row: &PeerRow, lines: &[swarm_core::histor
 }
 
 /// Deletes one of the user's own posts (by its signature), at once and
-/// without asking: from all their devices as they next swap posts, and
-/// from the copies contacts and followers keep as they next fetch them
-/// (within 30 days; see `posts::Deletion`). Nothing's said unless it
-/// couldn't be done.
+/// without asking: the user's other devices are told now, and the copies
+/// contacts and followers keep go as they next fetch them (within 30
+/// days; see `posts::Deletion`). Nothing's said unless it couldn't be done.
 pub fn delete_post(node: &NodeHandle, signature: &[u8; 64]) -> Option<Note> {
     match swarm_core::posts::delete(&node.paths().posts(), node.identity(), signature, crate::unix_now()) {
-        Ok(_) => None,
+        Ok(_) => {
+            node.posts_changed();
+            None
+        }
         Err(e) => Some(Note::error(format!("couldn't delete that post: {e:#}"))),
     }
 }
