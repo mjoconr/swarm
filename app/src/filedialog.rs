@@ -253,7 +253,8 @@ fn choose(title: &str, start: &Path, folder: bool, _parent: Parent) -> Result<Op
 
 /// TODO(ios): `UIDocumentPickerViewController`, the way Android's activity
 /// lends a file. Until then the window says there's no dialog. A file
-/// offered to you is still saved in the folder the caller already had.
+/// offered to you is still saved in the folder the caller already had
+/// (`paths::save_folder`, which is `Documents` on iOS).
 #[cfg(target_os = "ios")]
 fn choose(_title: &str, _start: &Path, _folder: bool, _parent: Parent) -> Result<Option<PathBuf>> {
     anyhow::bail!("TODO(ios): the system file picker is not wired up yet")

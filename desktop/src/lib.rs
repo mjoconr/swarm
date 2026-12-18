@@ -476,18 +476,23 @@ pub fn run_android(app: slint::android::AndroidApp) -> anyhow::Result<()> {
 }
 
 /// The phone's window on iOS (ios/): the same layout as Android, in the
-/// foreground. iOS sets HOME to the app's container; Swarm's folder is
-/// `.swarm` there (see `swarm_app::paths`). The log is that folder's
-/// `log`, which Xcode's console does not keep once the app has quit.
+/// foreground. iOS sets HOME to the app container, and that root is not
+/// writable, so Swarm's folder is `Library/Application Support/Swarm`
+/// (see `swarm_app::paths`), made here if it isn't yet. The log is that
+/// folder's `log`, which Xcode's console does not keep once the app has
+/// quit. When `TMPDIR` isn't set, short-lived files use the container's
+/// `tmp` rather than `/tmp`, which is outside the sandbox.
 #[cfg(target_os = "ios")]
 pub fn run_ios() -> anyhow::Result<()> {
-    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        let log = std::path::PathBuf::from(home).join(".swarm").join("log");
-        if let Some(dir) = log.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    if let Some(tmp) = swarm_app::paths::ios_tmpdir_fallback(std::env::var_os("TMPDIR").as_deref(), swarm_app::paths::dirs_home().as_deref()) {
+        let _ = swarm_app::paths::ensure_dir(&tmp);
+        if tmp.is_dir() {
+            std::env::set_var("TMPDIR", &tmp);
         }
-        std::env::set_var("SWARM_LOG", &log);
     }
+    let dir = swarm_app::paths::data_dir();
+    let _ = swarm_app::paths::ensure_dir(&dir);
+    std::env::set_var("SWARM_LOG", dir.join("log"));
     let window = PhoneWindow::new()?;
     window.global::<Look>().set_ios(true);
     run_in(window, None, false)

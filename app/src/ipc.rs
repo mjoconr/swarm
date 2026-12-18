@@ -27,7 +27,7 @@ mod imp {
     pub struct Listener(UnixListener);
 
     pub fn bind(dir: &Path) -> io::Result<Listener> {
-        std::fs::create_dir_all(dir)?;
+        crate::paths::ensure_dir(dir)?;
         use std::os::unix::fs::PermissionsExt;
         // 0700: only this user can open the directory the socket is in.
         // If that can't be set, stop — carrying on would leave the

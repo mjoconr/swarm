@@ -26,11 +26,19 @@ text all go through the shared controller, so group chats and a second
 device of the same person work too, for as long as the app is in the
 foreground and the two sides can address each other.
 
-The data folder is `.swarm` inside the app container. iOS sets `HOME`
-to that container, and `swarm_app::paths` treats iOS the way it treats
-Android, so the folder does not depend on a Unix home directory. The
-log is `.swarm/log` in the same place. The store is the same encrypted
-store as everywhere else.
+The data folder is `Library/Application Support/Swarm` inside the app
+container. iOS sets `HOME` to that container, and the container root is
+not writable, so creating `$HOME/.swarm` fails with `Operation not
+permitted`. `Library` is one of the directories iOS creates;
+`Application Support` is created if it isn't there yet. An older build
+that already has `$HOME/.swarm` keeps that folder. `SWARM_HOME`, if
+set, still says where the folder is. The log is `log` in the data
+folder. A file offered to the phone is saved in `Documents`, because
+the system file picker is not wired up yet. Short-lived files use the
+container's `tmp` (`TMPDIR`, or `$HOME/tmp` when that isn't set). The
+store is the same encrypted store as everywhere else. Cache that
+belongs to the store (posts, profiles) stays in the data folder:
+`Library/Caches` can be purged.
 
 A call is placed by the real call code. Opening the microphone still
 returns the `TODO(ios)` error, so the call ends rather than hang. The
@@ -320,7 +328,7 @@ Uploading anywhere Apple distributes from also asks about encryption
 export. Swarm's cryptography is the thing that answer is about. The
 plist deliberately does not claim the app is exempt.
 
-The keys in `.swarm` live in the app container, which iCloud backup
+The keys in the data folder live in the app container, which iCloud backup
 will copy unless the folder is excluded (`NSURLIsExcludedFromBackupKey`).
 That call is not in this slice. It should land before anyone unlocks a
 real identity on a device build.
@@ -332,7 +340,7 @@ real identity on a device build.
 | Phone window, identity, text, group chats, a second device, encrypted store, unicast UDP while the app is open | This slice. The controller is the one Android already runs. |
 | Addresses | In this slice, via `getifaddrs`. The temporary-address ioctl still needs its size checked on the iOS SDK. |
 | Opening a link | A small hook, `UIApplication.shared.open`, the same shape as Android's `openLink`. |
-| File picker | A small hook, `UIDocumentPickerViewController`, the same shape as Android's `chooseFile`. A file offered to you already falls back to the folder the caller had. |
+| File picker | A small hook, `UIDocumentPickerViewController`, the same shape as Android's `chooseFile`. A file offered to you already falls back to `Documents`. |
 | Notifications while the app is open | A small hook, User Notifications, the same shape as `notifyMessage`. They do not arrive once the app is suspended. |
 | Ringtone while the app is open | Play the samples `ringtone` already produces, through the audio session. |
 | Call audio | The Android microphone bridge, in `AVAudioSession` terms: the session, then the Core Audio stream `cpal` can open, then interruptions. Opus and the echo canceller stay. |
@@ -364,8 +372,8 @@ real identity on a device build.
    paid account, and the device discovery work waits on Apple's answer.
 6. The minimum iOS version. This slice uses 16. The scene manifest is
    already in the plist because iOS 27 requires it.
-7. Excluding `.swarm` from iCloud backup before any device build is
-   used with a real identity.
+7. Excluding the data folder from iCloud backup before any device build
+   is used with a real identity.
 8. What the next slice is. Foreground audio and the camera are the
    pieces that match Android and do not change the architecture. The
    push path does.
