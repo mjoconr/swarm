@@ -569,8 +569,9 @@ pub fn local_addresses() -> Vec<IpAddr> {
 /// The addresses to offer others, as one comma-separated address field:
 /// every global one (a channel might have members anywhere), then every
 /// local one (members on the same LAN or VPN reach you there, and on a
-/// LAN-only network that's all there is). Tried in this order. Empty
-/// when there are none.
+/// LAN-only network that's all there is). A dial does not keep this
+/// order: an address on the same network is tried before a global one
+/// (`addressbook::order_dials`). Empty when there are none.
 pub fn detected_address() -> String {
     global_addresses().into_iter().chain(local_addresses()).map(|a| a.to_string()).collect::<Vec<_>>().join(",")
 }

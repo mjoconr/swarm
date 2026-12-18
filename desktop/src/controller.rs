@@ -1192,7 +1192,10 @@ impl State {
             Action::Post(text, public) => {
                 let visibility = if public { Visibility::Public } else { Visibility::Private };
                 match posts::add(&paths().posts(), node.identity(), &text, visibility) {
-                    Ok(()) => self.say(Note::success(format!("posted ({})", if public { "for anyone" } else { "for contacts" }))),
+                    Ok(()) => {
+                        node.posts_changed();
+                        self.say(Note::success(format!("posted ({})", if public { "for anyone" } else { "for contacts" })));
+                    }
                     Err(e) => self.say(Note::error(format!("couldn't post: {e:#}"))),
                 }
             }

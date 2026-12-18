@@ -610,23 +610,26 @@ impl PeerTask {
         }
     }
 
-    /// Where to dial them: the address that worked last time first, then
-    /// where they've said they are (newest first: some of them each
-    /// time, all of them every `ALL_LEARNED_EVERY` tries), then what was
-    /// typed.
+    /// Where to dial them. A near address (the LAN, loopback) is tried
+    /// before a global one, then one global address, so a same-network
+    /// path is taken when there is one and a global path is not stuck
+    /// behind a list of dead LAN addresses (`addressbook::order_dials`).
+    /// The path that worked last time stays first only when nothing
+    /// nearer is known. Some of the ordered list each time, all of it
+    /// every `ALL_LEARNED_EVERY` tries. What was typed is in there too.
     async fn addresses_to_dial(&mut self, peer: &Peer) -> Vec<SocketAddr> {
         self.dials += 1;
         let learned = crate::addressbook::load(&self.ctx.paths.addresses(), &self.address_key(peer));
-        let learned = if self.dials % ALL_LEARNED_EVERY == 1 { &learned[..] } else { &learned[..learned.len().min(LEARNED_EACH_TIME)] };
         let scopes = self.ctx.link_scopes.locked().clone();
-        let mut resolved: Vec<SocketAddr> = self.last_good.into_iter().collect();
         let typed = if self.device.is_some() { Vec::new() } else { crate::peers::resolve_address(&peer.address).await.unwrap_or_default() };
-        for addr in crate::addressbook::dialable(learned, &scopes).into_iter().chain(typed) {
+        let mut resolved = crate::addressbook::dialable(&learned, &scopes);
+        for addr in typed {
             if !resolved.contains(&addr) {
                 resolved.push(addr);
             }
         }
-        resolved
+        let ordered = crate::addressbook::order_dials(resolved, self.last_good);
+        if self.dials % ALL_LEARNED_EVERY == 1 { ordered } else { ordered.into_iter().take(LEARNED_EACH_TIME).collect() }
     }
 
     /// Dials, all at once, each of the user's addresses that no device of
@@ -1600,7 +1603,7 @@ impl<'t> Session<'t> {
                 self.on_cover_hello(requires).await;
                 Ok(())
             }
-            protocol::Incoming::Notice(protocol::Notice::Introduce { .. } | protocol::Notice::Carbon { .. } | protocol::Notice::Follow { .. }) => Ok(()),
+            protocol::Incoming::Notice(protocol::Notice::Introduce { .. } | protocol::Notice::Carbon { .. } | protocol::Notice::Follow { .. } | protocol::Notice::PostsChanged) => Ok(()),
             protocol::Incoming::Notice(protocol::Notice::ManualAddress { .. } | protocol::Notice::Discoverable { .. }) => Ok(()),
             protocol::Incoming::Notice(protocol::Notice::ReceiveLimit { limit, in_call }) => {
                 self.on_receive_limit(limit);

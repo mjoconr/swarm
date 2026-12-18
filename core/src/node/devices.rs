@@ -19,7 +19,10 @@
 //!   `DEVICE_ADDRESSES_EVERY` and sent if it's changed (so two that have
 //!   never met, as when both were added from a third, find each other:
 //!   `tell_addresses`); copies of the messages each
-//!   sends and receives (`carbon`); each other's posts; groups (as on
+//!   sends and receives (`carbon`), pushed as soon as they're queued;
+//!   each other's posts, told as soon as one is written (`PostsChanged`)
+//!   and asked for then, and again every `POSTS_SYNC` if a post was
+//!   written by another process; groups (as on
 //!   a contact's connection: `channels`); the user's name and picture (`ownlook`) and
 //!   peers (`ownpeers`); and, the first time two devices meet, each
 //!   one's peers and chats (`crate::bundle`), so a device just added has
@@ -45,7 +48,9 @@ use tokio::sync::watch;
 /// How often the links needed are worked out (and at once when the list
 /// changes).
 const RECHECK: Duration = Duration::from_secs(10);
-/// How often device links swap posts.
+/// How often device links swap posts when nothing has said they changed
+/// (a post written by another process). One written here is told at once
+/// (`NodeHandle::posts_changed`).
 const POSTS_SYNC: Duration = Duration::from_secs(30);
 /// How often the user's peers are looked at for a change, to pass on.
 const PEERS_BOOK_CHECK: Duration = Duration::from_secs(2);
@@ -682,7 +687,11 @@ async fn dial_list(ctx: &Ctx, device: &[u8; 32], learned: Vec<std::net::SocketAd
             }
         }
     }
-    ctx.answered.locked().leaving_out(device, all)
+    let all = ctx.answered.locked().leaving_out(device, all);
+    // A LAN address first, then one global, so two devices on the same
+    // network meet there instead of on a global address that answers
+    // first only because it was listed first.
+    crate::addressbook::order_dials(all, None)
 }
 
 /// Keeps a link to each of the user's other devices, for as long as the
@@ -831,9 +840,9 @@ fn start(ctx: &Arc<Ctx>, conn: AuthenticatedConnection, dialed_by_us: bool) {
 }
 
 /// What a link to another of our own devices carries besides the list
-/// and addresses: copies of messages, each other's posts (every so often:
-/// they're written straight to the file, so there's nothing to be told
-/// of), the user's
+/// and addresses: copies of messages (as soon as they're queued), each
+/// other's posts (as soon as one is written, and every `POSTS_SYNC`
+/// otherwise), the user's
 /// peers, and once, each one's peers and chats.
 struct Duties {
     ctx: Arc<Ctx>,
@@ -841,6 +850,14 @@ struct Duties {
     who: String,
     carbons: tokio::sync::broadcast::Receiver<()>,
     flush_now: bool,
+    /// This device wrote or deleted a post: tell the other device so it
+    /// asks (`PostsChanged`).
+    posts_rx: tokio::sync::broadcast::Receiver<()>,
+    /// Ask them for posts on the next turn (the link just came up, they
+    /// said theirs changed, or the periodic swap).
+    posts_due: bool,
+    /// They said theirs changed while an ask was already out.
+    posts_again: bool,
     posts_sync: tokio::time::Interval,
     posts_asked: Option<(protocol::RequestId, crate::posts::Fetched)>,
     /// The newest post they've sent, by their clock: the next ask starts
@@ -867,7 +884,10 @@ struct Duties {
 enum Duty {
     /// Send the copies waiting for that device.
     Carbons,
+    /// Ask them for posts.
     Posts,
+    /// Tell them this device's posts changed, so they ask.
+    PostsTell,
     PeersBook,
     Bundle,
 }
@@ -881,7 +901,12 @@ impl Duties {
             who: label(ctx, &remote),
             carbons: ctx.carbon_tx.subscribe(),
             flush_now: true,
-            posts_sync: tokio::time::interval(POSTS_SYNC),
+            posts_rx: ctx.posts_tx.subscribe(),
+            // Ask once as the link comes up, so posts written before it
+            // existed are swapped without waiting out `POSTS_SYNC`.
+            posts_due: true,
+            posts_again: false,
+            posts_sync: tokio::time::interval_at(tokio::time::Instant::now() + POSTS_SYNC, POSTS_SYNC),
             posts_asked: None,
             posts_newest: 0,
             peers_book_check: tokio::time::interval(PEERS_BOOK_CHECK),
@@ -909,6 +934,14 @@ impl Duties {
                 }
                 carbon = self.carbons.recv() => match carbon {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Duty::Carbons,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                },
+                _ = std::future::ready(()), if self.posts_due && self.posts_asked.is_none() => {
+                    self.posts_due = false;
+                    return Duty::Posts;
+                }
+                post = self.posts_rx.recv() => match post {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Duty::PostsTell,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
                 },
                 _ = self.posts_sync.tick(), if self.posts_asked.is_none() => return Duty::Posts,
@@ -941,6 +974,7 @@ impl Duties {
                 }
                 Ok(())
             }
+            Duty::PostsTell => protocol::send_notice(conn, Notice::PostsChanged).await,
             Duty::Posts => {
                 let since = self.posts_newest.saturating_sub(POSTS_SYNC.as_secs() * 2);
                 let id = protocol::request(conn, Request::ListPosts { since }).await?;
@@ -990,10 +1024,12 @@ impl Duties {
                 if !more {
                     let (_, fetched) = self.posts_asked.take().expect("checked");
                     let me = me(ctx);
+                    let mut changed_posts = false;
                     if let Ok(n) = crate::posts::take_deletions(&ctx.paths.posts(), &fetched.deleted, &[me], super::unix_now())
                         && n > 0
                     {
                         log!(ctx, "{n} post(s) deleted on your device {who}");
+                        changed_posts = true;
                     }
                     let got = fetched.posts;
                     let believable = super::unix_now().saturating_add(crate::postcache::CLOCK_SLACK);
@@ -1001,7 +1037,15 @@ impl Duties {
                     if let Ok(n) = crate::posts::merge(&ctx.paths.posts(), &got, &[me])
                         && n > 0 {
                             log!(ctx, "{n} post(s) from your device {who}");
+                            changed_posts = true;
                         }
+                    if changed_posts {
+                        ctx.message_updates.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                    if self.posts_again {
+                        self.posts_again = false;
+                        self.posts_due = true;
+                    }
                 }
                 None
             }
@@ -1244,6 +1288,14 @@ async fn run(ctx: Arc<Ctx>, mut conn: AuthenticatedConnection, remote: [u8; 32],
                         duties.on_notice(notice).map(|_| ())
                     }
                     Ok(Incoming::Notice(Notice::ProfileChanged)) => look.ask(&mut conn).await,
+                    Ok(Incoming::Notice(Notice::PostsChanged)) => {
+                        if duties.posts_asked.is_none() {
+                            duties.posts_due = true;
+                        } else {
+                            duties.posts_again = true;
+                        }
+                        Ok(())
+                    }
                     Ok(Incoming::Notice(Notice::Reaching(users))) => {
                         proxy.on_reaching(users);
                         duties.flush_now = true;

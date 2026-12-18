@@ -162,6 +162,7 @@ const TAG_WITHDRAWALS_BOOK: u8 = 0xAE;
 const TAG_DELIVERED: u8 = 0x93;
 const TAG_UNSAID: u8 = 0x94;
 const TAG_DISCOVERABLE: u8 = 0x95;
+const TAG_POSTS_CHANGED: u8 = 0x90;
 const TAG_RECEIVE_LIMIT: u8 = 0x97;
 const TAG_CHANNEL_POST: u8 = 0xC1;
 const TAG_CHANNEL_EVENT: u8 = 0xC2;
@@ -259,6 +260,7 @@ pub(crate) fn tag_name(tag: u8) -> &'static str {
         TAG_DELIVERED => "delivered",
         TAG_UNSAID => "unsaid",
         TAG_DISCOVERABLE => "discoverable",
+        TAG_POSTS_CHANGED => "posts changed",
         TAG_RECEIVE_LIMIT => "receive limit",
         _ => "?",
     }

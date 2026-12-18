@@ -469,6 +469,9 @@ pub(crate) struct Ctx {
     /// A copy of a message has been queued for the user's other devices
     /// (see `devices::carbon`).
     carbon_tx: tokio::sync::broadcast::Sender<()>,
+    /// This device's posts changed (`posts_changed`): each link to another
+    /// of the user's devices tells them, so they ask now.
+    posts_tx: tokio::sync::broadcast::Sender<()>,
     /// The messages last known delivered (see `devices::delivered`), the
     /// newest last.
     delivered: Mutex<std::collections::VecDeque<outbox::MessageId>>,
@@ -739,6 +742,7 @@ fn new_ctx(identity: Arc<Identity>, device: Arc<Identity>, paths: Paths, log: Lo
         join_offer: Mutex::new(None),
         device_news: Mutex::new(Vec::new()),
         carbon_tx: tokio::sync::broadcast::channel(256).0,
+        posts_tx: tokio::sync::broadcast::channel(16).0,
         delivered: Mutex::new(std::collections::VecDeque::new()),
         siblings: Mutex::new(HashMap::new()),
         device_calls: Mutex::new(HashMap::new()),
@@ -1344,6 +1348,7 @@ impl NodeHandle {
         };
         let (id, sent_at, lifetime) = queue_message(&self.ctx.paths, &peer.public_key, &text)?;
         devices::carbon(&self.ctx, peer.public_key, id, true, sent_at, crate::disappearing::expires(sent_at, lifetime), &text);
+        self.ctx.message_updates.send_modify(|n| *n = n.wrapping_add(1));
         if not_added {
             return Ok(Delivery::HeldUntilAdded);
         }
@@ -1393,6 +1398,7 @@ impl NodeHandle {
         let _ = crate::waiting::add(&self.ctx.paths.waiting(), &first, id, sent_at, expires, &text);
         let _ = crate::history::append_message(&self.ctx.paths.history(), &first, crate::history::Direction::Sent, &text, sent_at, expires, Some(id));
         devices::carbon(&self.ctx, first, id, true, sent_at, expires, &text);
+        self.ctx.message_updates.send_modify(|n| *n = n.wrapping_add(1));
         let mut waiting = Vec::new();
         for (_, requests, online, not_added) in &targets {
             if *online && !*not_added {
@@ -1492,6 +1498,14 @@ impl NodeHandle {
         crate::profile::set(&self.ctx.paths.profile(), &self.ctx.identity, status, avatar)?;
         self.ctx.my_profile.send_modify(|n| *n = n.wrapping_add(1));
         Ok(())
+    }
+
+    /// This device's posts changed (one added or deleted). Another of the
+    /// user's devices is told now, over the link already up, and asks for
+    /// them instead of waiting for the next periodic swap. A post written
+    /// into the file by another process is still picked up on that swap.
+    pub fn posts_changed(&self) {
+        let _ = self.ctx.posts_tx.send(());
     }
 }
 

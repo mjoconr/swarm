@@ -160,6 +160,10 @@ pub enum Notice {
     /// Between peers: the sender's status or picture has changed, to be
     /// asked for again (`Request::Profile`).
     ProfileChanged,
+    /// Between the user's devices: the sender wrote or deleted a post.
+    /// The receiver asks for posts now (`Request::ListPosts`) instead of
+    /// waiting for the periodic swap.
+    PostsChanged,
     /// Between a user's devices: the peers (their user keys) the sender
     /// is connected to directly now, and will pass things on to for the
     /// user's other devices (see `node::proxy`); none, if it isn't let
@@ -307,6 +311,7 @@ pub(super) fn encode_notice(notice: &Notice) -> Vec<u8> {
             w.into_bytes()
         }
         Notice::ProfileChanged => vec![TAG_PROFILE_CHANGED],
+        Notice::PostsChanged => vec![TAG_POSTS_CHANGED],
         Notice::PeersBook { entries } => {
             let mut w = Writer::new(TAG_PEERS_BOOK);
             write_list(&mut w, entries, |w, e| {
@@ -532,6 +537,7 @@ pub(super) fn decode_notice(tag: u8, r: &mut Reader) -> Result<Option<Frame>> {
             })?,
         }),
         TAG_PROFILE_CHANGED => Frame::Notice(Notice::ProfileChanged),
+        TAG_POSTS_CHANGED => Frame::Notice(Notice::PostsChanged),
         TAG_CARD => {
             let (from, to, at, signature) = (r.array()?, r.array()?, r.u64()?, r.array()?);
             let addresses = read_short_list(r, crate::card::MAX_ADDRESSES, |r| r.str())?;
