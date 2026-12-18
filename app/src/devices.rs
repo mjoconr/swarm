@@ -45,6 +45,11 @@ pub async fn keep_addresses(node: swarm_core::node::NodeHandle) {
         }
         let now = (now, crate::addrs::link_scopes());
         if now != last {
+            // A later change is the network path moving. The socket is
+            // opened again so sends are not left on the old path.
+            if !last.0.is_empty() || !last.1.is_empty() {
+                node.rebind_socket();
+            }
             node.set_my_addresses(now.0.clone(), now.1.clone());
             last = now;
         }

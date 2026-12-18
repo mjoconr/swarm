@@ -5,7 +5,27 @@
 //! written to Swarm's own files.
 
 use std::path::Path;
+use std::sync::Mutex;
 use swarm_core::identity::Identity;
+
+/// Whether a passphrase is remembered, once that has been asked. The
+/// window asks on every redraw; the keychain is not read again for that.
+static REMEMBERED: Mutex<Option<bool>> = Mutex::new(None);
+
+fn cached_remembered() -> Option<bool> {
+    *REMEMBERED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_remembered(on: bool) {
+    *REMEMBERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
+}
+
+/// Read the keychain once, off the thread that draws the window. Later
+/// `remembered` calls use what this found, and `save` and `forget`
+/// update it.
+pub fn prime() {
+    set_remembered(OsStore::current().load().is_some());
+}
 
 use crate::launch::{self, UnlockFailed};
 
@@ -48,14 +68,22 @@ impl Store for OsStore {
 
     fn save(&self, passphrase: &str) -> Result<(), String> {
         let entry = keyring::Entry::new(SERVICE, &self.account).map_err(|e| e.to_string())?;
-        entry.set_password(passphrase).map_err(|e| e.to_string())
+        entry.set_password(passphrase).map_err(|e| e.to_string())?;
+        set_remembered(true);
+        Ok(())
     }
 
     fn forget(&self) -> Result<(), String> {
         let entry = keyring::Entry::new(SERVICE, &self.account).map_err(|e| e.to_string())?;
         match entry.delete_credential() {
-            Ok(()) => Ok(()),
-            Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) => {
+                set_remembered(false);
+                Ok(())
+            }
+            Err(keyring::Error::NoEntry) => {
+                set_remembered(false);
+                Ok(())
+            }
             Err(e) => Err(e.to_string()),
         }
     }
@@ -84,7 +112,9 @@ impl Store for MemoryStore {
 }
 
 pub fn load() -> Option<String> {
-    OsStore::current().load()
+    let passphrase = OsStore::current().load();
+    set_remembered(passphrase.is_some());
+    passphrase
 }
 
 pub fn save(passphrase: &str) -> Result<(), String> {
@@ -95,9 +125,14 @@ pub fn forget() -> Result<(), String> {
     OsStore::current().forget()
 }
 
-/// Whether a passphrase is remembered for this data folder.
+/// Whether a passphrase is remembered for this data folder. The keychain
+/// is read once; `save` and `forget` keep the answer up to date.
 pub fn remembered() -> bool {
-    load().is_some()
+    if let Some(on) = cached_remembered() {
+        return on;
+    }
+    prime();
+    cached_remembered().unwrap_or(false)
 }
 
 /// Opens the identity at `path` with the passphrase in `store`.
@@ -166,5 +201,15 @@ mod tests {
         assert!(err.contains("no longer opens"));
         assert!(store.load().is_none(), "a passphrase that doesn't open it is forgotten");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembered_follows_the_cached_flag_save_and_forget_update() {
+        set_remembered(false);
+        assert!(!remembered(), "nothing remembered");
+        set_remembered(true);
+        assert!(remembered(), "save records that a passphrase is kept");
+        set_remembered(false);
+        assert!(!remembered(), "forget records that it is gone");
     }
 }

@@ -206,6 +206,7 @@ pub async fn start(
     log: node::Logger,
 ) -> Result<(NodeHandle, mpsc::UnboundedReceiver<CallEvent>)> {
     crate::control::ensure_single_instance(DEFAULT_PORT)?;
+    let _ = tokio::task::spawn_blocking(crate::secret::prime).await;
     let log = crate::time::stamped(log);
     let config = NodeConfig { paths: crate::paths(), port: DEFAULT_PORT, cover_bits_per_second: cover, log: log.clone() };
     let (node, call_events) = node::start(Arc::new(identity), config).await?;

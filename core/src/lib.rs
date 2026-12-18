@@ -50,6 +50,7 @@ pub mod tally;
 pub mod text;
 pub mod transfer;
 pub mod transport;
+mod udpsock;
 pub mod video;
 pub mod unsaying;
 pub mod waiting;
