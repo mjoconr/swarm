@@ -247,7 +247,7 @@ fn send_plain(io: &tokio::net::UdpSocket, transmit: &Transmit) -> io::Result<()>
             transmit.contents.as_ptr().cast(),
             transmit.contents.len(),
             0,
-            addr.as_ptr(),
+            addr.as_ptr().cast(),
             addr.len(),
         )
     };
