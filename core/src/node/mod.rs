@@ -563,6 +563,14 @@ pub(crate) struct Ctx {
 /// still go, so seconds without either is a call that's ended.
 const IN_A_CALL_FOR: Duration = Duration::from_secs(3);
 
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        crate::transport::stop_socket_watch(&self.endpoint);
+        self.endpoint.close(0u32.into(), b"");
+    }
+}
+
 impl Ctx {
     /// A call's sound or a picture went or came just now.
     pub(crate) fn call_media(&self) {
@@ -684,6 +692,7 @@ pub async fn start(identity: Arc<Identity>, config: NodeConfig) -> Result<(NodeH
     log!(ctx, "listening on port {} ({families}), identity {}", config.port, ctx.identity.public_key_base64());
     devices::sync_receiving_only(&ctx);
     let handle = run(&ctx)?;
+    tokio::spawn(crate::transport::watch_socket(ctx.endpoint.clone(), ctx.log.clone()));
     tokio::spawn(listener::accept_loop(ctx.clone(), ctx.endpoint.clone()));
     let call_events_rx = ctx_call_events_rx(&ctx);
     Ok((handle, call_events_rx))
@@ -899,6 +908,12 @@ impl NodeHandle {
         self.ctx.discoverable.subscribe()
     }
 
+    /// Open the QUIC socket again, on the same port. Used when the
+    /// network path changes, and when a send is refused.
+    pub fn rebind_socket(&self) {
+        crate::transport::request_rebind(&self.ctx.endpoint);
+    }
+
     /// Where this device can be reached now (`addresses`, most useful
     /// first), told to every peer when they connect and again whenever it
     /// changes; and the interfaces (`link_scopes`, by index) a peer's
@@ -1103,6 +1118,7 @@ impl NodeHandle {
     pub async fn shutdown(&self) {
         self.ctx.stopped.store(true, Ordering::Relaxed);
         self.ctx.withdrawals_wake.notify_one();
+        crate::transport::stop_socket_watch(&self.ctx.endpoint);
         self.ctx.endpoint.close(0u32.into(), b"");
         let _ = tokio::time::timeout(Duration::from_millis(500), self.ctx.endpoint.wait_idle()).await;
     }

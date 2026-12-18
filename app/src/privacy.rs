@@ -34,6 +34,19 @@ pub struct Access {
     pub control: bool,
 }
 
+/// How long a permission check is kept. The window redraws every 300 ms;
+/// asking macOS each time is a TCC call on every redraw. A change made
+/// in System Settings shows within this.
+const ACCESS_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
+
+static ACCESS: std::sync::Mutex<Option<(std::time::Instant, Access)>> = std::sync::Mutex::new(None);
+
+/// Ask again on the next `access`, after System Settings was opened or
+/// a permission was requested.
+pub fn forget_access() {
+    *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The deep link System Settings opens for `pane`.
 pub fn pane_url(pane: Pane) -> &'static str {
     match pane {
@@ -68,6 +81,18 @@ pub fn accessibility() -> bool {
 }
 
 pub fn access() -> Access {
+    let mut kept = ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, access)) = *kept {
+        if at.elapsed() < ACCESS_KEPT {
+            return access;
+        }
+    }
+    let access = read_access();
+    *kept = Some((std::time::Instant::now(), access));
+    access
+}
+
+fn read_access() -> Access {
     #[cfg(target_os = "macos")]
     {
         Access { applies: true, screen: screen_recording(), control: accessibility() }
@@ -81,6 +106,7 @@ pub fn access() -> Access {
 /// Asks macOS for Screen Recording if it isn't allowed yet, so Swarm
 /// appears in that list. Already allowed: nothing is shown.
 pub fn request_screen_recording() -> bool {
+    forget_access();
     #[cfg(target_os = "macos")]
     {
         unsafe { swarm_macos_request_screen_recording() == 1 }
@@ -94,6 +120,7 @@ pub fn request_screen_recording() -> bool {
 /// Asks macOS for Accessibility if it isn't allowed yet. The prompt is
 /// what registers Swarm under Privacy & Security > Accessibility.
 pub fn request_accessibility() -> bool {
+    forget_access();
     #[cfg(target_os = "macos")]
     {
         unsafe { swarm_macos_request_accessibility() == 1 }
@@ -140,6 +167,7 @@ pub fn fix_for(text: &str) -> Option<Pane> {
 
 /// Opens System Settings on `pane`.
 pub fn open(pane: Pane) {
+    forget_access();
     #[cfg(target_os = "macos")]
     {
         let name = match pane {

@@ -241,13 +241,94 @@ pub fn bind(addr: SocketAddr) -> Result<Endpoint> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let server_config = self_signed_server_config()?;
-    let socket = dual_stack_socket(addr).with_context(|| format!("binding QUIC endpoint on {addr}"))?;
+    // Both sockets in a rebind need reuse: Quinn keeps the old one until
+    // the new one receives, and the port is still held.
+    let socket = dual_stack_socket(addr, true).with_context(|| format!("binding QUIC endpoint on {addr}"))?;
     let runtime = quinn::default_runtime().context("no async runtime for QUIC")?;
-    let socket = Arc::new(Limited::new(runtime.wrap_udp_socket(socket).with_context(|| format!("binding QUIC endpoint on {addr}"))?));
+    let recovery = crate::udpsock::Recovery::new();
+    let seen = crate::udpsock::SeenSocket::new(socket, recovery.clone()).with_context(|| format!("binding QUIC endpoint on {addr}"))?;
+    let socket = Arc::new(Limited::new(Arc::new(seen), recovery.clone()));
     let mut endpoint = Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(server_config), socket, runtime)
         .with_context(|| format!("binding QUIC endpoint on {addr}"))?;
     endpoint.set_default_client_config(insecure_client_config()?);
+    remember_recovery(&endpoint, recovery);
     Ok(endpoint)
+}
+
+/// The recovery state of the socket `endpoint` is on, by the port it
+/// bound. Tests bind port 0, so the port is read back after the bind.
+fn remember_recovery(endpoint: &Endpoint, recovery: Arc<crate::udpsock::Recovery>) {
+    if let Ok(addr) = endpoint.local_addr() {
+        recoveries().lock().unwrap_or_else(|e| e.into_inner()).insert(addr.port(), recovery);
+    }
+}
+
+fn recoveries() -> &'static std::sync::Mutex<std::collections::HashMap<u16, Arc<crate::udpsock::Recovery>>> {
+    static RECOVERIES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u16, Arc<crate::udpsock::Recovery>>>> = std::sync::OnceLock::new();
+    RECOVERIES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn recovery_on(endpoint: &Endpoint) -> Option<Arc<crate::udpsock::Recovery>> {
+    let port = endpoint.local_addr().ok()?.port();
+    recoveries().lock().unwrap_or_else(|e| e.into_inner()).get(&port).cloned()
+}
+
+/// The addresses this device can be reached at have changed, or it has
+/// woken: put the endpoint on a fresh socket. Sends that the system
+/// refuses ask for the same thing.
+pub fn request_rebind(endpoint: &Endpoint) {
+    if let Some(recovery) = recovery_on(endpoint) {
+        recovery.request();
+    }
+}
+
+/// Bind a fresh socket on the same port and hand it to `endpoint`.
+/// Quinn moves every connection onto it and tells each that its local
+/// address may have changed.
+pub fn rebind_endpoint(endpoint: &Endpoint) -> std::io::Result<()> {
+    let like = endpoint.local_addr()?;
+    let socket = dual_stack_socket(like, true)?;
+    let recovery = recovery_on(endpoint).unwrap_or_else(crate::udpsock::Recovery::new);
+    let seen = crate::udpsock::SeenSocket::new(socket, recovery.clone())?;
+    let socket = Arc::new(Limited::new(Arc::new(seen), recovery.clone()));
+    endpoint.rebind_abstract(socket)?;
+    remember_recovery(endpoint, recovery.clone());
+    recovery.rebind_ok();
+    Ok(())
+}
+
+/// Watches one endpoint: a refused send, a change of address, or a wake
+/// from sleep, and rebinds. The wait between tries grows while rebinding
+/// keeps failing, so a host with no network is not rebound in a loop.
+/// Stops when `stopped` is set.
+pub fn stop_socket_watch(endpoint: &Endpoint) {
+    if let Some(recovery) = recovery_on(endpoint) {
+        recovery.stop();
+    }
+}
+
+pub async fn watch_socket(endpoint: Endpoint, log: crate::node::Logger) {
+    let Some(recovery) = recovery_on(&endpoint) else { return };
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if recovery.stopped() {
+            return;
+        }
+        if recovery.woke() {
+            recovery.request();
+            log("the computer woke: opening the QUIC socket again".into());
+        }
+        if !recovery.due() {
+            continue;
+        }
+        match rebind_endpoint(&endpoint) {
+            Ok(()) => log(format!("QUIC socket opened again on port {}", endpoint.local_addr().map(|a| a.port()).unwrap_or(0))),
+            Err(e) => {
+                recovery.rebind_failed();
+                log(format!("QUIC socket couldn't be opened again: {e}"));
+            }
+        }
+    }
 }
 
 /// The most this device sends, in bits a second, all told (0: no limit):
@@ -299,9 +380,22 @@ struct Bucket {
     held_until: Option<std::time::Instant>,
 }
 
+// The poller whose `poll_writable` just returned ready, on this thread.
+// Quinn calls `try_send` straight after, on the same thread, with no
+// await in between, so the send can mark that poller and no other.
+std::thread_local! {
+    static SENDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+static NEXT_POLLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 impl Limited {
-    fn new(inner: Arc<dyn quinn::AsyncUdpSocket>) -> Limited {
-        Limited { inner, bucket: std::sync::Mutex::new(Bucket { tokens: f64::MAX, filled: std::time::Instant::now(), held_until: None }) }
+    fn new(inner: Arc<dyn quinn::AsyncUdpSocket>, recovery: Arc<crate::udpsock::Recovery>) -> Limited {
+        let _ = recovery;
+        Limited {
+            inner,
+            bucket: std::sync::Mutex::new(Bucket { tokens: f64::MAX, filled: std::time::Instant::now(), held_until: None }),
+        }
     }
 }
 
@@ -313,29 +407,44 @@ impl Bucket {
         self.tokens = (self.tokens.min(most) + now.duration_since(self.filled).as_secs_f64() * bytes_per_second).min(most);
         self.filled = now;
     }
+
+    /// Handshake packets still take their bytes, but the debt stops at
+    /// one burst. Past that, `held_until` would sit minutes ahead and
+    /// every send would wait behind it.
+    fn take(&mut self, bytes: f64, most: f64) {
+        self.tokens = (self.tokens - bytes).max(-most);
+    }
 }
 
 impl quinn::AsyncUdpSocket for Limited {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
         let inner = self.inner.clone().create_io_poller();
-        Box::pin(LimitedPoller { socket: self, inner, sleep: None })
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let id = NEXT_POLLER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(LimitedPoller { socket: self, inner, sleep: None, held, id })
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
         use crate::lock::Locked;
         let handshake = transmit.contents.first().is_some_and(|b| b & 0x80 != 0);
+        let poller = SENDING.with(|id| id.replace(0));
         if let Some(limit) = bandwidth_limit() {
             let bytes_per_second = limit as f64 / 8.0;
             let now = std::time::Instant::now();
             let mut bucket = self.bucket.locked();
             bucket.fill(now, bytes_per_second);
+            let most = (bytes_per_second / 20.0).max(15_000.0);
             if !handshake && bucket.tokens <= 0.0 {
-                bucket.held_until = Some(now + Duration::from_secs_f64(-bucket.tokens / bytes_per_second + 0.000_1));
+                let wait = (-bucket.tokens / bytes_per_second + 0.000_1).clamp(0.0, 2.0);
+                bucket.held_until = Some(now + Duration::from_secs_f64(wait));
+                drop(bucket);
+                mark_held(poller);
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
             drop(bucket);
             self.inner.try_send(transmit)?;
-            self.bucket.locked().tokens -= transmit.contents.len() as f64;
+            let mut bucket = self.bucket.locked();
+            bucket.take(transmit.contents.len() as f64, most);
             return Ok(());
         }
         self.inner.try_send(transmit)
@@ -362,40 +471,71 @@ impl quinn::AsyncUdpSocket for Limited {
     }
 }
 
+fn mark_held(poller: usize) {
+    if poller == 0 {
+        return;
+    }
+    HELD_FLAG.with(|flag| {
+        if let Some(held) = flag.borrow_mut().take() {
+            held.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
 /// Writable when the socket is and no packet's being held (see `Limited`).
 #[derive(Debug)]
 struct LimitedPoller {
     socket: Arc<Limited>,
     inner: std::pin::Pin<Box<dyn quinn::UdpPoller>>,
     sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// Set when this poller's own data send was held. A handshake send
+    /// on this connection clears nothing and is not held: the first
+    /// `poll_writable` returns ready so `try_send` can see the packet.
+    held: Arc<std::sync::atomic::AtomicBool>,
+    id: usize,
 }
 
 impl quinn::UdpPoller for LimitedPoller {
     fn poll_writable(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context) -> std::task::Poll<std::io::Result<()>> {
         use crate::lock::Locked;
-        loop {
-            let held = {
-                let mut bucket = self.socket.bucket.locked();
-                match bucket.held_until {
-                    Some(until) if until > std::time::Instant::now() => Some(until),
-                    _ => {
-                        bucket.held_until = None;
-                        None
+        // Only a poller whose own data send was refused waits. The first
+        // poll returns ready even while the bucket is empty, so a
+        // handshake packet reaches `try_send` and goes out.
+        if self.held.load(std::sync::atomic::Ordering::Relaxed) {
+            loop {
+                let until = {
+                    let mut bucket = self.socket.bucket.locked();
+                    match bucket.held_until {
+                        Some(until) if until > std::time::Instant::now() => Some(until),
+                        _ => {
+                            bucket.held_until = None;
+                            None
+                        }
                     }
+                };
+                let Some(until) = until else { break };
+                let deadline = tokio::time::Instant::from_std(until);
+                match &mut self.sleep {
+                    Some(sleep) => sleep.as_mut().reset(deadline),
+                    None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
                 }
-            };
-            let Some(until) = held else { break };
-            let deadline = tokio::time::Instant::from_std(until);
-            match &mut self.sleep {
-                Some(sleep) => sleep.as_mut().reset(deadline),
-                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+                if self.sleep.as_mut().expect("just set").as_mut().poll(cx).is_pending() {
+                    return std::task::Poll::Pending;
+                }
             }
-            if self.sleep.as_mut().expect("just set").as_mut().poll(cx).is_pending() {
-                return std::task::Poll::Pending;
-            }
+            self.held.store(false, std::sync::atomic::Ordering::Relaxed);
         }
-        self.inner.as_mut().poll_writable(cx)
+        let ready = self.inner.as_mut().poll_writable(cx);
+        if matches!(ready, std::task::Poll::Ready(Ok(()))) {
+            SENDING.with(|id| id.set(self.id));
+            HELD_FLAG.with(|flag| *flag.borrow_mut() = Some(self.held.clone()));
+        }
+        ready
     }
+}
+
+std::thread_local! {
+    static HELD_FLAG: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
 use std::future::Future as _;
@@ -404,11 +544,18 @@ use std::future::Future as _;
 /// socket (and port) also takes IPv4 — Linux does that by default, but
 /// Windows doesn't. Where the system won't allow it, it stays IPv6-only
 /// rather than failing.
-fn dual_stack_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+pub(crate) fn dual_stack_socket(addr: SocketAddr, reuse: bool) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
         let _ = socket.set_only_v6(false);
+    }
+    if reuse {
+        // Quinn keeps the socket being replaced until the new one
+        // receives, so the port is still held while this one binds.
+        socket.set_reuse_address(true)?;
+        #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+        socket.set_reuse_port(true)?;
     }
     socket.bind(&addr.into())?;
     Ok(socket.into())
@@ -839,5 +986,118 @@ mod tests {
         let _keep = dialed.connection;
         let got = received_at_least(&accepted.connection, 128 * 1024).await;
         assert!(got >= 128 * 1024, "authenticated connection buffered only {got} bytes");
+    }
+
+    /// A socket that records what it was asked to send.
+    #[derive(Debug, Default)]
+    struct Record {
+        sent: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl quinn::AsyncUdpSocket for Record {
+        fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+            Box::pin(AlwaysReady)
+        }
+        fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+            self.sent.lock().unwrap().push(transmit.contents.to_vec());
+            Ok(())
+        }
+        fn poll_recv(&self, _cx: &mut std::task::Context, _bufs: &mut [std::io::IoSliceMut<'_>], _meta: &mut [quinn::udp::RecvMeta]) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+    }
+
+    #[derive(Debug)]
+    struct AlwaysReady;
+    impl quinn::UdpPoller for AlwaysReady {
+        fn poll_writable(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn transmit(contents: &[u8]) -> quinn::udp::Transmit<'_> {
+        quinn::udp::Transmit { destination: "127.0.0.1:9".parse().unwrap(), ecn: None, contents, segment_size: None, src_ip: None }
+    }
+
+    #[test]
+    fn a_handshake_goes_out_while_the_bucket_is_empty_and_the_debt_stays_bounded() {
+        use quinn::AsyncUdpSocket;
+        set_bandwidth_limit(Some(64_000));
+        let record = Arc::new(Record::default());
+        let limited = Limited::new(record.clone(), crate::udpsock::Recovery::new());
+        // Empty the bucket, then hold the next data packet.
+        let data = [0u8; 1200];
+        let mut held = Ok(());
+        for _ in 0..40 {
+            held = limited.try_send(&transmit(&data));
+            if held.is_err() {
+                break;
+            }
+        }
+        assert!(held.is_err(), "a data packet waits when the bucket is empty");
+        let handshake = [0x80u8, 1, 2, 3];
+        limited.try_send(&transmit(&handshake)).expect("a handshake is not held behind the bucket");
+        assert!(record.sent.lock().unwrap().iter().any(|p| p.first() == Some(&0x80)), "the handshake was sent");
+        // Many handshakes must not drive the debt without bound: the
+        // wait they leave behind stays short.
+        for _ in 0..10_000 {
+            let _ = limited.try_send(&transmit(&handshake));
+        }
+        let bucket = limited.bucket.lock().unwrap();
+        let most = (64_000.0_f64 / 8.0 / 20.0).max(15_000.0);
+        assert!(bucket.tokens >= -most, "token debt {} is past one burst", bucket.tokens);
+        drop(bucket);
+        set_bandwidth_limit(None);
+    }
+
+    #[tokio::test]
+    async fn a_held_data_poller_waits_and_a_handshake_poller_does_not() {
+        use quinn::AsyncUdpSocket;
+        set_bandwidth_limit(Some(64_000));
+        let record = Arc::new(Record::default());
+        let limited = Arc::new(Limited::new(record, crate::udpsock::Recovery::new()));
+        let data = [0u8; 1200];
+        for _ in 0..40 {
+            let _ = limited.try_send(&transmit(&data));
+        }
+        let mut data_poller = limited.clone().create_io_poller();
+        let mut handshake_poller = limited.clone().create_io_poller();
+        // The data poller sends, is refused, and must then wait.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(data_poller.as_mut().poll_writable(&mut cx).is_ready());
+        assert!(limited.try_send(&transmit(&data)).is_err());
+        assert!(data_poller.as_mut().poll_writable(&mut cx).is_pending(), "the refused data send waits");
+        // A handshake poller has not been refused, so it is ready and
+        // the handshake goes out.
+        assert!(handshake_poller.as_mut().poll_writable(&mut cx).is_ready());
+        limited.try_send(&transmit(&[0x80, 0, 0, 1])).expect("handshake");
+        set_bandwidth_limit(None);
+    }
+
+    #[tokio::test]
+    async fn rebinding_keeps_the_port_and_a_dial_still_connects() {
+        let server_id = Arc::new(Identity::generate());
+        let server_key = server_id.public_key_bytes();
+        let server = bind("[::1]:0".parse().unwrap()).unwrap();
+        let port = server.local_addr().unwrap().port();
+        rebind_endpoint(&server).expect("rebind");
+        assert_eq!(server.local_addr().unwrap().port(), port, "the port stays");
+        let addr = server.local_addr().unwrap();
+        let accepting = server.clone();
+        let identity = server_id.clone();
+        tokio::spawn(async move {
+            let incoming = accepting.accept().await.expect("accept");
+            let _ = accept_incoming(incoming, Keys { user: &identity, device: &identity }).await;
+        });
+        let client = bind("[::1]:0".parse().unwrap()).unwrap();
+        let client_id = Identity::generate();
+        tokio::time::timeout(Duration::from_secs(3), dial(&client, addr, Keys::new_device(&client_id), server_key))
+            .await
+            .expect("dial finished")
+            .expect("dial");
     }
 }

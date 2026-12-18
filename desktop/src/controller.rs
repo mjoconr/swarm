@@ -397,6 +397,7 @@ async fn unlock_or_make(identity_path: &std::path::Path, actions: &mut mpsc::Unb
     let mut startup_note = None;
     if launch::has_identity(identity_path) {
         let path = identity_path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(swarm_app::secret::prime).await;
         match tokio::task::spawn_blocking(move || swarm_app::secret::open_saved(&path)).await {
             Ok(Ok(Some(identity))) => return Some((identity, None)),
             Ok(Err(why)) => showing = Before::Unlock(why),
