@@ -129,7 +129,9 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
 
 - (BOOL)configureSession:(NSError **)error {
     AVAudioSession *session = AVAudioSession.sharedInstance;
-    AVAudioSessionCategoryOptions options = AVAudioSessionCategoryOptionAllowBluetoothHFP | AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+    // AllowBluetooth is the HFP option. The newer HFP name is not in every
+    // SDK this build uses; the old one is the same bit.
+    AVAudioSessionCategoryOptions options = AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP;
     if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeVoiceChat options:options error:error]) {
         return NO;
     }
