@@ -123,6 +123,11 @@ impl Active {
         self.audio.muted()
     }
 
+    /// The phone's loudspeaker is on (a video call starts that way).
+    pub fn speaker_on(&self) -> bool {
+        self.audio.speaker_on()
+    }
+
     /// Whom a file sent from the call goes to (see `file_goes_to`), given
     /// the keys of the person whose chat is open.
     pub fn file_goes_to(&self, open: &[[u8; 32]]) -> Option<[u8; 32]> {
@@ -2165,6 +2170,13 @@ impl Calls {
         None
     }
 
+    /// The phone's speaker, or the earpiece. A computer's output device
+    /// is unchanged.
+    pub fn toggle_speaker(&mut self) {
+        let Some(active) = self.active.as_ref() else { return };
+        active.audio.set_speaker(!active.audio.speaker_on());
+    }
+
     /// Turns the camera on or off (on in place of the screen, if that's
     /// being shared). In a voice call, on makes it a video call.
     pub fn toggle_camera(&mut self, node: &NodeHandle, sidebar: &Sidebar) -> Option<Note> {
@@ -2210,6 +2222,7 @@ impl Calls {
             }
         }
         active.video = Some(call_video);
+        active.audio.set_speaker(crate::audio::loudspeaker_for(true));
         active.refresh();
         None
     }
@@ -2483,7 +2496,7 @@ impl Calls {
         self.stop_listening();
         let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<Vec<f32>>();
         let (_, speaker_rx) = mpsc::unbounded_channel();
-        let audio = match tokio::task::block_in_place(|| crate::audio::start(mic_tx, speaker_rx)) {
+        let audio = match tokio::task::block_in_place(|| crate::audio::start_routed(mic_tx, speaker_rx, crate::audio::loudspeaker_for(video))) {
             Ok(audio) => audio,
             Err(e) => {
                 if answering {

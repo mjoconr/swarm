@@ -3,7 +3,7 @@
 //! Media Foundation (`video_mf`), Linux through NVENC and NVDEC
 //! (`video_nv`, NVIDIA's chips) or VA-API (`video_va`, Intel's and
 //! AMD's), Android through MediaCodec (`video_android`, encoding only).
-//! iOS will use VideoToolbox (`video_ios`); that file is a stub so far.
+//! iOS uses VideoToolbox (`video_ios`).
 //! `swarm-app` chooses which (`hardware::init`).
 
 pub mod common;
@@ -17,7 +17,7 @@ pub mod nv_sys;
 pub mod va_sys;
 #[cfg(target_os = "android")]
 pub mod video_android;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", test))]
 pub mod video_ios;
 #[cfg(windows)]
 pub mod video_mf;
