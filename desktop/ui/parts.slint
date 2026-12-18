@@ -1540,6 +1540,8 @@ export struct CallShown {
     call-why: string,
     video-why: string,
     muted: bool,
+    // The phone's loudspeaker, rather than the earpiece.
+    speaker: bool,
     calling-out: bool,
     video-shown: bool,
     local-on: bool,
@@ -1849,6 +1851,7 @@ export global App {
     callback control-wheel(length, length);
     callback control-key(string, bool);
     callback toggle-mute();
+    callback toggle-speaker();
     callback preview(bool);
     callback answer(bool);
     callback reject-call();

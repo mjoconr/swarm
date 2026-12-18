@@ -88,6 +88,8 @@ pub enum Action {
     ControlWheel(f32, f32),
     ControlKey(String, bool),
     ToggleMute,
+    /// The phone's speaker, or the earpiece.
+    ToggleSpeaker,
     Preview(bool),
     Answer(bool),
     Reject,
@@ -1321,6 +1323,7 @@ impl State {
                 let note = self.calls.toggle_mute();
                 self.note(note);
             }
+            Action::ToggleSpeaker => self.calls.toggle_speaker(),
             Action::Preview(open) => {
                 self.avatar_taking = false;
                 if open {

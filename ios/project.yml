@@ -9,6 +9,10 @@
 # tools/build-ios.sh, which CI runs, stays unsigned unless
 # IOS_CODE_SIGN_IDENTITY is set. Keep deploymentTarget in step with
 # MIN_OS in tools/build-ios.sh and MinimumOSVersion in Info.plist.
+# Frameworks the Rust build links (app/build.rs): AVFoundation, AVFAudio,
+# Accelerate, AudioToolbox, CoreAudio, CoreMedia, CoreVideo, Foundation,
+# UIKit and VideoToolbox. This target does not link them again.
+# tools/build-ios.sh produces the executable.
 name: Swarm
 options:
   bundleIdPrefix: net.pineview

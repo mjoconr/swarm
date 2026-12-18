@@ -4,8 +4,8 @@
 //! video-check`. Windows has it through Media Foundation (`video_mf`),
 //! Linux through NVENC and NVDEC (`video_nv`, NVIDIA's chips) or VA-API
 //! (`video_va`, Intel's and AMD's), Android through MediaCodec
-//! (`video_android`, encoding only); elsewhere, so far, video is
-//! OpenH264's.
+//! (`video_android`, encoding only), iOS through VideoToolbox
+//! (`video_ios`); elsewhere, so far, video is OpenH264's.
 
 use swarm_core::lock::Locked;
 use std::time::{Duration, Instant};
@@ -25,9 +25,7 @@ pub fn init() {
         #[cfg(target_os = "android")]
         swarm_core::video::provide_hardware(Box::new(swarm_media::video_android::MediaCodec));
         #[cfg(target_os = "ios")]
-        {
-            *NONE_BECAUSE.locked() = swarm_media::video_ios::WHY.to_string();
-        }
+        swarm_core::video::provide_hardware(Box::new(swarm_media::video_ios::VideoToolbox));
         #[cfg(target_os = "linux")]
         match swarm_media::video_nv::Nvidia::find() {
             Ok(nvidia) => swarm_core::video::provide_hardware(Box::new(nvidia)),

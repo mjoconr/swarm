@@ -1,7 +1,10 @@
 //! Microphone capture and speaker playback for voice calls, via `cpal`
 //! (PulseAudio on Linux when there's a server — PipeWire's will do —
-//! else ALSA; WASAPI on Windows; Core Audio on macOS) — the platform-specific half of calling;
-//! the codec/wire side lives in `swarm_core::call`.
+//! else ALSA; WASAPI on Windows; Core Audio on macOS). On iOS the
+//! microphone and speaker are one VoiceProcessingIO unit, after an
+//! AVAudioSession in voice-chat mode (`audio_ios`), because a stream
+//! opened with no session records silence. The codec/wire side lives in
+//! `swarm_core::call`.
 //!
 //! Not ALSA where there's a sound server: going through ALSA's plugin
 //! for it, cpal's two audio threads spun a whole core each for the whole
@@ -117,6 +120,12 @@ pub struct AudioHandle {
     missing: Arc<AtomicU8>,
     /// Where another voice to play goes in (see `AudioHandle::speaker`).
     sources: std::sync::mpsc::Sender<mpsc::UnboundedReceiver<Vec<f32>>>,
+    /// The phone's loudspeaker, rather than the earpiece. Read by the
+    /// call window; on a computer the output is whatever was chosen.
+    speaker: Arc<AtomicBool>,
+    /// The iOS audio unit, so a speaker change reaches it at once.
+    #[cfg(target_os = "ios")]
+    ios: Arc<IosControl>,
 }
 
 const MISSING_MICROPHONE: u8 = 1;
@@ -146,6 +155,19 @@ impl AudioHandle {
 
     pub fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
+    }
+
+    /// Plays through the phone's speaker (`true`) or the earpiece. A
+    /// video call starts on the speaker. On a computer this is remembered
+    /// and the output device is unchanged.
+    pub fn set_speaker(&self, on: bool) {
+        self.speaker.store(on, Ordering::Relaxed);
+        #[cfg(target_os = "ios")]
+        self.ios.apply(on);
+    }
+
+    pub fn speaker_on(&self) -> bool {
+        self.speaker.load(Ordering::Relaxed)
     }
 
     /// Another voice to play, mixed with the rest: a conference's other
@@ -195,14 +217,26 @@ impl Drop for AudioHandle {
 /// Blocks briefly (device open + first callback setup) — call it from a
 /// spawned task, never inline on a UI thread.
 pub fn start(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: mpsc::UnboundedReceiver<Vec<f32>>) -> Result<AudioHandle> {
-    open(mic_tx, Some(speaker_rx), true)
+    start_routed(mic_tx, speaker_rx, false)
+}
+
+/// `start`, and on a phone `loudspeaker` plays from the speaker instead
+/// of the earpiece (a video call). Elsewhere the flag is only remembered.
+pub fn start_routed(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: mpsc::UnboundedReceiver<Vec<f32>>, loudspeaker: bool) -> Result<AudioHandle> {
+    open(mic_tx, Some(speaker_rx), true, loudspeaker)
+}
+
+/// A phone plays a video call on the speaker and a voice call on the
+/// earpiece. The call's Speaker button can change it afterwards.
+pub fn loudspeaker_for(video: bool) -> bool {
+    video
 }
 
 /// The speaker, and no microphone: `mic_tx` is held open and nothing is
 /// captured until `AudioHandle::capture_microphone`. For a screen shared
 /// with no call. Sound can be added later without opening the microphone now.
 pub fn play_only(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: mpsc::UnboundedReceiver<Vec<f32>>) -> Result<AudioHandle> {
-    open(mic_tx, Some(speaker_rx), false)
+    open(mic_tx, Some(speaker_rx), false, true)
 }
 
 /// The microphone alone, as `start` has it for a call (its noise and
@@ -210,21 +244,16 @@ pub fn play_only(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: mpsc::Unbo
 /// `mic_tx`: for showing how loud we'd be heard. An error if it won't
 /// open.
 pub fn listen(mic_tx: mpsc::UnboundedSender<Vec<f32>>) -> Result<AudioHandle> {
-    open(mic_tx, None, true)
+    open(mic_tx, None, true, false)
 }
 
 #[cfg_attr(target_os = "ios", allow(unreachable_code))]
-fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::UnboundedReceiver<Vec<f32>>>, capture_now: bool) -> Result<AudioHandle> {
-    // TODO(ios): an AVAudioSession in playAndRecord (voice chat, Bluetooth
-    // allowed) before Core Audio, and the interruptions iOS posts when a
-    // real phone call or Siri takes the audio. Opening cpal with no
-    // session records silence or fails. Phase 1 leaves calls silent: the
-    // call ends cleanly and the window shows this.
+fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::UnboundedReceiver<Vec<f32>>>, capture_now: bool, loudspeaker: bool) -> Result<AudioHandle> {
     #[cfg(target_os = "ios")]
     {
-        let _ = (mic_tx, speaker_rx, capture_now);
-        return Err(anyhow!("TODO(ios): call audio is not wired up yet"));
+        return open_ios(mic_tx, speaker_rx, capture_now, loudspeaker);
     }
+    let speaker = Arc::new(AtomicBool::new(loudspeaker));
     let listening = speaker_rx.is_none();
     set_voice(crate::prefs::voice(&crate::paths().settings()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -332,7 +361,243 @@ fn open(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::Unboun
     });
 
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(AudioHandle { stop, muted, capture, thread: Some(thread), missing, sources }),
+        Ok(Ok(())) => Ok(AudioHandle {
+            stop,
+            muted,
+            capture,
+            thread: Some(thread),
+            missing,
+            sources,
+            speaker,
+            #[cfg(target_os = "ios")]
+            ios: Arc::new(IosControl::new()),
+        }),
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            Err(e)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err(anyhow!("audio thread ended before it could start streaming"))
+        }
+    }
+}
+
+/// Why the iPhone microphone wasn't opened, in words a person can follow.
+#[cfg(any(test, target_os = "ios"))]
+fn microphone_refused(code: i32) -> &'static str {
+    match code {
+        -2 => "Swarm isn't set up to use the microphone",
+        -1 => "Allow the microphone when iPhone asks, then try the call again",
+        -3 => "The microphone isn't available on this iPhone",
+        _ => "Allow the microphone in Settings. Tap Swarm, then turn Microphone on",
+    }
+}
+
+#[cfg(target_os = "ios")]
+use std::ffi::{c_char, c_void};
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn swarm_ios_mic_permission(request: i32) -> i32;
+    fn swarm_ios_audio_start(
+        rate: u32,
+        speaker: i32,
+        playback: i32,
+        capture: extern "C" fn(*mut c_void, *const f32, u32, u32),
+        render: extern "C" fn(*mut c_void, *mut f32, u32, u32),
+        context: *mut c_void,
+        error: *mut *mut c_char,
+    ) -> *mut c_void;
+    fn swarm_ios_audio_set_speaker(handle: *mut c_void, speaker: i32);
+    fn swarm_ios_audio_rate(handle: *mut c_void) -> u32;
+    fn swarm_ios_audio_stop(handle: *mut c_void);
+}
+
+#[cfg(target_os = "ios")]
+struct IosControl {
+    raw: std::sync::Mutex<Option<std::ptr::NonNull<c_void>>>,
+}
+
+#[cfg(target_os = "ios")]
+unsafe impl Send for IosControl {}
+#[cfg(target_os = "ios")]
+unsafe impl Sync for IosControl {}
+
+#[cfg(target_os = "ios")]
+impl IosControl {
+    fn new() -> IosControl {
+        IosControl { raw: std::sync::Mutex::new(None) }
+    }
+
+    fn apply(&self, on: bool) {
+        let slot = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = *slot {
+            unsafe { swarm_ios_audio_set_speaker(raw.as_ptr(), i32::from(on)) };
+        }
+    }
+
+    fn set(&self, raw: *mut c_void) {
+        *self.raw.lock().unwrap_or_else(|e| e.into_inner()) = std::ptr::NonNull::new(raw);
+    }
+
+    fn take(&self) -> Option<std::ptr::NonNull<c_void>> {
+        self.raw.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+#[cfg(target_os = "ios")]
+struct IosPlay {
+    speaker: Option<SpeakerSide>,
+    resample: Linear,
+    ready: Vec<f32>,
+    rate: u32,
+}
+
+#[cfg(target_os = "ios")]
+struct IosIo {
+    mic: std::sync::Mutex<MicIn>,
+    play: std::sync::Mutex<IosPlay>,
+    capture: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "ios")]
+extern "C" fn on_capture(ctx: *mut c_void, samples: *const f32, frames: u32, rate: u32) {
+    if ctx.is_null() || samples.is_null() || frames == 0 || rate == 0 {
+        return;
+    }
+    let io = unsafe { &*ctx.cast::<IosIo>() };
+    if !io.capture.load(Ordering::Relaxed) {
+        return;
+    }
+    let data = unsafe { std::slice::from_raw_parts(samples, frames as usize) };
+    io.mic.lock().unwrap_or_else(|e| e.into_inner()).take(data, 1, rate);
+}
+
+#[cfg(target_os = "ios")]
+extern "C" fn on_render(ctx: *mut c_void, samples: *mut f32, frames: u32, rate: u32) {
+    if ctx.is_null() || samples.is_null() || frames == 0 {
+        return;
+    }
+    let io = unsafe { &*ctx.cast::<IosIo>() };
+    let out = unsafe { std::slice::from_raw_parts_mut(samples, frames as usize) };
+    let mut play = io.play.lock().unwrap_or_else(|e| e.into_inner());
+    if play.speaker.is_none() || rate == 0 {
+        out.fill(0.0);
+        return;
+    }
+    if play.rate != rate {
+        play.resample = Linear::new(swarm_core::call::SAMPLE_RATE, rate);
+        play.ready.clear();
+        play.rate = rate;
+    }
+    let IosPlay { speaker, resample, ready, .. } = &mut *play;
+    let speaker = speaker.as_mut().expect("checked just above");
+    speaker.mixer.take_in();
+    for sample in out {
+        while ready.is_empty() {
+            let next = speaker.mixer.pop();
+            resample.push(next, ready);
+            speaker.played.push(next);
+            if speaker.played.len() == CLEANUP_BLOCK {
+                let block = std::mem::replace(&mut speaker.played, Vec::with_capacity(CLEANUP_BLOCK));
+                let _ = speaker.played_tx.try_send(block);
+            }
+        }
+        *sample = ready.remove(0);
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn take_c_error(error: *mut c_char) -> String {
+    if error.is_null() {
+        return "The microphone didn't start. Try the call again.".to_string();
+    }
+    let message = unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy().into_owned();
+    unsafe { libc::free(error.cast()) };
+    message
+}
+
+#[cfg(target_os = "ios")]
+fn open_ios(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::UnboundedReceiver<Vec<f32>>>, capture_now: bool, loudspeaker: bool) -> Result<AudioHandle> {
+    let permission = unsafe { swarm_ios_mic_permission(1) };
+    if permission != 1 {
+        return Err(anyhow!(microphone_refused(permission)));
+    }
+    set_voice(crate::prefs::voice(&crate::paths().settings()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let muted = Arc::new(AtomicBool::new(false));
+    let capture = Arc::new(AtomicBool::new(capture_now));
+    let missing = Arc::new(AtomicU8::new(0));
+    let speaker = Arc::new(AtomicBool::new(loudspeaker));
+    let ios = Arc::new(IosControl::new());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+    let (sources, added) = std::sync::mpsc::channel();
+    let listening = speaker_rx.is_none();
+    if let Some(speaker_rx) = speaker_rx {
+        let _ = sources.send(speaker_rx);
+    }
+    let thread_stop = stop.clone();
+    let thread_muted = muted.clone();
+    let thread_capture = capture.clone();
+    let thread_ios = ios.clone();
+    let thread = std::thread::spawn(move || {
+        let (played_tx, played_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(MOST_PLAYED_BLOCKS_WAITING);
+        let mic = MicIn {
+            side: Arc::new(std::sync::Mutex::new(MicSide {
+                capture_buf: Vec::with_capacity(FRAME_SAMPLES * 2),
+                cleanup: Cleanup::new(played_rx),
+                sent_buf: Vec::with_capacity(FRAME_SAMPLES * 2),
+            })),
+            mic_tx,
+            muted: thread_muted,
+            resample: None,
+        };
+        let speaker_side = if listening {
+            drop((played_tx, added));
+            None
+        } else {
+            Some(SpeakerSide { ready: Vec::new(), mixer: Mixer::new(added), played: Vec::with_capacity(CLEANUP_BLOCK), played_tx })
+        };
+        let io = IosIo {
+            mic: std::sync::Mutex::new(mic),
+            play: std::sync::Mutex::new(IosPlay {
+                speaker: speaker_side,
+                resample: Linear::new(swarm_core::call::SAMPLE_RATE, swarm_core::call::SAMPLE_RATE),
+                ready: Vec::new(),
+                rate: swarm_core::call::SAMPLE_RATE,
+            }),
+            capture: thread_capture,
+        };
+        let mut error = std::ptr::null_mut();
+        let raw = unsafe {
+            swarm_ios_audio_start(
+                swarm_core::call::SAMPLE_RATE,
+                i32::from(loudspeaker),
+                i32::from(!listening),
+                on_capture,
+                on_render,
+                std::ptr::from_ref(&io).cast_mut().cast(),
+                &mut error,
+            )
+        };
+        if raw.is_null() {
+            let _ = ready_tx.send(Err(anyhow!(take_c_error(error))));
+            return;
+        }
+        let rate = unsafe { swarm_ios_audio_rate(raw) };
+        eprintln!("call audio: iPhone voice processing at {rate} Hz, {}", if loudspeaker { "speaker" } else { "earpiece" });
+        thread_ios.set(raw);
+        let _ = ready_tx.send(Ok(()));
+        while !thread_stop.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Some(raw) = thread_ios.take() {
+            unsafe { swarm_ios_audio_stop(raw.as_ptr()) };
+        }
+    });
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(AudioHandle { stop, muted, capture, thread: Some(thread), missing, sources, speaker, ios }),
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(e)
@@ -978,6 +1243,26 @@ impl Linear {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused microphone is said in the same plain words as the camera.
+    #[test]
+    fn an_iphone_refused_the_microphone_in_plain_words() {
+        for code in [-3, -2, -1, 0, 4] {
+            let said = microphone_refused(code);
+            assert!(!said.to_ascii_lowercase().contains("todo"), "{said}");
+            assert!(!said.contains("AVAudio") && !said.contains("AudioUnit"), "{said}");
+        }
+        assert_eq!(microphone_refused(0), "Allow the microphone in Settings. Tap Swarm, then turn Microphone on");
+        assert_eq!(microphone_refused(-1), "Allow the microphone when iPhone asks, then try the call again");
+        assert_eq!(microphone_refused(-3), "The microphone isn't available on this iPhone");
+        assert_eq!(microphone_refused(-2), "Swarm isn't set up to use the microphone");
+    }
+
+    #[test]
+    fn a_video_call_starts_on_the_speaker() {
+        assert!(loudspeaker_for(true));
+        assert!(!loudspeaker_for(false));
+    }
 
     /// Audio that piles up after a stall (here three seconds of it, as
     /// after a three-second cut) mustn't all be played: the call would

@@ -98,7 +98,7 @@ fn refresh(node: &node::NodeHandle, peers_path: &std::path::Path, sidebar: &mut 
 async fn answer_call(from: String, link: swarm_core::call::CallLink, with_video: bool) {
     let (mic_tx, mic_rx) = mpsc::unbounded_channel();
     let (speaker_tx, speaker_rx) = mpsc::unbounded_channel();
-    let audio_handle = match tokio::task::block_in_place(|| audio::start(mic_tx, speaker_rx)) {
+    let audio_handle = match tokio::task::block_in_place(|| audio::start_routed(mic_tx, speaker_rx, audio::loudspeaker_for(with_video))) {
         Ok(audio) => audio,
         Err(e) => {
             eprintln!("call from {from}: couldn't open audio, refused: {e:#}");
