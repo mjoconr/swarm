@@ -75,7 +75,7 @@ pub fn create_identity(path: &Path, passphrase: &str) -> Result<Identity> {
 pub fn save_new_identity(path: &Path, identity: Identity, passphrase: &str) -> Result<Identity> {
     use std::io::Write;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        crate::paths::ensure_dir(parent).with_context(|| format!("creating {}", parent.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
