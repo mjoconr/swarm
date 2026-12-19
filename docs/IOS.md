@@ -207,11 +207,15 @@ provisioning profile has to carry the entitlement afterwards. It needs
 a paid developer account. The simulator is looser and often joins
 without it, so a green simulator build says nothing about a device.
 
-`ios/Swarm.entitlements` contains the key. `tools/build-ios.sh` embeds
-it only when `SWARM_IOS_MULTICAST_ENTITLEMENT=1` and
-`IOS_CODE_SIGN_IDENTITY` is set. Putting the entitlement on a build
-whose profile does not have it makes the install fail, which is why it
-stays off until the grant exists.
+`ios/Swarm.entitlements` holds the Keychain keys a signed build needs
+(`application-identifier` and `keychain-access-groups` for
+`$(AppIdentifierPrefix)net.pineview.swarm`). Without them, Keychain
+calls fail with `-34018` and a remembered passphrase is not kept.
+`tools/build-ios.sh` always embeds those on a signed build. Multicast
+is added only when `SWARM_IOS_MULTICAST_ENTITLEMENT=1` and
+`IOS_CODE_SIGN_IDENTITY` is set. Putting the multicast entitlement on
+a build whose profile does not have it makes the install fail, which
+is why it stays off until the grant exists.
 
 There is no Android-style multicast lock to hold. The sockets are
 enough once the entitlement is on the profile.
@@ -222,8 +226,12 @@ iOS suspends an app that is not on screen. The process stops being
 scheduled. Its UDP sockets go quiet. There is no equivalent of
 `SwarmService`: the Android foreground service, with its notification,
 is what keeps the phone connected with the screen off. Apple's
-background modes do not replace it. Audio keeps running only while
-audio is actually playing. Fetch runs when the system feels like it.
+background modes do not replace it. An active call is the exception:
+`UIBackgroundModes` includes `audio`, and the call's `AVAudioSession`
+stays active, so leaving the app during a call keeps the microphone
+and speaker going. iOS still pauses camera capture in the background
+without a multitasking-camera entitlement; the picture starts again
+when Swarm is in front. Fetch runs when the system feels like it.
 A notification-service extension does not get a long-lived socket.
 Claiming the VoIP background mode without PushKit and CallKit is how
 an app loses the ability to use that mode.

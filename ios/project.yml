@@ -6,6 +6,8 @@
 #
 # Signing is automatic, for team D4M4UVCKA6 and bundle id
 # net.pineview.swarm, so a phone install from Xcode can be signed.
+# CODE_SIGN_ENTITLEMENTS is Swarm.entitlements (Keychain). Multicast
+# stays off unless a signed tools/build-ios.sh build asks for it.
 # tools/build-ios.sh, which CI runs, stays unsigned unless
 # IOS_CODE_SIGN_IDENTITY is set. Keep deploymentTarget in step with
 # MIN_OS in tools/build-ios.sh and MinimumOSVersion in Info.plist.
@@ -33,6 +35,10 @@ settings:
     CODE_SIGN_STYLE: Automatic
     CODE_SIGNING_ALLOWED: YES
     "CODE_SIGN_IDENTITY[sdk=iphoneos*]": "Apple Development"
+    # Keychain on a phone needs application-identifier and
+    # keychain-access-groups. Without this file, SecItemAdd fails
+    # with -34018 and a remembered passphrase is not kept.
+    CODE_SIGN_ENTITLEMENTS: Swarm.entitlements
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     # The hand-written Info.plist (scene manifest, camera and microphone

@@ -998,6 +998,47 @@ pub fn turn_for(sensor: u32, front: bool, display: u32) -> u32 {
     if front { (sensor + display) % 360 } else { (sensor + 360 - display % 360) % 360 }
 }
 
+/// UIInterfaceOrientation values, as UIKit numbers them.
+pub const IOS_INTERFACE_PORTRAIT: i32 = 1;
+pub const IOS_INTERFACE_UPSIDE_DOWN: i32 = 2;
+pub const IOS_INTERFACE_LANDSCAPE_RIGHT: i32 = 3;
+pub const IOS_INTERFACE_LANDSCAPE_LEFT: i32 = 4;
+
+/// Clockwise `videoRotationAngle` for an iPhone camera, so the picture
+/// is upright for how the phone is held.
+///
+/// `native` is the capture connection's angle before Swarm turns it:
+/// 0 on a typical back camera, 270 on an iPhone 17 front camera.
+/// Portrait is a quarter turn on from that. Front cameras turn the
+/// other way in landscape; a back-camera table left the self-view
+/// upside down. Landscape left and right are UIInterfaceOrientation:
+/// left means the top of the phone is on the left.
+pub fn ios_capture_angle(interface: i32, front: bool, native: u32) -> u32 {
+    let native = native % 360;
+    // iPhone 17 front camera: sensor native 270, portrait 0. Landscape
+    // is not a further quarter turn from that portrait in the back
+    // camera's direction.
+    if front && native == 270 {
+        return match interface {
+            IOS_INTERFACE_UPSIDE_DOWN => 180,
+            IOS_INTERFACE_LANDSCAPE_LEFT => 90,
+            IOS_INTERFACE_LANDSCAPE_RIGHT => 270,
+            _ => 0,
+        };
+    }
+    let portrait = (native + 90) % 360;
+    match interface {
+        IOS_INTERFACE_UPSIDE_DOWN => (portrait + 180) % 360,
+        IOS_INTERFACE_LANDSCAPE_RIGHT => {
+            if front { (portrait + 90) % 360 } else { (portrait + 270) % 360 }
+        }
+        IOS_INTERFACE_LANDSCAPE_LEFT => {
+            if front { (portrait + 270) % 360 } else { (portrait + 90) % 360 }
+        }
+        _ => portrait,
+    }
+}
+
 /// The biggest picture a phone's camera is asked for: each is turned
 /// and shown on the phone as well as encoded, and 1080p's already plenty
 /// of work for it.
@@ -1169,6 +1210,28 @@ mod tests {
         assert_eq!(turn_for(270, true, 90), 0);
         assert_eq!(turn_for(90, false, 270), 180);
         assert_eq!(turn_for(270, true, 270), 180);
+    }
+
+    /// Typical back camera (native 0): portrait 90, landscapes 0 and 180.
+    /// Typical front camera turns the other way in landscape, so the
+    /// self-view is not upside down. An iPhone 17 front camera starts
+    /// at 270, so portrait is 0.
+    #[test]
+    fn iphone_capture_is_upright_in_every_orientation() {
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_PORTRAIT, false, 0), 90);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_UPSIDE_DOWN, false, 0), 270);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_LANDSCAPE_RIGHT, false, 0), 0);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_LANDSCAPE_LEFT, false, 0), 180);
+
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_PORTRAIT, true, 0), 90);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_UPSIDE_DOWN, true, 0), 270);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_LANDSCAPE_RIGHT, true, 0), 180);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_LANDSCAPE_LEFT, true, 0), 0);
+
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_PORTRAIT, true, 270), 0);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_UPSIDE_DOWN, true, 270), 180);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_LANDSCAPE_LEFT, true, 270), 90);
+        assert_eq!(ios_capture_angle(IOS_INTERFACE_LANDSCAPE_RIGHT, true, 270), 270);
     }
 
     #[test]

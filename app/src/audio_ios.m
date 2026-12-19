@@ -4,11 +4,16 @@
 // echo canceller runs, then a VoiceProcessingIO unit at the call's rate
 // (48 kHz when the phone will take it). Interruptions (a real phone
 // call, Siri) stop the unit and start it again when iOS says to.
-// Route changes re-apply the speaker or the earpiece. The Rust side
-// owns the buffers and the echo reference; this file only moves samples.
+// Route changes re-apply the speaker or the earpiece. With
+// UIBackgroundModes audio, an active session keeps the call alive when
+// Swarm is backgrounded. The camera may pause; audio does not. The
+// session is activated when the call starts and deactivated when it
+// ends. The Rust side owns the buffers and the echo reference; this
+// file only moves samples.
 
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <UIKit/UIKit.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -34,6 +39,8 @@ static const UInt32 kMaxFrames = 4096;
 @property(nonatomic, strong) id interruptionObserver;
 @property(nonatomic, strong) id routeObserver;
 @property(nonatomic, strong) id resetObserver;
+@property(nonatomic, strong) id backgroundObserver;
+@property(nonatomic, strong) id foregroundObserver;
 @property(nonatomic, strong) NSLock *lock;
 - (BOOL)start:(NSError **)error;
 - (void)setSpeakerOn:(BOOL)speaker;
@@ -133,7 +140,12 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     // SDK this build uses; the old one is the same bit.
     AVAudioSessionCategoryOptions options = AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP;
     if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeVoiceChat options:options error:error]) {
-        return NO;
+        // Voice-chat is the call path. If the phone refuses that mode,
+        // play-and-record in the default mode still keeps audio alive
+        // in the background.
+        if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault options:options error:error]) {
+            return NO;
+        }
     }
     // 20 ms matches a call frame. The phone may choose another rate;
     // the unit is opened at whatever setActive settled on.
@@ -269,6 +281,21 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     [_lock unlock];
 }
 
+- (void)keepAlive {
+    [_lock lock];
+    if (!_interrupted) {
+        NSError *error = nil;
+        if (![AVAudioSession.sharedInstance setActive:YES error:&error]) {
+            NSLog(@"swarm: call audio session didn't stay active (%@)", error.localizedDescription);
+        } else if (!_running) {
+            [self restartUnit];
+        } else {
+            [self applySpeaker];
+        }
+    }
+    [_lock unlock];
+}
+
 - (void)watchSession {
     __weak SwarmAudio *weak = self;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
@@ -281,6 +308,12 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     }];
     self.resetObserver = [center addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:main usingBlock:^(NSNotification *note) {
         [weak handleReset:note];
+    }];
+    self.backgroundObserver = [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:main usingBlock:^(__unused NSNotification *note) {
+        [weak keepAlive];
+    }];
+    self.foregroundObserver = [center addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:main usingBlock:^(__unused NSNotification *note) {
+        [weak keepAlive];
     }];
 }
 
@@ -317,6 +350,14 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     if (self.resetObserver) {
         [center removeObserver:self.resetObserver];
         self.resetObserver = nil;
+    }
+    if (self.backgroundObserver) {
+        [center removeObserver:self.backgroundObserver];
+        self.backgroundObserver = nil;
+    }
+    if (self.foregroundObserver) {
+        [center removeObserver:self.foregroundObserver];
+        self.foregroundObserver = nil;
     }
     [self stopUnit];
     [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
