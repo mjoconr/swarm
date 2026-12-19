@@ -248,7 +248,7 @@ pub fn bind(addr: SocketAddr) -> Result<Endpoint> {
     let recovery = crate::udpsock::Recovery::new();
     let seen = Arc::new(crate::udpsock::SeenSocket::new(socket, recovery.clone()).with_context(|| format!("binding QUIC endpoint on {addr}"))?);
     recovery.swap_live(&seen);
-    let socket = Arc::new(Limited::new(seen, recovery.clone()));
+    let socket = Arc::new(Limited::new(seen));
     let mut endpoint = Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(server_config), socket, runtime)
         .with_context(|| format!("binding QUIC endpoint on {addr}"))?;
     endpoint.set_default_client_config(insecure_client_config()?);
@@ -291,7 +291,7 @@ pub fn rebind_endpoint(endpoint: &Endpoint) -> std::io::Result<()> {
     let socket = dual_stack_socket(like, true)?;
     let recovery = recovery_on(endpoint).unwrap_or_else(crate::udpsock::Recovery::new);
     let seen = Arc::new(crate::udpsock::SeenSocket::new(socket, recovery.clone())?);
-    let socket = Arc::new(Limited::new(seen.clone(), recovery.clone()));
+    let socket = Arc::new(Limited::new(seen.clone()));
     // Quinn keeps the previous socket as `prev_socket` until that
     // socket's `poll_recv` errors, or until the new socket receives.
     // On macOS two `SO_REUSEPORT` sockets on `*:1977` do not share
@@ -400,8 +400,7 @@ std::thread_local! {
 static NEXT_POLLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 impl Limited {
-    fn new(inner: Arc<dyn quinn::AsyncUdpSocket>, recovery: Arc<crate::udpsock::Recovery>) -> Limited {
-        let _ = recovery;
+    fn new(inner: Arc<dyn quinn::AsyncUdpSocket>) -> Limited {
         Limited {
             inner,
             bucket: std::sync::Mutex::new(Bucket { tokens: f64::MAX, filled: std::time::Instant::now(), held_until: None }),
@@ -1037,7 +1036,7 @@ mod tests {
         use quinn::AsyncUdpSocket;
         set_bandwidth_limit(Some(64_000));
         let record = Arc::new(Record::default());
-        let limited = Limited::new(record.clone(), crate::udpsock::Recovery::new());
+        let limited = Limited::new(record.clone());
         // Empty the bucket, then hold the next data packet.
         let data = [0u8; 1200];
         let mut held = Ok(());
@@ -1068,7 +1067,7 @@ mod tests {
         use quinn::AsyncUdpSocket;
         set_bandwidth_limit(Some(64_000));
         let record = Arc::new(Record::default());
-        let limited = Arc::new(Limited::new(record, crate::udpsock::Recovery::new()));
+        let limited = Arc::new(Limited::new(record));
         let data = [0u8; 1200];
         for _ in 0..40 {
             let _ = limited.try_send(&transmit(&data));
