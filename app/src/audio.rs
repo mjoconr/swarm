@@ -601,7 +601,7 @@ fn open_ios(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::Un
                 swarm_core::call::SAMPLE_RATE,
                 i32::from(loudspeaker),
                 i32::from(!listening),
-                i32::from(thread_capture.load(Ordering::Relaxed)),
+                i32::from(capture_now),
                 on_capture,
                 on_render,
                 std::ptr::from_ref(&io).cast_mut().cast(),
