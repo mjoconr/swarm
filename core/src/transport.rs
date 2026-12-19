@@ -246,8 +246,9 @@ pub fn bind(addr: SocketAddr) -> Result<Endpoint> {
     let socket = dual_stack_socket(addr, true).with_context(|| format!("binding QUIC endpoint on {addr}"))?;
     let runtime = quinn::default_runtime().context("no async runtime for QUIC")?;
     let recovery = crate::udpsock::Recovery::new();
-    let seen = crate::udpsock::SeenSocket::new(socket, recovery.clone()).with_context(|| format!("binding QUIC endpoint on {addr}"))?;
-    let socket = Arc::new(Limited::new(Arc::new(seen), recovery.clone()));
+    let seen = Arc::new(crate::udpsock::SeenSocket::new(socket, recovery.clone()).with_context(|| format!("binding QUIC endpoint on {addr}"))?);
+    recovery.swap_live(&seen);
+    let socket = Arc::new(Limited::new(seen, recovery.clone()));
     let mut endpoint = Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(server_config), socket, runtime)
         .with_context(|| format!("binding QUIC endpoint on {addr}"))?;
     endpoint.set_default_client_config(insecure_client_config()?);
@@ -289,9 +290,18 @@ pub fn rebind_endpoint(endpoint: &Endpoint) -> std::io::Result<()> {
     let like = endpoint.local_addr()?;
     let socket = dual_stack_socket(like, true)?;
     let recovery = recovery_on(endpoint).unwrap_or_else(crate::udpsock::Recovery::new);
-    let seen = crate::udpsock::SeenSocket::new(socket, recovery.clone())?;
-    let socket = Arc::new(Limited::new(Arc::new(seen), recovery.clone()));
+    let seen = Arc::new(crate::udpsock::SeenSocket::new(socket, recovery.clone())?);
+    let socket = Arc::new(Limited::new(seen.clone(), recovery.clone()));
+    // Quinn keeps the previous socket as `prev_socket` until that
+    // socket's `poll_recv` errors, or until the new socket receives.
+    // On macOS two `SO_REUSEPORT` sockets on `*:1977` do not share
+    // incoming packets, so the new socket never receives and the old
+    // one would stay open. Retire the old socket only after the swap:
+    // an error from the endpoint's current socket would stop the driver.
     endpoint.rebind_abstract(socket)?;
+    if let Some(old) = recovery.swap_live(&seen) {
+        old.retire();
+    }
     remember_recovery(endpoint, recovery.clone());
     recovery.rebind_ok();
     Ok(())
@@ -1099,5 +1109,37 @@ mod tests {
             .await
             .expect("dial finished")
             .expect("dial");
+    }
+
+    /// An established connection still hears its peer after a rebind:
+    /// the old socket is retired so the replacement is the one receiving.
+    #[tokio::test]
+    async fn a_connection_still_receives_after_the_socket_is_rebound() {
+        let server_id = Arc::new(Identity::generate());
+        let server_key = server_id.public_key_bytes();
+        let server = bind("[::1]:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accepting = server.clone();
+        let identity = server_id.clone();
+        let accepted = tokio::spawn(async move {
+            let incoming = accepting.accept().await.expect("accept");
+            accept_incoming(incoming, Keys { user: &identity, device: &identity }).await.expect("handshake")
+        });
+        let client = bind("[::1]:0".parse().unwrap()).unwrap();
+        let client_id = Identity::generate();
+        let mut dialed = tokio::time::timeout(Duration::from_secs(3), dial(&client, addr, Keys::new_device(&client_id), server_key))
+            .await
+            .expect("dial finished")
+            .expect("dial");
+        let mut accepted = accepted.await.expect("server task");
+        rebind_endpoint(&server).expect("rebind");
+        dialed.send.write_all(b"after-rebind").await.expect("write");
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(3), accepted.recv.read(&mut buf))
+            .await
+            .expect("read finished")
+            .expect("read")
+            .expect("bytes");
+        assert_eq!(&buf[..n], b"after-rebind");
     }
 }
