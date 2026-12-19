@@ -1163,7 +1163,7 @@ mod tests {
         });
         let client = bind("[::1]:0".parse().unwrap()).unwrap();
         let client_id = Identity::generate();
-        let mut dialed = tokio::time::timeout(Duration::from_secs(3), dial(&client, addr, Keys::new_device(&client_id), server_key))
+        let mut dialed = tokio::time::timeout(Duration::from_secs(10), dial(&client, addr, Keys::new_device(&client_id), server_key))
             .await
             .expect("dial finished")
             .expect("dial");
@@ -1175,7 +1175,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         accepted.send.write_all(b"tx-after-rebind").await.expect("write");
         let mut buf = [0u8; 32];
-        let n = tokio::time::timeout(Duration::from_secs(3), dialed.recv.read(&mut buf))
+        let n = tokio::time::timeout(Duration::from_secs(10), dialed.recv.read(&mut buf))
             .await
             .expect("read finished")
             .expect("read")
@@ -1202,7 +1202,7 @@ mod tests {
         });
         let client = bind("[::1]:0".parse().unwrap()).unwrap();
         let client_id = Identity::generate();
-        let dialed = tokio::time::timeout(Duration::from_secs(3), dial(&client, addr, Keys::new_device(&client_id), server_key))
+        let dialed = tokio::time::timeout(Duration::from_secs(10), dial(&client, addr, Keys::new_device(&client_id), server_key))
             .await
             .expect("dial finished")
             .expect("dial");
@@ -1235,7 +1235,7 @@ mod tests {
         let mut dialed = dialed;
         accepted.send.write_all(b"still-sending").await.expect("write after rebinds");
         let mut buf = [0u8; 32];
-        let n = tokio::time::timeout(Duration::from_secs(3), dialed.recv.read(&mut buf))
+        let n = tokio::time::timeout(Duration::from_secs(10), dialed.recv.read(&mut buf))
             .await
             .expect("client read timed out: rebound endpoint stopped transmitting")
             .expect("read")

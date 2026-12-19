@@ -645,12 +645,22 @@ impl SendPoller {
     /// returns it and the connection driver exits. Receives keep arriving
     /// on the endpoint, and this connection never sends again. After a
     /// rebind the driver still holds this poller until it processes
-    /// `ConnectionEvent::Rebind`, so a retired socket stays pending and
-    /// asks to be polled again. That next poll takes the rebind first.
+    /// `ConnectionEvent::Rebind`, so a retired socket stays pending.
+    /// The first poll asks to be woken once so that next poll can take
+    /// the rebind; later polls wait on `write_ready` rather than spinning.
     fn pending_until_rebind(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         self.waiting = None;
-        self.write_wait = None;
-        cx.waker().wake_by_ref();
+        if self.write_wait.is_none() {
+            self.write_wait = Some(Box::pin(self.socket.write_ready.clone().notified_owned()));
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let _ = self
+            .write_wait
+            .as_mut()
+            .expect("just set")
+            .as_mut()
+            .poll(cx);
         Poll::Pending
     }
 
