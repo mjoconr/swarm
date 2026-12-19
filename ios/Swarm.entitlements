@@ -2,13 +2,19 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Local discovery (mDNS on UDP 5353). Apple grants
-	     com.apple.developer.networking.multicast per team, and the
-	     provisioning profile has to carry it. tools/build-ios.sh embeds
-	     this file only when SWARM_IOS_MULTICAST_ENTITLEMENT=1 and the
-	     app is being signed. A profile that lacks the entitlement
-	     refuses to install if the entitlement is present early. -->
-	<key>com.apple.developer.networking.multicast</key>
-	<true/>
+	<!-- Signed iPhone builds need these or Keychain calls fail with
+	     errSecMissingEntitlement (-34018) and a remembered passphrase
+	     is never stored. Xcode expands AppIdentifierPrefix. Command-line
+	     signing in tools/build-ios.sh writes the team prefix itself.
+	     Multicast stays optional: tools/build-ios.sh adds
+	     com.apple.developer.networking.multicast only when
+	     SWARM_IOS_MULTICAST_ENTITLEMENT=1, because a profile that does
+	     not carry it will not install an app that claims it. -->
+	<key>application-identifier</key>
+	<string>$(AppIdentifierPrefix)net.pineview.swarm</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)net.pineview.swarm</string>
+	</array>
 </dict>
 </plist>

@@ -15,10 +15,12 @@
 #
 # The bundle id is SWARM_IOS_BUNDLE_ID (default net.pineview.swarm).
 # The app is unsigned unless IOS_CODE_SIGN_IDENTITY is set. When it is,
-# the team is APPLE_TEAM_ID, or D4M4UVCKA6 if that is empty. The multicast
-# entitlement (ios/Swarm.entitlements) is embedded only when
-# SWARM_IOS_MULTICAST_ENTITLEMENT=1 as well: a profile that does not
-# carry the entitlement will not install an app that claims it.
+# the team is APPLE_TEAM_ID, or D4M4UVCKA6 if that is empty. Signed
+# builds always embed Keychain entitlements (application-identifier and
+# keychain-access-groups for TEAM.net.pineview.swarm). The multicast
+# entitlement is added only when SWARM_IOS_MULTICAST_ENTITLEMENT=1 as
+# well: a profile that does not carry the entitlement will not install
+# an app that claims it.
 #
 # Minimum iOS is 16. Keep it in step with ios/Info.plist and
 # ios/project.yml. Installing on a phone from Xcode is docs/IOS-DEVICE.md.
@@ -111,6 +113,58 @@ refuse_source_plist() {
   fi
 }
 
+# Entitlements for a signed build. $(AppIdentifierPrefix) is an Xcode
+# expansion; codesign needs the team prefix written out. Multicast is
+# optional, as before.
+write_sign_entitlements() {
+  local dest=$1 team=$2
+  local prefix="${team}."
+  local app_id="${prefix}${BUNDLE_ID}"
+  {
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    echo '<plist version="1.0">'
+    echo '<dict>'
+    echo '	<key>application-identifier</key>'
+    echo "	<string>${app_id}</string>"
+    echo '	<key>keychain-access-groups</key>'
+    echo '	<array>'
+    echo "		<string>${app_id}</string>"
+    echo '	</array>'
+    if [[ ${SWARM_IOS_MULTICAST_ENTITLEMENT:-} == 1 ]]; then
+      echo '	<key>com.apple.developer.networking.multicast</key>'
+      echo '	<true/>'
+    fi
+    echo '</dict>'
+    echo '</plist>'
+  } > "$dest"
+}
+
+sign_target() {
+  local target=$1 identity=$2
+  local team=${APPLE_TEAM_ID:-${DEVELOPMENT_TEAM:-D4M4UVCKA6}}
+  local ents
+  ents=$(mktemp "${TMPDIR:-/tmp}/swarm-ents.XXXXXX")
+  write_sign_entitlements "$ents" "$team"
+  echo "signing for team $team" >&2
+  codesign --force --sign "$identity" --identifier "$BUNDLE_ID" --entitlements "$ents" "$target"
+  rm -f "$ents"
+}
+
+# After a stamp, a signed bundle has to be signed again or the phone
+# refuses it. Re-signing without entitlements would drop Keychain access.
+resign_if_signed() {
+  local target=$1
+  local identity=${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:-${IOS_CODE_SIGN_IDENTITY:-}}}
+  if [[ -z $identity || $identity == - || ${CODE_SIGNING_ALLOWED:-YES} == NO ]]; then
+    return
+  fi
+  if ! codesign -d "$target" >/dev/null 2>&1; then
+    return
+  fi
+  sign_target "$target" "$identity"
+}
+
 if [[ $mode == stamp ]]; then
   plist="${TARGET_BUILD_DIR:?--stamp-version needs TARGET_BUILD_DIR}/${INFOPLIST_PATH:?--stamp-version needs INFOPLIST_PATH}"
   refuse_source_plist "$plist"
@@ -122,6 +176,10 @@ if [[ $mode == stamp ]]; then
   build=$(ios_build_number)
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$plist"
+  app="${CODESIGNING_FOLDER_PATH:-${TARGET_BUILD_DIR}/${WRAPPER_NAME:-}}"
+  if [[ -n $app && -d $app ]]; then
+    resign_if_signed "$app"
+  fi
   exit 0
 fi
 
@@ -296,13 +354,7 @@ sign_if_asked() {
     echo "unsigned ($target)" >&2
     return
   fi
-  local team=${APPLE_TEAM_ID:-D4M4UVCKA6}
-  local args=(--force --sign "$IOS_CODE_SIGN_IDENTITY" --identifier "$BUNDLE_ID")
-  if [[ ${SWARM_IOS_MULTICAST_ENTITLEMENT:-} == 1 ]]; then
-    args+=(--entitlements "$ROOT/ios/Swarm.entitlements")
-  fi
-  echo "signing for team $team" >&2
-  codesign "${args[@]}" "$target"
+  sign_target "$target" "$IOS_CODE_SIGN_IDENTITY"
 }
 
 cargo fetch --locked

@@ -66,7 +66,8 @@ works while the app is open.
    "Automatically manage signing" on. The team should already be
    `D4M4UVCKA6` and the bundle identifier `net.pineview.swarm`. If
    Xcode shows a different team, pick that personal team. Do not change
-   the bundle id.
+   the bundle id. The target's entitlements file is `Swarm.entitlements`,
+   which is what lets the phone keep a remembered passphrase.
 
 6. Connect the iPhone with a cable. Unlock it and tap Trust. On the
    phone, open Settings, Privacy & Security, Developer Mode, turn it

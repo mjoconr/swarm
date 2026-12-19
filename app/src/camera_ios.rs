@@ -4,8 +4,11 @@
 //! permission question and the phone's two cameras. The back one reads a
 //! QR code. A call uses the front one unless Settings chose another.
 //! Pictures are turned upright for how the phone is held, by the capture
-//! connection (`videoRotationAngle`), and scaled to 720p by the camera.
-//! The window mirrors a front camera; these frames are not.
+//! connection (`videoRotationAngle` on iOS 17, `videoOrientation` before
+//! that), and scaled to 720p by the camera. Front and back cameras do
+//! not share a landscape angle. The window mirrors a front camera;
+//! these frames are not. iOS pauses capture in the background; the
+//! worker waits rather than treating that as the camera stopping.
 //!
 //! While a code is being scanned, `AVCaptureMetadataOutput` reads it.
 //! The strings land in `HardwareCodes` and the software reader is not
@@ -46,6 +49,13 @@ extern "C" {
         context: *mut c_void,
     ) -> c_int;
     fn swarm_camera_close(handle: *mut c_void);
+    fn swarm_camera_paused(handle: *mut c_void) -> c_int;
+}
+
+/// C callback for the Objective-C capture path's fallback table.
+#[no_mangle]
+pub extern "C" fn swarm_ios_capture_angle(interface: c_int, front: c_int, native: u32) -> u32 {
+    super::ios_capture_angle(interface, front != 0, native)
 }
 
 /// Name and how to open it, as `camera::look_for_cameras` wants. Front
@@ -199,6 +209,10 @@ impl NativeCamera {
         Ok(slot.picture)
     }
 
+    fn paused(&self) -> bool {
+        unsafe { swarm_camera_paused(self.handle.as_ptr()) != 0 }
+    }
+
     /// QR strings Apple has read since the last look. Empty when the
     /// detector is on and nothing is in frame.
     fn codes(&self) -> Vec<String> {
@@ -322,7 +336,10 @@ pub(super) fn start(
                     captured.add();
                     last = Instant::now();
                 }
-                Ok(None) if last.elapsed() < Duration::from_secs(5) => {}
+                // iOS pauses the camera in the background. That is not
+                // a stall: keep the call, and take pictures again when
+                // Swarm is in front.
+                Ok(None) if camera.paused() || last.elapsed() < Duration::from_secs(5) => {}
                 _ => break,
             }
         }

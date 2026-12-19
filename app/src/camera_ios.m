@@ -1,17 +1,16 @@
-#import <AVFoundation/AVCaptureDevice.h>
-#import <AVFoundation/AVCaptureInput.h>
-#import <AVFoundation/AVCaptureMetadataOutput.h>
-#import <AVFoundation/AVCaptureSession.h>
-#import <AVFoundation/AVCaptureVideoDataOutput.h>
-#import <AVFoundation/AVMetadataObject.h>
+#import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+uint32_t swarm_ios_capture_angle(int interface, int front, uint32_t native);
+static void noteOrientation(void);
 
 typedef void (*SwarmCameraDevice)(void *, const char *, const char *);
 typedef void (*SwarmCameraFrame)(void *, const uint8_t *, size_t, size_t, size_t);
@@ -26,6 +25,7 @@ static const size_t kPreviewLongSide = 1280;
 @interface SwarmCamera : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureMetadataOutputObjectsDelegate> {
     CVPixelBufferRef _pending;
     int _applied;
+    CGFloat _appliedAngle;
 }
 @property(nonatomic, strong) AVCaptureDevice *device;
 @property(nonatomic, strong) AVCaptureSession *session;
@@ -33,32 +33,27 @@ static const size_t kPreviewLongSide = 1280;
 @property(nonatomic, strong) AVCaptureMetadataOutput *metadata;
 @property(nonatomic, copy) NSArray<NSString *> *codes;
 @property(nonatomic) BOOL readsCodes;
+@property(nonatomic) BOOL front;
+@property(nonatomic) uint32_t nativeAngle;
+@property(nonatomic) BOOL paused;
 @property(nonatomic, strong) dispatch_queue_t queue;
 @property(nonatomic, strong) NSCondition *ready;
+@property(nonatomic, strong) id rotationCoordinator;
+@property(nonatomic, strong) CALayer *previewStandIn;
+@property(nonatomic, strong) id interruptionObserver;
+@property(nonatomic, strong) id interruptionEndedObserver;
+@property(nonatomic, strong) id activeObserver;
+@property(nonatomic, strong) id backgroundObserver;
 - (CVPixelBufferRef)takeFor:(uint32_t)milliseconds CF_RETURNS_RETAINED;
 - (void)orientIfNeeded;
+- (void)resumeIfNeeded;
 @end
-
-// Upright for how the phone is held. The sensor is landscape; these are
-// the angles AVCaptureConnection applies in hardware (videoRotationAngle
-// on iOS 17, videoOrientation before that). 90 is portrait.
-static CGFloat rotationAngle(int orient) {
-    switch ((AVCaptureVideoOrientation)orient) {
-    case AVCaptureVideoOrientationLandscapeRight:
-        return 0;
-    case AVCaptureVideoOrientationLandscapeLeft:
-        return 180;
-    case AVCaptureVideoOrientationPortraitUpsideDown:
-        return 270;
-    case AVCaptureVideoOrientationPortrait:
-    default:
-        return 90;
-    }
-}
 
 // How the phone is held, written on the main thread and read when a
 // picture is taken. Portrait until the scene says otherwise.
-static _Atomic int g_video_orientation = (int)AVCaptureVideoOrientationPortrait;
+// UIInterfaceOrientationPortrait = 1.
+static _Atomic int g_interface_orientation = 1;
+static _Atomic int g_app_background = 0;
 
 @implementation SwarmCamera
 - (instancetype)init {
@@ -71,6 +66,7 @@ static _Atomic int g_video_orientation = (int)AVCaptureVideoOrientationPortrait;
         _codes = @[];
         _queue = dispatch_queue_create("swarm.camera", DISPATCH_QUEUE_SERIAL);
         _ready = [[NSCondition alloc] init];
+        _appliedAngle = -1;
     }
     return self;
 }
@@ -132,45 +128,86 @@ static _Atomic int g_video_orientation = (int)AVCaptureVideoOrientationPortrait;
 
 - (void)resetOrientation {
     _applied = 0;
+    _appliedAngle = -1;
 }
 
-- (void)orientIfNeeded {
-    int orient = atomic_load(&g_video_orientation);
-    if (orient == _applied) {
-        return;
-    }
-    AVCaptureConnection *connection = nil;
-    CGFloat angle = rotationAngle(orient);
+- (AVCaptureConnection *)videoConnection {
     for (AVCaptureConnection *candidate in self.output.connections) {
         if (@available(iOS 17.0, *)) {
-            if ([candidate isVideoRotationAngleSupported:angle]) {
-                connection = candidate;
-                break;
+            if ([candidate isVideoRotationAngleSupported:0] || [candidate isVideoRotationAngleSupported:90] ||
+                [candidate isVideoRotationAngleSupported:180] || [candidate isVideoRotationAngleSupported:270]) {
+                return candidate;
             }
         } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             if ([candidate isVideoOrientationSupported]) {
-                connection = candidate;
-                break;
+                return candidate;
             }
 #pragma clang diagnostic pop
         }
     }
+    return self.output.connections.firstObject;
+}
+
+- (CGFloat)wantedAngle {
+    if (@available(iOS 17.0, *)) {
+        AVCaptureDeviceRotationCoordinator *coordinator = self.rotationCoordinator;
+        if (coordinator) {
+            return coordinator.videoRotationAngleForHorizonLevelCapture;
+        }
+    }
+    int face = atomic_load(&g_interface_orientation);
+    return (CGFloat)swarm_ios_capture_angle(face, self.front ? 1 : 0, self.nativeAngle);
+}
+
+- (void)orientIfNeeded {
+    AVCaptureConnection *connection = [self videoConnection];
     if (!connection) {
         return;
     }
     // The connection rotates the buffer. Doing it here, once, is the
     // camera's own work; a loop over the pixels is what made a portrait
-    // preview too slow to follow.
+    // preview too slow to follow. Front and back cameras do not share
+    // a landscape angle: a back-camera table left the self-view upside
+    // down. The window still mirrors a front camera; these frames are
+    // not mirrored, so the other side sees you as a camera does.
     if (@available(iOS 17.0, *)) {
-        connection.videoRotationAngle = angle;
+        CGFloat angle = [self wantedAngle];
+        if (angle == _appliedAngle) {
+            return;
+        }
+        if ([connection isVideoRotationAngleSupported:angle]) {
+            connection.videoRotationAngle = angle;
+            _appliedAngle = angle;
+        }
     } else {
+        int face = atomic_load(&g_interface_orientation);
+        if (face == _applied) {
+            return;
+        }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        AVCaptureVideoOrientation video = (AVCaptureVideoOrientation)orient;
+        // videoOrientation lets AVFoundation pick the sensor's own
+        // transform, including a front camera in landscape.
+        AVCaptureVideoOrientation video = AVCaptureVideoOrientationPortrait;
+        switch (face) {
+        case UIInterfaceOrientationLandscapeLeft:
+            video = AVCaptureVideoOrientationLandscapeLeft;
+            break;
+        case UIInterfaceOrientationLandscapeRight:
+            video = AVCaptureVideoOrientationLandscapeRight;
+            break;
+        case UIInterfaceOrientationPortraitUpsideDown:
+            video = AVCaptureVideoOrientationPortraitUpsideDown;
+            break;
+        default:
+            video = AVCaptureVideoOrientationPortrait;
+            break;
+        }
         if ([connection isVideoOrientationSupported]) {
             connection.videoOrientation = video;
+            _applied = face;
         }
 #pragma clang diagnostic pop
     }
@@ -178,19 +215,85 @@ static _Atomic int g_video_orientation = (int)AVCaptureVideoOrientationPortrait;
         connection.automaticallyAdjustsVideoMirroring = NO;
         connection.videoMirrored = NO;
     }
-    _applied = orient;
+}
+
+- (void)resumeIfNeeded {
+    if (atomic_load(&g_app_background)) {
+        self.paused = YES;
+        return;
+    }
+    if (!self.session.running && self.device.connected) {
+        [self.session startRunning];
+        [self resetOrientation];
+        [self orientIfNeeded];
+    }
+    self.paused = self.session.running ? NO : self.device.connected;
+}
+
+- (void)watchLifecycle {
+    __weak SwarmCamera *weak = self;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    NSOperationQueue *main = NSOperationQueue.mainQueue;
+    self.interruptionObserver = [center addObserverForName:AVCaptureSessionWasInterruptedNotification
+                                                    object:self.session
+                                                     queue:main
+                                                usingBlock:^(__unused NSNotification *note) {
+                                                    weak.paused = YES;
+                                                }];
+    self.interruptionEndedObserver = [center addObserverForName:AVCaptureSessionInterruptionEndedNotification
+                                                         object:self.session
+                                                          queue:main
+                                                     usingBlock:^(__unused NSNotification *note) {
+                                                         [weak resumeIfNeeded];
+                                                     }];
+    self.backgroundObserver = [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                                  object:nil
+                                                   queue:main
+                                              usingBlock:^(__unused NSNotification *note) {
+                                                  atomic_store(&g_app_background, 1);
+                                                  weak.paused = YES;
+                                              }];
+    self.activeObserver = [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                                              object:nil
+                                               queue:main
+                                          usingBlock:^(__unused NSNotification *note) {
+                                              atomic_store(&g_app_background, 0);
+                                              noteOrientation();
+                                              [weak resumeIfNeeded];
+                                          }];
+}
+
+- (void)stopWatching {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    if (self.interruptionObserver) {
+        [center removeObserver:self.interruptionObserver];
+        self.interruptionObserver = nil;
+    }
+    if (self.interruptionEndedObserver) {
+        [center removeObserver:self.interruptionEndedObserver];
+        self.interruptionEndedObserver = nil;
+    }
+    if (self.backgroundObserver) {
+        [center removeObserver:self.backgroundObserver];
+        self.backgroundObserver = nil;
+    }
+    if (self.activeObserver) {
+        [center removeObserver:self.activeObserver];
+        self.activeObserver = nil;
+    }
 }
 
 - (void)dealloc {
+    [self stopWatching];
     CVPixelBufferRelease(_pending);
 }
 @end
 
-// The app's interface orientation, as a capture orientation. Read on the
-// main thread. Unknown (the scene isn't up yet) stays portrait, which is
-// how the phone is held for a code.
-static AVCaptureVideoOrientation interfaceOrientation(void) {
-    AVCaptureVideoOrientation orient = AVCaptureVideoOrientationPortrait;
+// The app's interface orientation. Read on the main thread. Unknown
+// (the scene isn't up yet) stays portrait, which is how the phone is
+// held for a code.
+static int interfaceOrientation(void) {
+    int orient = UIInterfaceOrientationPortrait;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) {
             continue;
@@ -199,20 +302,7 @@ static AVCaptureVideoOrientation interfaceOrientation(void) {
         if (face == UIInterfaceOrientationUnknown) {
             continue;
         }
-        switch (face) {
-        case UIInterfaceOrientationLandscapeLeft:
-            orient = AVCaptureVideoOrientationLandscapeLeft;
-            break;
-        case UIInterfaceOrientationLandscapeRight:
-            orient = AVCaptureVideoOrientationLandscapeRight;
-            break;
-        case UIInterfaceOrientationPortraitUpsideDown:
-            orient = AVCaptureVideoOrientationPortraitUpsideDown;
-            break;
-        default:
-            orient = AVCaptureVideoOrientationPortrait;
-            break;
-        }
+        orient = (int)face;
         break;
     }
     return orient;
@@ -221,7 +311,8 @@ static AVCaptureVideoOrientation interfaceOrientation(void) {
 static id g_orientation_observer;
 
 static void noteOrientation(void) {
-    atomic_store(&g_video_orientation, (int)interfaceOrientation());
+    atomic_store(&g_interface_orientation, interfaceOrientation());
+    atomic_store(&g_app_background, UIApplication.sharedApplication.applicationState == UIApplicationStateBackground ? 1 : 0);
 }
 
 // Once, on the main thread: remember how the phone is held, and again
@@ -421,6 +512,7 @@ static void *cameraError(char **error, NSString *message) {
 }
 
 static void closeCamera(SwarmCamera *camera) {
+    [camera stopWatching];
     [camera.output setSampleBufferDelegate:nil queue:NULL];
     [camera.metadata setMetadataObjectsDelegate:nil queue:NULL];
     [camera.session stopRunning];
@@ -441,6 +533,8 @@ void *swarm_camera_open(const char *id, uint32_t width, uint32_t height, uint32_
 
         SwarmCamera *camera = [[SwarmCamera alloc] init];
         camera.device = device;
+        camera.front = device.position == AVCaptureDevicePositionFront;
+        camera.nativeAngle = 0;
         if (![camera.session canAddInput:input] || ![camera.session canAddOutput:camera.output]) {
             return cameraError(error, @"The camera didn't start. Try again.");
         }
@@ -470,6 +564,17 @@ void *swarm_camera_open(const char *id, uint32_t width, uint32_t height, uint32_
             }
         }
         installOrientationUpdates();
+        AVCaptureConnection *opened = [camera videoConnection];
+        if (@available(iOS 17.0, *)) {
+            if (opened) {
+                camera.nativeAngle = (uint32_t)opened.videoRotationAngle;
+            }
+            // The coordinator wants a preview layer. Swarm draws the
+            // picture itself, so this stand-in is only for the angle.
+            camera.previewStandIn = [CALayer layer];
+            camera.rotationCoordinator = [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:device previewLayer:camera.previewStandIn];
+        }
+        [camera watchLifecycle];
         // Once while the session is being configured, so the first
         // pictures are already upright, and again after it commits in
         // case the connection only takes the angle then.
@@ -502,6 +607,17 @@ void *swarm_camera_open(const char *id, uint32_t width, uint32_t height, uint32_
 int swarm_camera_reads_codes(void *handle) {
     SwarmCamera *camera = (__bridge SwarmCamera *)handle;
     return camera.readsCodes ? 1 : 0;
+}
+
+int swarm_camera_paused(void *handle) {
+    if (!handle) {
+        return 0;
+    }
+    SwarmCamera *camera = (__bridge SwarmCamera *)handle;
+    if (camera.paused || atomic_load(&g_app_background)) {
+        return 1;
+    }
+    return 0;
 }
 
 void swarm_camera_codes(void *handle, SwarmCameraCode emit, void *context) {
@@ -577,9 +693,13 @@ static uint8_t *rgbFromBGRA(const uint8_t *bgra, size_t width, size_t height, si
 int swarm_camera_take(void *handle, uint32_t milliseconds, SwarmCameraFrame emit, void *context) {
     @autoreleasepool {
         SwarmCamera *camera = (__bridge SwarmCamera *)handle;
+        [camera resumeIfNeeded];
         [camera orientIfNeeded];
         CVPixelBufferRef frame = [camera takeFor:milliseconds];
         if (!frame) {
+            if (camera.paused || atomic_load(&g_app_background)) {
+                return 0;
+            }
             return camera.session.running && camera.device.connected ? 0 : -1;
         }
         int taken = 0;
