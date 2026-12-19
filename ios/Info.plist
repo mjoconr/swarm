@@ -78,5 +78,16 @@
 	<string>Swarm uses the camera for video calls and for reading a contact code.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Swarm uses the microphone for voice and video calls.</string>
+	<!-- An active call keeps playing and recording when the app is
+	     backgrounded. iOS still pauses the camera without a
+	     multitasking-camera entitlement; audio continues, and the
+	     picture starts again when Swarm is in front. Incoming calls
+	     while the app is suspended still need CallKit, which this
+	     build does not claim. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 </dict>
 </plist>
+

@@ -1,8 +1,15 @@
 //! The passphrase, remembered on this computer, in the login keychain
-//! (macOS), Credential Manager (Windows) or the Secret Service (Linux).
-//! It is only written when asked for. A login unlocks the store, so
-//! Swarm can open itself once the person has logged in. Nothing is
-//! written to Swarm's own files.
+//! (macOS), the iPhone Keychain, Credential Manager (Windows) or the
+//! Secret Service (Linux). It is only written when asked for. A login
+//! unlocks the store, so Swarm can open itself once the person has
+//! logged in. Nothing is written to Swarm's own files.
+//!
+//! On iPhone the Keychain account is the stable name `passphrase`.
+//! The data folder sits under `/var/mobile/Containers/Data/Application/<UUID>/`,
+//! and that UUID changes when the app is reinstalled, so putting the
+//! folder in the account name lost the saved item. A leftover
+//! `passphrase:{folder}` entry is read once and written under the
+//! stable name.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -22,9 +29,17 @@ fn set_remembered(on: bool) {
 
 /// Read the keychain once, off the thread that draws the window. Later
 /// `remembered` calls use what this found, and `save` and `forget`
-/// update it.
+/// update it. A Keychain error is logged; `open_saved` reports it
+/// rather than treating it as "nothing remembered". The cache is still
+/// filled so the window does not poll the Keychain on every redraw.
 pub fn prime() {
-    set_remembered(OsStore::current().load().is_some());
+    match OsStore::current().load() {
+        Ok(passphrase) => set_remembered(passphrase.is_some()),
+        Err(e) => {
+            eprintln!("swarm: the remembered passphrase couldn't be read: {e}");
+            set_remembered(false);
+        }
+    }
 }
 
 use crate::launch::{self, UnlockFailed};
@@ -39,31 +54,89 @@ fn place() -> &'static str {
 /// Where a remembered passphrase is kept. Tests use a memory one; the
 /// app uses the operating system's.
 pub trait Store {
-    fn load(&self) -> Option<String>;
+    fn load(&self) -> Result<Option<String>, String>;
     fn save(&self, passphrase: &str) -> Result<(), String>;
     fn forget(&self) -> Result<(), String>;
+}
+
+/// Keychain account for a remembered passphrase. iPhone uses a stable
+/// name: the data folder's container UUID changes across reinstalls.
+/// Other systems keep the folder in the name so two folders don't share
+/// a passphrase.
+pub fn account_name(dir: &Path, ios: bool) -> String {
+    if ios {
+        "passphrase".into()
+    } else {
+        legacy_account_name(dir)
+    }
+}
+
+/// The account older iPhone builds used, with the container path in it.
+pub fn legacy_account_name(dir: &Path) -> String {
+    format!("passphrase:{}", dir.display())
+}
+
+/// A Keychain read: missing is `Ok(None)`, anything else is an error
+/// rather than "not remembered".
+pub fn password_from_read(result: Result<String, keyring::Error>) -> Result<Option<String>, String> {
+    match result {
+        Ok(passphrase) => Ok(Some(passphrase)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The operating system's store, for this data folder (two folders
 /// don't share a passphrase).
 pub struct OsStore {
     account: String,
+    /// iPhone: the account an older build wrote, tried once if the
+    /// stable name is empty.
+    legacy: Option<String>,
 }
 
 impl OsStore {
     pub fn for_dir(dir: &Path) -> OsStore {
-        OsStore { account: format!("passphrase:{}", dir.display()) }
+        let ios = cfg!(target_os = "ios");
+        OsStore {
+            account: account_name(dir, ios),
+            legacy: ios.then(|| legacy_account_name(dir)),
+        }
     }
 
     pub fn current() -> OsStore {
         Self::for_dir(&crate::data_dir())
     }
+
+    fn read_account(account: &str) -> Result<Option<String>, String> {
+        let entry = keyring::Entry::new(SERVICE, account).map_err(|e| e.to_string())?;
+        password_from_read(entry.get_password())
+    }
+
+    fn delete_account(account: &str) -> Result<(), String> {
+        let entry = keyring::Entry::new(SERVICE, account).map_err(|e| e.to_string())?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 impl Store for OsStore {
-    fn load(&self) -> Option<String> {
-        let entry = keyring::Entry::new(SERVICE, &self.account).ok()?;
-        entry.get_password().ok()
+    fn load(&self) -> Result<Option<String>, String> {
+        if let Some(passphrase) = Self::read_account(&self.account)? {
+            return Ok(Some(passphrase));
+        }
+        let Some(legacy) = &self.legacy else {
+            return Ok(None);
+        };
+        let Some(passphrase) = Self::read_account(legacy)? else {
+            return Ok(None);
+        };
+        // Move it to the stable name so the next container still finds it.
+        let _ = self.save(&passphrase);
+        let _ = Self::delete_account(legacy);
+        Ok(Some(passphrase))
     }
 
     fn save(&self, passphrase: &str) -> Result<(), String> {
@@ -74,18 +147,12 @@ impl Store for OsStore {
     }
 
     fn forget(&self) -> Result<(), String> {
-        let entry = keyring::Entry::new(SERVICE, &self.account).map_err(|e| e.to_string())?;
-        match entry.delete_credential() {
-            Ok(()) => {
-                set_remembered(false);
-                Ok(())
-            }
-            Err(keyring::Error::NoEntry) => {
-                set_remembered(false);
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
+        Self::delete_account(&self.account)?;
+        if let Some(legacy) = &self.legacy {
+            Self::delete_account(legacy)?;
         }
+        set_remembered(false);
+        Ok(())
     }
 }
 
@@ -96,8 +163,8 @@ pub struct MemoryStore {
 }
 
 impl Store for MemoryStore {
-    fn load(&self) -> Option<String> {
-        self.passphrase.lock().ok()?.clone()
+    fn load(&self) -> Result<Option<String>, String> {
+        Ok(self.passphrase.lock().ok().and_then(|held| held.clone()))
     }
 
     fn save(&self, passphrase: &str) -> Result<(), String> {
@@ -112,9 +179,16 @@ impl Store for MemoryStore {
 }
 
 pub fn load() -> Option<String> {
-    let passphrase = OsStore::current().load();
-    set_remembered(passphrase.is_some());
-    passphrase
+    match OsStore::current().load() {
+        Ok(passphrase) => {
+            set_remembered(passphrase.is_some());
+            passphrase
+        }
+        Err(e) => {
+            eprintln!("swarm: the remembered passphrase couldn't be read: {e}");
+            None
+        }
+    }
 }
 
 pub fn save(passphrase: &str) -> Result<(), String> {
@@ -139,7 +213,7 @@ pub fn remembered() -> bool {
 /// `Ok(None)`: nothing is remembered. A remembered passphrase that no
 /// longer opens it is forgotten, and the error says so.
 pub fn open_with(path: &Path, store: &impl Store) -> Result<Option<Identity>, String> {
-    let Some(passphrase) = store.load() else { return Ok(None) };
+    let Some(passphrase) = store.load()? else { return Ok(None) };
     match launch::unlock(path, &passphrase) {
         Ok(identity) => Ok(Some(identity)),
         Err(UnlockFailed::WrongPassphrase) => {
@@ -199,7 +273,7 @@ mod tests {
             Ok(_) => panic!("a wrong passphrase must not open it"),
         };
         assert!(err.contains("no longer opens"));
-        assert!(store.load().is_none(), "a passphrase that doesn't open it is forgotten");
+        assert!(store.load().unwrap().is_none(), "a passphrase that doesn't open it is forgotten");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -211,5 +285,51 @@ mod tests {
         assert!(remembered(), "save records that a passphrase is kept");
         set_remembered(false);
         assert!(!remembered(), "forget records that it is gone");
+    }
+
+    #[test]
+    fn iphone_keychain_account_does_not_follow_the_container() {
+        let first = Path::new("/var/mobile/Containers/Data/Application/AAAA-1111/Library/Application Support/Swarm");
+        let second = Path::new("/var/mobile/Containers/Data/Application/BBBB-2222/Library/Application Support/Swarm");
+        assert_eq!(account_name(first, true), "passphrase");
+        assert_eq!(account_name(second, true), "passphrase");
+        assert_ne!(legacy_account_name(first), legacy_account_name(second));
+        assert_eq!(account_name(first, false), legacy_account_name(first));
+        assert_ne!(account_name(first, false), account_name(second, false));
+    }
+
+    #[test]
+    fn a_missing_keychain_item_is_not_remembered_and_other_errors_are_errors() {
+        assert_eq!(password_from_read(Ok("secret".into())).unwrap().as_deref(), Some("secret"));
+        assert_eq!(password_from_read(Err(keyring::Error::NoEntry)).unwrap(), None);
+        let err = password_from_read(Err(keyring::Error::Invalid("account".into(), "empty".into()))).unwrap_err();
+        assert!(!err.is_empty(), "a Keychain error is reported");
+        assert_eq!(password_from_read(Err(keyring::Error::NoEntry)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_store_error_is_not_treated_as_nothing_remembered() {
+        struct Broken;
+        impl Store for Broken {
+            fn load(&self) -> Result<Option<String>, String> {
+                Err("keychain: -34018".into())
+            }
+            fn save(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn forget(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("swarm-secret-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("identity");
+        launch::create_identity(&path, "correct horse battery staple").unwrap();
+        let err = match open_with(&path, &Broken) {
+            Err(err) => err,
+            Ok(_) => panic!("a Keychain error must not look like nothing remembered"),
+        };
+        assert!(err.contains("-34018"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
