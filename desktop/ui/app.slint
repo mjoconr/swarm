@@ -3,6 +3,27 @@ import { Row, ChatLine, Member, CallMember, CodeRead, PostItem, TransferItem, Hi
 export { PhoneWindow } from "phone.slint";
 export { App, Look, Row, ChatLine, Member, CallMember, PostItem, TransferItem, Hint, Detail, Roles, Pane, Panes, Setting, Answer, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, KeyCommand, HelpRow, HelpBlock, HelpKind } from "parts.slint";
 
+// The menu bar (a Mac) and the notification area (Windows). Open Swarm
+// brings the window back; Quit Swarm asks first. A left click opens the
+// window on Windows; on a Mac a click opens this menu.
+export component SwarmTray inherits SystemTrayIcon {
+    icon: @image-url("../../assets/icon/linux/64.png");
+    tooltip: "Swarm";
+    callback open();
+    callback quit();
+    clicked => { root.open(); }
+    Menu {
+        MenuItem {
+            title: "Open Swarm";
+            activated => { root.open(); }
+        }
+        MenuItem {
+            title: "Quit Swarm";
+            activated => { root.quit(); }
+        }
+    }
+}
+
 // Being controlled: a small bar over everything else on the desktop,
 // so it's there whatever's in front (see `control_bar` in `src/lib.rs`).
 // Take back control ends it.
@@ -193,6 +214,7 @@ export component AppWindow inherits Window {
         else if (c == KeyCommand.offer-later) { App.offer(Answer.later); }
         else if (c == KeyCommand.yes) { App.confirm(true); }
         else if (c == KeyCommand.block) { App.confirm-block(); }
+        else if (c == KeyCommand.no && App.quit-confirm-shown) { App.keep-running(); }
         else if (c == KeyCommand.no) { App.confirm(false); }
         else if (c == KeyCommand.video-back) { video-only = false; }
         else if (c == KeyCommand.leave-video-only) { video-only = false; }
@@ -263,6 +285,10 @@ export component AppWindow inherits Window {
         }
         key-pressed(event) => {
             if (controlling-shown) { App.control-key(event.text, true); return accept; }
+            if (App.quit-confirm-shown) {
+                if (event.text == Key.Escape || event.text == Key.Return) { App.keep-running(); }
+                return accept;
+            }
             if (event.modifiers.control && event.text == "q") { App.quit(); return accept; }
             if (event.modifiers.control && (event.text == "=" || event.text == "+")) { App.text-size(1); return accept; }
             if (event.modifiers.control && event.text == "-") { App.text-size(-1); return accept; }
@@ -1046,6 +1072,19 @@ export component AppWindow inherits Window {
     asks := Asks {
         ring-choice <=> ring-choice;
         done => { focus-keys(); }
+    }
+    if App.quit-confirm-shown: Dialog {
+        title: "Quit Swarm?";
+        Text {
+            text: "If you quit Swarm, you won't receive calls or messages until you open it again.";
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Button { text: "Keep running"; primary: true; clicked => { App.keep-running(); focus-keys(); } }
+            Button { text: "Quit Swarm"; clicked => { App.confirm-quit(); } }
+        }
     }
     if picking != 0: Picker {
         x: 0; y: 0; width: root.width; height: root.height;

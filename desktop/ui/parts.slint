@@ -1975,6 +1975,10 @@ export global App {
     callback join-user(string, string, string, string);
     callback unblock(int);
     callback quit();
+    // On a Mac and on Windows, Quit asks first: Keep running, or Quit Swarm.
+    in-out property <bool> quit-confirm-shown;
+    callback keep-running();
+    callback confirm-quit();
     // A key pressed anywhere in the window, a box being typed in too: it's
     // in use (for locking when left).
     callback used();

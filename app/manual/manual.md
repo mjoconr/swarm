@@ -77,6 +77,7 @@ Only one Swarm runs on a device at a time. Starting a second one says "swarm is 
 
 #### Graphical User Interface (GUI)
 The window, with tabs along the top, the list of contacts and groups on the left and the open chat on the right. Everything can be clicked, and most things also have a key (see [[Reference]]).
+On a Mac and on Windows, closing the window leaves Swarm running, so calls and messages still arrive. Open it again from the Swarm icon in the menu bar (a Mac) or the notification area (Windows), or from the Dock on a Mac. Quit Swarm, from that icon or with q, asks first: Keep running is the safe choice. If you quit, you won't receive calls or messages until you open Swarm again.
 
 #### Terminal User Interface (TUI)
 The same layout drawn with text. Move with the Up and Down arrows, press Enter to start typing, Esc to stop typing or go back, and use letter keys for everything else. The keys you can press right now are always listed along the bottom. Video calls work in the TUI too, drawn with coloured text characters.

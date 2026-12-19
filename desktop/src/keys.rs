@@ -28,6 +28,8 @@ pub struct Showing {
     pub control_asking: bool,
     pub offer_shown: bool,
     pub confirm_shown: bool,
+    /// Quit asking first, on a Mac and on Windows.
+    pub quit_confirm_shown: bool,
     /// The question is deleting a contact: Delete, Block or Cancel.
     pub confirm_delete: bool,
     /// The call and nothing else (the window's own).
@@ -71,6 +73,7 @@ impl Showing {
             control_asking: !app.get_call().control_asking.is_empty(),
             offer_shown: app.get_ask().offer_shown,
             confirm_shown: app.get_ask().confirm_shown,
+            quit_confirm_shown: app.get_quit_confirm_shown(),
             confirm_delete: app.get_ask().confirm_delete,
             video_only: app.get_video_only(),
             video_shown: app.get_call().video_shown,
@@ -207,6 +210,10 @@ pub fn keys(s: &Showing) -> Keys {
     }
     if s.confirm_shown {
         t.key("y", "yes", C::Yes).key("n", "no", C::No).quiet(esc(), C::No);
+        return t.done(C::Swallow);
+    }
+    if s.quit_confirm_shown {
+        t.named("Esc", esc(), "keep running", C::No).named("Enter", enter(), "keep running", C::No);
         return t.done(C::Swallow);
     }
     if s.video_only && s.video_shown {
@@ -366,6 +373,7 @@ mod tests {
             cases.push(s);
         }
         cases.push(Showing { preview_shown: true, view: Pane::Settings, ..Default::default() });
+        cases.push(Showing { quit_confirm_shown: true, ..peer() });
         cases.push(Showing { view: Pane::Peers, dd_shown: true, dd_linked: true, ..Default::default() });
         cases.push(Showing { view: Pane::Peers, dd_shown: true, dd_this: true, ..Default::default() });
         for s in cases {
