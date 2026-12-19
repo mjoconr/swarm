@@ -55,7 +55,12 @@ export component PhoneWindow inherits Window {
     property <bool> call-shown: App.call.text != "" || App.call.video-shown;
     property <bool> call-on: App.call.live || App.call.video-shown;
     property <bool> call-hidden;
-    changed call-shown => { call-hidden = false; controls-shown = true; camera-menu = false; }
+    // Control is offered, asked for, or already ours.
+    property <bool> can-ask-control: App.call.can-control || App.call.control-state != Controlling.no;
+    property <bool> controlling-now: App.call.control-state == Controlling.yes || App.call.control-state == Controlling.paused;
+    property <bool> typing-keys;
+    changed call-shown => { call-hidden = false; controls-shown = true; camera-menu = false; typing-keys = false; }
+    changed controlling-now => { if (!controlling-now) { typing-keys = false; } else { controls-shown = true; } }
     property <bool> camera-menu;
     property <length> camera-menu-x;
     property <length> camera-menu-y;
@@ -122,7 +127,9 @@ export component PhoneWindow inherits Window {
     property <length> bottom-inset: max(self.safe-area-insets.bottom, root.keyboard-cover);
     // Portrait, or a short landscape window: stack call controls.
     property <bool> narrow: root.width < 560px;
-    property <length> call-bar-height: narrow ? (App.call.screen-count > 1 ? 148px : 96px) : 44px;
+    property <length> call-bar-height: narrow
+        ? ((App.call.screen-count > 1 ? 148px : 96px) + (can-ask-control || controlling-now ? 52px : 0px))
+        : 44px;
 
     public function focus-keys() { keys.focus(); }
     // Another tab. Between Contacts, Chats and Transfers, what's chosen
@@ -193,10 +200,21 @@ export component PhoneWindow inherits Window {
     keys := FocusScope {
         capture-key-pressed(event) => {
             App.used();
+            if (root.controlling-now && event.text != Key.Back) {
+                App.control-key(event.text, true);
+                return accept;
+            }
             return reject;
         }
         key-pressed(event) => {
             if (event.text == Key.Back || event.text == Key.Escape) { return back() ? accept : reject; }
+            return reject;
+        }
+        key-released(event) => {
+            if (root.controlling-now && event.text != Key.Back) {
+                App.control-key(event.text, false);
+                return accept;
+            }
             return reject;
         }
 
@@ -262,14 +280,29 @@ export component PhoneWindow inherits Window {
                     padding-left: 8px; padding-right: 8px; spacing: 2px;
                     HorizontalLayout {
                         spacing: 4px;
-                        BarButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); } }
-                        BarButton { text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
-                        BarButton { text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
+                        Rectangle {
+                            horizontal-stretch: 1; height: 44px;
+                            BarButton { width: parent.width; height: parent.height; text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); } }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1; height: 44px;
+                            BarButton { width: parent.width; height: parent.height; text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1; height: 44px;
+                            BarButton { width: parent.width; height: parent.height; text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
+                        }
                     }
                     HorizontalLayout {
                         spacing: 4px;
-                        BarButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
-                        BarButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
+                        Rectangle {
+                            horizontal-stretch: 1; height: 44px;
+                            BarButton { width: parent.width; height: parent.height; text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1; height: 44px;
+                            BarButton { width: parent.width; height: parent.height; text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
+                        }
                     }
                 }
             }
@@ -632,10 +665,79 @@ export component PhoneWindow inherits Window {
                 }
             }
         }
-        TouchArea { clicked => { controls-shown = !controls-shown; last-touch = animation-tick(); } }
+        TouchArea {
+            enabled: !root.controlling-now;
+            clicked => { controls-shown = !controls-shown; last-touch = animation-tick(); }
+        }
+        if root.controlling-now: TouchArea {
+            property <int> fw: max(1, App.remote-frame.width);
+            property <int> fh: max(1, App.remote-frame.height);
+            property <length> box-w: self.width - stage.big-x;
+            property <length> box-h: self.height - stage.big-y;
+            property <length> pic-w: min(box-w, box-h * fw / fh);
+            property <length> pic-h: pic-w * fh / fw;
+            property <length> pic-x: stage.big-x + (box-w - pic-w) / 2;
+            property <length> pic-y: stage.big-y + (box-h - pic-h) / 2;
+            property <bool> finger-down;
+            property <bool> dragged;
+            property <bool> long-fired;
+            property <bool> holding-left;
+            property <length> down-x;
+            property <length> down-y;
+            function point() { App.control-pointer((self.mouse-x - pic-x) / pic-w, (self.mouse-y - pic-y) / pic-h); }
+            function far() -> bool {
+                return self.mouse-x > down-x + 8px || down-x > self.mouse-x + 8px
+                    || self.mouse-y > down-y + 8px || down-y > self.mouse-y + 8px;
+            }
+            changed mouse-x => { if (finger-down) { point(); if (far()) { dragged = true; if (!holding-left && !long-fired) { App.control-button(0, true); holding-left = true; } } } }
+            changed mouse-y => { if (finger-down) { point(); if (far()) { dragged = true; if (!holding-left && !long-fired) { App.control-button(0, true); holding-left = true; } } } }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    finger-down = true; dragged = false; long-fired = false; holding-left = false;
+                    down-x = self.mouse-x; down-y = self.mouse-y;
+                    point();
+                    last-touch = animation-tick();
+                }
+                if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                    if (finger-down && !long-fired) {
+                        point();
+                        if (holding-left) {
+                            App.control-button(0, false);
+                            holding-left = false;
+                        } else if (event.kind == PointerEventKind.up && !dragged) {
+                            App.control-button(0, true);
+                            App.control-button(0, false);
+                        }
+                    }
+                    finger-down = false;
+                    last-touch = animation-tick();
+                }
+            }
+            Timer {
+                interval: 500ms; running: finger-down && !dragged && !long-fired;
+                triggered => {
+                    long-fired = true;
+                    point();
+                    App.control-button(2, true);
+                    App.control-button(2, false);
+                }
+            }
+        }
         CallButton { x: 12px + root.left-inset; y: root.top-inset + 12px; on-dark: true; sides: 12px; text: "‹"; clicked => { call-hidden = true; } }
+        if root.controlling-now: Rectangle {
+            x: 64px + root.left-inset; y: root.top-inset + 16px;
+            width: min(parent.width - 80px - root.left-inset - root.right-inset, help-label.preferred-width + 16px);
+            height: 28px; background: #000000c0; border-radius: 4px;
+            help-label := Text {
+                x: 8px; width: parent.width - 16px; height: parent.height;
+                vertical-alignment: center; overflow: elide; color: #ffffff; font-weight: 700; font-size: 13px;
+                text: App.call.control-state == Controlling.paused
+                    ? App.call.controlling + " is using their mouse"
+                    : "Helping " + App.call.controlling;
+            }
+        }
         Timer {
-            interval: 500ms; running: controls-shown && App.call.video-shown && !camera-menu;
+            interval: 500ms; running: controls-shown && App.call.video-shown && !camera-menu && !root.controlling-now && !root.typing-keys;
             triggered => { if (animation-tick() - last-touch > 4s) { controls-shown = false; } }
         }
         if controls-shown || !App.call.video-shown: call-bar := Rectangle {
@@ -659,6 +761,15 @@ export component PhoneWindow inherits Window {
                         } else { App.toggle-camera(); }
                         last-touch = animation-tick();
                     }
+                }
+                if call-on && root.can-ask-control: CallButton {
+                    on-dark: true; sides: 10px; text: "Control";
+                    tone: App.call.control-state == Controlling.asking ? 1 : App.call.control-state != Controlling.no ? 3 : 0;
+                    clicked => { App.toggle-control(); last-touch = animation-tick(); }
+                }
+                if root.controlling-now: CallButton {
+                    on-dark: true; sides: 10px; text: "Keyboard"; tone: root.typing-keys ? 3 : 0;
+                    clicked => { typing-keys = !typing-keys; last-touch = animation-tick(); }
                 }
                 if call-on && App.addable.length > 0: CallButton { on-dark: true; sides: 10px; text: "Invite…"; clicked => { picking = 1; last-touch = animation-tick(); } }
                 if call-on: CallButton { on-dark: true; sides: 10px; text: "File"; clicked => { App.send-file(); last-touch = animation-tick(); } }
@@ -721,6 +832,25 @@ export component PhoneWindow inherits Window {
                         CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "All"; tone: App.call.screen-at == 0 ? 3 : 0; clicked => { App.show-screen(0); last-touch = animation-tick(); } }
                     }
                 }
+                if root.can-ask-control || root.controlling-now: HorizontalLayout {
+                    spacing: 8px;
+                    if root.can-ask-control: Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton {
+                            width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "Control";
+                            tone: App.call.control-state == Controlling.asking ? 1 : App.call.control-state != Controlling.no ? 3 : 0;
+                            clicked => { App.toggle-control(); last-touch = animation-tick(); }
+                        }
+                    }
+                    if root.controlling-now: Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton {
+                            width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "Keyboard";
+                            tone: root.typing-keys ? 3 : 0;
+                            clicked => { typing-keys = !typing-keys; last-touch = animation-tick(); }
+                        }
+                    }
+                }
             }
         }
         if camera-menu && call-on: TouchArea { clicked => { camera-menu = false; last-touch = animation-tick(); } }
@@ -746,6 +876,63 @@ export component PhoneWindow inherits Window {
             }
         }
     }
+
+    keys-in-box := Rectangle {
+        visible: call-shown && !call-hidden && root.controlling-now;
+        x: root.left-inset + 8px;
+        width: root.width - root.left-inset - root.right-inset - 16px;
+        y: root.height - root.bottom-inset - root.call-bar-height - 12px - (root.typing-keys ? 52px : 1px);
+        height: root.typing-keys ? 44px : 1px;
+        background: root.typing-keys ? #000000c0 : transparent;
+        border-radius: 4px;
+        keys-in := TextInput {
+            x: 10px; width: parent.width - 20px; height: parent.height;
+            color: #ffffff; font-size: 16px; vertical-alignment: center;
+            single-line: true;
+            enabled: root.controlling-now;
+            property <bool> resetting;
+            property <bool> keyed;
+            function reset() {
+                resetting = true;
+                self.text = "";
+                resetting = false;
+            }
+            function send-key(k: string, down: bool) { App.control-key(k, down); }
+            key-pressed(event) => {
+                keyed = true;
+                send-key(event.text, true);
+                last-touch = animation-tick();
+                return accept;
+            }
+            key-released(event) => {
+                send-key(event.text, false);
+                reset();
+                return accept;
+            }
+            edited => {
+                if (resetting) { return; }
+                if (keyed) { keyed = false; reset(); return; }
+                if (self.text == "") {
+                    send-key(Key.Backspace, true);
+                    send-key(Key.Backspace, false);
+                } else {
+                    send-key(self.text, true);
+                    send-key(self.text, false);
+                }
+                reset();
+            }
+            accepted => {
+                send-key(Key.Return, true);
+                send-key(Key.Return, false);
+                reset();
+            }
+        }
+        if root.typing-keys && keys-in.text == "": Text {
+            x: 10px; width: parent.width - 20px; height: parent.height;
+            text: "Type here to help them"; color: #ffffff80; vertical-alignment: center; font-size: 16px;
+        }
+    }
+    changed typing-keys => { if (typing-keys) { keys-in.focus(); } else { keys.focus(); } }
 
     if App.qr-big != 0 && (App.qr-big != 3 || App.device-code != ""): QrBig { x: 0; y: 0; width: root.width; height: root.height; }
 

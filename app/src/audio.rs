@@ -150,6 +150,18 @@ impl AudioHandle {
     /// Opens the microphone, if it wasn't. A screen session starts
     /// without one; this is Add sound.
     pub fn capture_microphone(&self) {
+        #[cfg(target_os = "ios")]
+        {
+            let permission = unsafe { swarm_ios_mic_permission(1) };
+            if permission != 1 {
+                eprintln!("call audio: {}", microphone_refused(permission));
+                return;
+            }
+            if !self.ios.enable_capture() {
+                eprintln!("call audio: the microphone didn't start");
+                return;
+            }
+        }
         self.capture.store(true, Ordering::Relaxed);
     }
 
@@ -404,12 +416,14 @@ unsafe extern "C" {
         rate: u32,
         speaker: i32,
         playback: i32,
-        capture: extern "C" fn(*mut c_void, *const f32, u32, u32),
+        capture: i32,
+        on_capture: extern "C" fn(*mut c_void, *const f32, u32, u32),
         render: extern "C" fn(*mut c_void, *mut f32, u32, u32),
         context: *mut c_void,
         error: *mut *mut c_char,
     ) -> *mut c_void;
     fn swarm_ios_audio_set_speaker(handle: *mut c_void, speaker: i32);
+    fn swarm_ios_audio_enable_capture(handle: *mut c_void) -> i32;
     fn swarm_ios_audio_rate(handle: *mut c_void) -> u32;
     fn swarm_ios_audio_stop(handle: *mut c_void);
 }
@@ -434,6 +448,14 @@ impl IosControl {
         let slot = self.raw.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(raw) = *slot {
             unsafe { swarm_ios_audio_set_speaker(raw.as_ptr(), i32::from(on)) };
+        }
+    }
+
+    fn enable_capture(&self) -> bool {
+        let slot = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+        match *slot {
+            Some(raw) => unsafe { swarm_ios_audio_enable_capture(raw.as_ptr()) != 0 },
+            None => false,
         }
     }
 
@@ -520,9 +542,13 @@ fn take_c_error(error: *mut c_char) -> String {
 
 #[cfg(target_os = "ios")]
 fn open_ios(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::UnboundedReceiver<Vec<f32>>>, capture_now: bool, loudspeaker: bool) -> Result<AudioHandle> {
-    let permission = unsafe { swarm_ios_mic_permission(1) };
-    if permission != 1 {
-        return Err(anyhow!(microphone_refused(permission)));
+    // View-only screen sessions play their sound and leave the microphone
+    // closed, so iPhone is not asked for it until Add sound.
+    if capture_now {
+        let permission = unsafe { swarm_ios_mic_permission(1) };
+        if permission != 1 {
+            return Err(anyhow!(microphone_refused(permission)));
+        }
     }
     set_voice(crate::prefs::voice(&crate::paths().settings()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -575,6 +601,7 @@ fn open_ios(mic_tx: mpsc::UnboundedSender<Vec<f32>>, speaker_rx: Option<mpsc::Un
                 swarm_core::call::SAMPLE_RATE,
                 i32::from(loudspeaker),
                 i32::from(!listening),
+                i32::from(capture_now),
                 on_capture,
                 on_render,
                 std::ptr::from_ref(&io).cast_mut().cast(),
