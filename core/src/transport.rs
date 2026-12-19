@@ -289,7 +289,9 @@ pub fn request_rebind(endpoint: &Endpoint) {
 pub fn rebind_endpoint(endpoint: &Endpoint) -> std::io::Result<()> {
     let like = endpoint.local_addr()?;
     let socket = dual_stack_socket(like, true)?;
-    let recovery = recovery_on(endpoint).unwrap_or_else(crate::udpsock::Recovery::new);
+    let recovery = recovery_on(endpoint).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotConnected, "QUIC socket recovery is missing")
+    })?;
     let seen = Arc::new(crate::udpsock::SeenSocket::new(socket, recovery.clone())?);
     let socket = Arc::new(Limited::new(seen.clone()));
     // Quinn keeps the previous socket as `prev_socket` until that

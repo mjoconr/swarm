@@ -168,15 +168,8 @@ impl Recovery {
     /// Whether a rebind is due now. A request inside the wait stays
     /// pending until the wait is over, so a host with no network is
     /// not rebound in a tight loop.
-    ///
-    /// A stall always implies a pending rebind: if those ever drifted
-    /// apart, transmits would stay refused with nothing asking for a
-    /// new socket.
     pub fn due(&self) -> bool {
-        let mut flags = self.flags();
-        if flags.stalled {
-            flags.want = true;
-        }
+        let flags = self.flags();
         flags.want && self.now_ms() >= flags.next_ms
     }
 
@@ -366,18 +359,9 @@ async fn write_watch(weak: Weak<SeenSocket>) {
             return;
         }
         let ready = std::future::poll_fn(|cx| sock.poll_write_ready(cx)).await;
-        if sock.retired() {
+        if ready.is_err() || sock.retired() {
             sock.write_ready.notify_waiters();
             return;
-        }
-        if let Err(error) = ready {
-            // A transient readiness error must not kill the only writer
-            // watcher: every `SendPoller` waits on `write_ready`, and
-            // receives would keep working while transmits stopped.
-            tracing::warn!(%error, "QUIC socket write watcher hit an error; waiting again");
-            sock.write_ready.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
         }
         sock.write_ready.notify_waiters();
         // Stay parked while the socket remains writable. A later
@@ -779,21 +763,12 @@ mod tests {
     }
 
     #[test]
-    fn due_asks_for_a_rebind_if_sends_are_stalled() {
+    fn a_send_failure_stalls_and_asks_for_a_rebind() {
         let recovery = Recovery::new();
         recovery.note_send_failure();
-        recovery.rebind_ok();
-        {
-            let mut flags = recovery.flags();
-            flags.stalled = true;
-            flags.want = false;
-            flags.next_ms = 0;
-        }
-        assert!(
-            recovery.due(),
-            "a stall without a pending rebind must still reopen the socket"
-        );
-        assert!(recovery.snapshot().0, "due() restores the pending rebind");
+        let (want, stalled) = recovery.snapshot();
+        assert!(want && stalled, "a refused send stalls and asks for a rebind together");
+        assert!(recovery.due(), "the first failure is tried at once");
     }
 
     #[test]
