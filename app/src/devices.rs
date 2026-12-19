@@ -45,9 +45,11 @@ pub async fn keep_addresses(node: swarm_core::node::NodeHandle) {
         }
         let now = (now, crate::addrs::link_scopes());
         if now != last {
-            // A later change is the network path moving. The socket is
-            // opened again so sends are not left on the old path.
-            if !last.0.is_empty() || !last.1.is_empty() {
+            // Link-local addresses, and the interfaces they sit on
+            // (`awdl0`, `llw0`), rotate without the routed path moving.
+            // Peers are still told; the QUIC socket is opened again only
+            // when a non-link-local address changes.
+            if should_rebind_for_addresses(&last, &now) {
                 node.rebind_socket();
             }
             node.set_my_addresses(now.0.clone(), now.1.clone());
@@ -55,6 +57,28 @@ pub async fn keep_addresses(node: swarm_core::node::NodeHandle) {
         }
         tokio::time::sleep(ADDRESS_CHECK_EVERY).await;
     }
+}
+
+/// Whether advertised addresses mean the routed path moved. The first
+/// snapshot is not a move. Link-local IPv4 (`169.254/16`) and IPv6
+/// (`fe80::/10`) can change, and `link_scopes` with them, without the
+/// QUIC socket needing a new bind: it is on `[::]:1977`, not on `awdl0`.
+pub(crate) fn should_rebind_for_addresses(last: &(Vec<String>, Vec<u32>), now: &(Vec<String>, Vec<u32>)) -> bool {
+    if last.0.is_empty() && last.1.is_empty() {
+        return false;
+    }
+    routed_addresses(&last.0) != routed_addresses(&now.0)
+}
+
+fn routed_addresses(addresses: &[String]) -> Vec<&str> {
+    addresses.iter().map(String::as_str).filter(|addr| !is_link_local_advert(addr)).collect()
+}
+
+fn is_link_local_advert(addr: &str) -> bool {
+    swarm_core::peers::literal_addresses(addr).first().is_some_and(|sock| match sock.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    })
 }
 
 /// A device's name to show: its own, or the start of its key while it
@@ -167,5 +191,29 @@ mod tests {
         let listed = in_list_order(vec![device("server", false), device("phone", true), device("Desktop", false), device("laptop", false)]);
         let names: Vec<&str> = listed.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["phone", "Desktop", "laptop", "server"]);
+    }
+
+    #[test]
+    fn rotating_link_local_addresses_or_scopes_does_not_rebind() {
+        let last = (vec!["192.168.1.20".into(), "fe80::1".into(), "[fe80::aaaa]:1977".into()], vec![1, 17]);
+        let now = (vec!["192.168.1.20".into(), "fe80::2".into(), "[fe80::bbbb]:1977".into()], vec![1, 18]);
+        assert_ne!(last, now, "the advertised snapshot still changes so peers can be told");
+        assert!(!should_rebind_for_addresses(&last, &now), "awdl/llw0 link-local churn must not reopen QUIC");
+    }
+
+    #[test]
+    fn a_routed_ipv4_or_ipv6_change_still_rebinds() {
+        let last = (vec!["192.168.1.20".into(), "2001:db8::1".into(), "fe80::1".into()], vec![1]);
+        let moved_v4 = (vec!["192.168.1.21".into(), "2001:db8::1".into(), "fe80::1".into()], vec![1]);
+        let moved_v6 = (vec!["192.168.1.20".into(), "2001:db8::2".into(), "fe80::1".into()], vec![1]);
+        assert!(should_rebind_for_addresses(&last, &moved_v4), "a LAN IPv4 change rebinds");
+        assert!(should_rebind_for_addresses(&last, &moved_v6), "a global IPv6 change rebinds");
+    }
+
+    #[test]
+    fn the_first_address_snapshot_does_not_rebind() {
+        let last = (Vec::new(), Vec::new());
+        let now = (vec!["192.168.1.20".into(), "fe80::1".into()], vec![1, 17]);
+        assert!(!should_rebind_for_addresses(&last, &now));
     }
 }

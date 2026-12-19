@@ -7,16 +7,19 @@
 //! so a refused send is seen, and asks for the endpoint to be rebound
 //! onto a fresh socket.
 
+use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
 use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
 
 /// How soon a failed rebind is tried again, and the longest that wait grows to.
 const REBIND_FIRST: Duration = Duration::from_secs(2);
@@ -30,19 +33,26 @@ const DEST_FAILURES_BEFORE_REBIND: u32 = 8;
 /// How long `SendPoller` waits while a rebind is pending.
 const STALL_WAIT: Duration = Duration::from_millis(200);
 
+/// Recovery flags that must move together. A stall without a pending
+/// rebind would refuse every send and never ask `watch_socket` to open
+/// the socket again.
+struct Flags {
+    /// A send failed, the addresses changed, or the machine woke.
+    want: bool,
+    /// Sends are refused until the rebind (or the next attempt).
+    stalled: bool,
+    /// When the next rebind may be tried. Milliseconds from `origin`.
+    next_ms: u64,
+    /// Failed rebinds in a row, for the wait.
+    failures: u32,
+    /// Consecutive per-destination send failures to a routed address.
+    dest_failures: u32,
+}
+
 /// Shared by the socket and the task that rebinds it.
 pub struct Recovery {
-    /// A send failed, the addresses changed, or the machine woke.
-    want: AtomicBool,
-    /// Sends are refused until the rebind (or the next attempt) .
-    stalled: AtomicBool,
-    /// When the next rebind may be tried. Milliseconds from `origin`.
-    next_ms: AtomicU64,
+    flags: Mutex<Flags>,
     origin: Instant,
-    /// Failed rebinds in a row, for the wait.
-    failures: AtomicU32,
-    /// Consecutive per-destination send failures to a routed address.
-    dest_failures: AtomicU32,
     last_wall: Mutex<SystemTime>,
     last_mono: Mutex<Instant>,
     stopped: AtomicBool,
@@ -53,24 +63,35 @@ pub struct Recovery {
 
 impl std::fmt::Debug for Recovery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Recovery").field("want", &self.want.load(Ordering::Relaxed)).field("stalled", &self.stalled.load(Ordering::Relaxed)).field("stopped", &self.stopped.load(Ordering::Relaxed)).finish_non_exhaustive()
+        let flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("Recovery")
+            .field("want", &flags.want)
+            .field("stalled", &flags.stalled)
+            .field("stopped", &self.stopped.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
     }
 }
 
 impl Recovery {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            want: AtomicBool::new(false),
-            stalled: AtomicBool::new(false),
-            next_ms: AtomicU64::new(0),
+            flags: Mutex::new(Flags {
+                want: false,
+                stalled: false,
+                next_ms: 0,
+                failures: 0,
+                dest_failures: 0,
+            }),
             origin: Instant::now(),
-            failures: AtomicU32::new(0),
-            dest_failures: AtomicU32::new(0),
             last_wall: Mutex::new(SystemTime::now()),
             last_mono: Mutex::new(Instant::now()),
             stopped: AtomicBool::new(false),
             live: Mutex::new(Weak::new()),
         })
+    }
+
+    fn flags(&self) -> std::sync::MutexGuard<'_, Flags> {
+        self.flags.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn stop(&self) {
@@ -87,54 +108,76 @@ impl Recovery {
 
     /// A send the system refused. Further sends wait for a rebind.
     pub fn note_send_failure(&self) {
-        self.want.store(true, Ordering::Relaxed);
-        self.stalled.store(true, Ordering::Relaxed);
+        let mut flags = self.flags();
+        flags.want = true;
+        flags.stalled = true;
     }
 
     /// A send succeeded: the socket is still reaching someone.
     fn note_send_ok(&self) {
-        self.dest_failures.store(0, Ordering::Relaxed);
+        self.flags().dest_failures = 0;
     }
 
     /// A per-destination failure to a routed address. True once enough
     /// of them have happened in a row that the socket itself is suspect.
     fn note_dest_failure(&self) -> bool {
-        self.dest_failures.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= DEST_FAILURES_BEFORE_REBIND
+        let mut flags = self.flags();
+        flags.dest_failures = flags.dest_failures.saturating_add(1);
+        flags.dest_failures >= DEST_FAILURES_BEFORE_REBIND
     }
 
     /// The addresses changed, or the machine woke: rebind even if sends
     /// are still succeeding, since the socket may be bound to a path
     /// that has gone.
     pub fn request(&self) {
-        self.want.store(true, Ordering::Relaxed);
+        let mut flags = self.flags();
+        let first = !flags.want;
+        flags.want = true;
+        drop(flags);
+        if first {
+            tracing::warn!("QUIC socket rebind requested");
+        }
     }
 
     pub fn stalled(&self) -> bool {
-        self.stalled.load(Ordering::Relaxed)
+        self.flags().stalled
     }
 
     /// Whether a rebind is due now. A request inside the wait stays
     /// pending until the wait is over, so a host with no network is
     /// not rebound in a tight loop.
+    ///
+    /// A stall always implies a pending rebind: if those ever drifted
+    /// apart, transmits would stay refused with nothing asking for a
+    /// new socket.
     pub fn due(&self) -> bool {
-        self.want.load(Ordering::Relaxed) && self.now_ms() >= self.next_ms.load(Ordering::Relaxed)
+        let mut flags = self.flags();
+        if flags.stalled {
+            flags.want = true;
+        }
+        flags.want && self.now_ms() >= flags.next_ms
     }
 
     pub fn rebind_ok(&self) {
-        self.want.store(false, Ordering::Relaxed);
-        self.stalled.store(false, Ordering::Relaxed);
-        self.failures.store(0, Ordering::Relaxed);
-        self.dest_failures.store(0, Ordering::Relaxed);
-        self.next_ms.store(self.now_ms() + REBIND_FIRST.as_millis() as u64, Ordering::Relaxed);
+        let mut flags = self.flags();
+        flags.want = false;
+        flags.stalled = false;
+        flags.failures = 0;
+        flags.dest_failures = 0;
+        flags.next_ms = self.now_ms() + REBIND_FIRST.as_millis() as u64;
     }
 
     pub fn rebind_failed(&self) {
-        let n = self.failures.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        let wait = REBIND_FIRST.saturating_mul(1 << n.min(4)).min(REBIND_MOST);
-        self.next_ms.store(self.now_ms() + wait.as_millis() as u64, Ordering::Relaxed);
+        let mut flags = self.flags();
+        flags.failures = flags.failures.saturating_add(1);
+        let wait = REBIND_FIRST
+            .saturating_mul(1 << flags.failures.min(4))
+            .min(REBIND_MOST);
+        flags.next_ms = self.now_ms() + wait.as_millis() as u64;
         // Let sends be tried again after the wait. If they fail, the
         // socket is stalled again and the next attempt is later.
-        self.stalled.store(false, Ordering::Relaxed);
+        flags.stalled = false;
+        flags.want = true;
     }
 
     /// True once, when the wall clock has jumped ahead of the monotonic
@@ -159,6 +202,12 @@ impl Recovery {
         *live = Arc::downgrade(socket);
         previous.filter(|old| !Arc::ptr_eq(old, socket))
     }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> (bool, bool) {
+        let flags = self.flags();
+        (flags.want, flags.stalled)
+    }
 }
 
 /// A Tokio UDP socket whose sends report the system's error.
@@ -169,11 +218,23 @@ pub struct SeenSocket {
     local: SocketAddr,
     retired: AtomicBool,
     recv_waker: Mutex<Option<Waker>>,
+    /// Fan-out for write readiness. Tokio's `poll_send_ready` keeps only
+    /// the most recent writer waker, and every QUIC connection shares
+    /// this socket, so each `SendPoller` waits here instead. One watcher
+    /// task is the only caller of `poll_send_ready`.
+    write_ready: Arc<Notify>,
+    /// Signalled when a send finds the socket no longer writable, so the
+    /// watcher can wait for the next writable edge without spinning.
+    writes_blocked: Arc<Notify>,
+    watch_started: AtomicBool,
 }
 
 impl std::fmt::Debug for SeenSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SeenSocket").field("local", &self.local).field("retired", &self.retired.load(Ordering::Relaxed)).finish()
+        f.debug_struct("SeenSocket")
+            .field("local", &self.local)
+            .field("retired", &self.retired.load(Ordering::Relaxed))
+            .finish()
     }
 }
 
@@ -183,7 +244,17 @@ impl SeenSocket {
         let local = socket.local_addr()?;
         let state = UdpSocketState::new((&socket).into())?;
         let io = tokio::net::UdpSocket::from_std(socket)?;
-        Ok(Self { io: Mutex::new(Some(io)), state, recovery, local, retired: AtomicBool::new(false), recv_waker: Mutex::new(None) })
+        Ok(Self {
+            io: Mutex::new(Some(io)),
+            state,
+            recovery,
+            local,
+            retired: AtomicBool::new(false),
+            recv_waker: Mutex::new(None),
+            write_ready: Arc::new(Notify::new()),
+            writes_blocked: Arc::new(Notify::new()),
+            watch_started: AtomicBool::new(false),
+        })
     }
 
     /// Stop using this socket. Quinn 0.11.11 drops `prev_socket` when
@@ -196,9 +267,16 @@ impl SeenSocket {
         // Wake first, then close: `poll_recv` stores the waker and then
         // locks `io`, so taking those locks the other way round could
         // deadlock.
-        if let Some(waker) = self.recv_waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(waker) = self
+            .recv_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             waker.wake();
         }
+        self.write_ready.notify_waiters();
+        self.writes_blocked.notify_waiters();
         // Close the fd now so the kernel delivers `*:port` packets to
         // the replacement, even before Quinn drops `prev_socket`.
         let _ = self.io.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -213,7 +291,34 @@ impl SeenSocket {
         io::Error::new(io::ErrorKind::NotConnected, "QUIC socket retired")
     }
 
-    fn poll_send_ready(&self, cx: &mut Context) -> Poll<io::Result<()>> {
+    fn ensure_write_watch(self: &Arc<Self>) {
+        if self.watch_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.watch_started.store(false, Ordering::Release);
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(write_watch(weak));
+    }
+
+    /// Whether Tokio currently considers the socket writable. Does not
+    /// register a waker: waiters use `write_ready` instead.
+    fn writable_now(&self) -> bool {
+        if self.retired() {
+            return false;
+        }
+        let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        match io.as_ref() {
+            Some(sock) => sock
+                .try_io(tokio::io::Interest::WRITABLE, || Ok(()))
+                .is_ok(),
+            None => false,
+        }
+    }
+
+    fn poll_write_ready(&self, cx: &mut Context) -> Poll<io::Result<()>> {
         if self.retired() {
             return Poll::Ready(Err(Self::retired_error()));
         }
@@ -221,6 +326,44 @@ impl SeenSocket {
         match io.as_ref() {
             Some(io) => io.poll_send_ready(cx),
             None => Poll::Ready(Err(Self::retired_error())),
+        }
+    }
+
+    fn note_writes_blocked(&self) {
+        self.writes_blocked.notify_waiters();
+    }
+}
+
+/// The only task that waits on Tokio's single writer slot. When the
+/// socket becomes writable it wakes every `SendPoller`.
+async fn write_watch(weak: Weak<SeenSocket>) {
+    loop {
+        let Some(sock) = weak.upgrade() else { return };
+        if sock.retired() {
+            sock.write_ready.notify_waiters();
+            return;
+        }
+        let ready = std::future::poll_fn(|cx| sock.poll_write_ready(cx)).await;
+        if ready.is_err() || sock.retired() {
+            sock.write_ready.notify_waiters();
+            return;
+        }
+        sock.write_ready.notify_waiters();
+        // Stay parked while the socket remains writable. A later
+        // `WouldBlock` from `try_send` wakes this wait.
+        loop {
+            if sock.retired() {
+                sock.write_ready.notify_waiters();
+                return;
+            }
+            if !sock.writable_now() {
+                break;
+            }
+            let blocked = sock.writes_blocked.clone().notified_owned();
+            if !sock.writable_now() || sock.retired() {
+                break;
+            }
+            blocked.await;
         }
     }
 }
@@ -254,7 +397,13 @@ fn ipv6_link_local(dest: SocketAddr) -> bool {
 }
 
 fn per_destination_error(error: &io::Error) -> bool {
-    if matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::AddrNotAvailable | io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable) {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    ) {
         return true;
     }
     match error.raw_os_error() {
@@ -265,7 +414,15 @@ fn per_destination_error(error: &io::Error) -> bool {
 
 #[cfg(unix)]
 fn dest_errno(code: i32) -> bool {
-    matches!(code, libc::EHOSTUNREACH | libc::ENETUNREACH | libc::EACCES | libc::EPERM | libc::EADDRNOTAVAIL | libc::EHOSTDOWN)
+    matches!(
+        code,
+        libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::EACCES
+            | libc::EPERM
+            | libc::EADDRNOTAVAIL
+            | libc::EHOSTDOWN
+    )
 }
 
 #[cfg(windows)]
@@ -281,7 +438,12 @@ fn dest_errno(_code: i32) -> bool {
 
 impl AsyncUdpSocket for SeenSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(SendPoller { socket: self, waiting: None })
+        self.ensure_write_watch();
+        Box::pin(SendPoller {
+            socket: self,
+            waiting: None,
+            write_wait: None,
+        })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
@@ -296,14 +458,19 @@ impl AsyncUdpSocket for SeenSocket {
             let Some(sock) = io.as_ref() else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
-            sock.try_io(tokio::io::Interest::WRITABLE, || self.state.try_send(sock.into(), transmit))
+            sock.try_io(tokio::io::Interest::WRITABLE, || {
+                self.state.try_send(sock.into(), transmit)
+            })
         };
         match sent {
             Ok(()) => {
                 self.recovery.note_send_ok();
                 Ok(())
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.note_writes_blocked();
+                Err(e)
+            }
             Err(e) => {
                 #[cfg(target_os = "macos")]
                 if retry_plain(&e) {
@@ -329,7 +496,12 @@ impl AsyncUdpSocket for SeenSocket {
         }
     }
 
-    fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
         loop {
             if self.retired() {
                 return Poll::Ready(Err(Self::retired_error()));
@@ -353,7 +525,9 @@ impl AsyncUdpSocket for SeenSocket {
             let recvd = {
                 let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
                 match io.as_ref() {
-                    Some(sock) => sock.try_io(tokio::io::Interest::READABLE, || self.state.recv(sock.into(), bufs, meta)),
+                    Some(sock) => sock.try_io(tokio::io::Interest::READABLE, || {
+                        self.state.recv(sock.into(), bufs, meta)
+                    }),
                     None => return Poll::Ready(Err(Self::retired_error())),
                 }
             };
@@ -381,9 +555,12 @@ impl AsyncUdpSocket for SeenSocket {
 }
 
 /// Writable when the socket is, and not while a rebind is pending.
+/// Each poller waits on `Notify`, so concurrent connections cannot
+/// steal one another's writability wakeup.
 struct SendPoller {
     socket: Arc<SeenSocket>,
     waiting: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_wait: Option<Pin<Box<OwnedNotified>>>,
 }
 
 impl std::fmt::Debug for SendPoller {
@@ -396,6 +573,7 @@ impl UdpPoller for SendPoller {
     fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         if self.socket.retired() {
             self.waiting = None;
+            self.write_wait = None;
             return Poll::Ready(Err(SeenSocket::retired_error()));
         }
         if !self.socket.recovery.stalled() {
@@ -407,7 +585,14 @@ impl UdpPoller for SendPoller {
             if self.waiting.is_none() {
                 self.waiting = Some(Box::pin(tokio::time::sleep(STALL_WAIT)));
             }
-            if self.waiting.as_mut().expect("just set").as_mut().poll(cx).is_pending() {
+            if self
+                .waiting
+                .as_mut()
+                .expect("just set")
+                .as_mut()
+                .poll(cx)
+                .is_pending()
+            {
                 return Poll::Pending;
             }
             self.waiting = None;
@@ -416,13 +601,58 @@ impl UdpPoller for SendPoller {
                 return Poll::Pending;
             }
         }
-        self.socket.poll_send_ready(cx)
+        self.poll_write_ready(cx)
+    }
+}
+
+impl SendPoller {
+    fn poll_write_ready(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        if self.socket.retired() {
+            self.write_wait = None;
+            return Poll::Ready(Err(SeenSocket::retired_error()));
+        }
+        // Register before checking readiness so a wakeup between the
+        // check and the wait cannot be lost.
+        if self.write_wait.is_none() {
+            self.write_wait = Some(Box::pin(self.socket.write_ready.clone().notified_owned()));
+        }
+        let notified = self
+            .write_wait
+            .as_mut()
+            .expect("just set")
+            .as_mut()
+            .poll(cx);
+        if self.socket.retired() {
+            self.write_wait = None;
+            return Poll::Ready(Err(SeenSocket::retired_error()));
+        }
+        if self.socket.writable_now() {
+            self.write_wait = None;
+            return Poll::Ready(Ok(()));
+        }
+        match notified {
+            Poll::Ready(()) => {
+                self.write_wait = None;
+                if self.socket.writable_now() {
+                    Poll::Ready(Ok(()))
+                } else {
+                    // The watcher woke us, but the socket is not writable
+                    // yet. Ask to be polled again so we re-register.
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 fn retry_plain(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EADDRNOTAVAIL))
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::EADDRNOTAVAIL)
+    )
 }
 
 /// One send with no `IP_TOS`, `IPV6_TCLASS` or packet-info control
@@ -443,13 +673,19 @@ fn send_plain(io: &tokio::net::UdpSocket, transmit: &Transmit) -> io::Result<()>
             addr.len(),
         )
     };
-    if sent < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if sent < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn mapped_if_needed(local: SocketAddr, dest: SocketAddr) -> SocketAddr {
     match (local, dest) {
-        (SocketAddr::V6(_), SocketAddr::V4(v4)) => SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port())),
+        (SocketAddr::V6(_), SocketAddr::V4(v4)) => {
+            SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port()))
+        }
         _ => dest,
     }
 }
@@ -470,7 +706,10 @@ mod tests {
         recovery.rebind_failed();
         recovery.request();
         assert!(!recovery.due(), "a failure waits before the next try");
-        assert!(!recovery.stalled(), "sends may be tried again after a failed rebind, until they fail");
+        assert!(
+            !recovery.stalled(),
+            "sends may be tried again after a failed rebind, until they fail"
+        );
     }
 
     #[test]
@@ -484,6 +723,76 @@ mod tests {
     }
 
     #[test]
+    fn due_asks_for_a_rebind_if_sends_are_stalled() {
+        let recovery = Recovery::new();
+        recovery.note_send_failure();
+        recovery.rebind_ok();
+        {
+            let mut flags = recovery.flags();
+            flags.stalled = true;
+            flags.want = false;
+            flags.next_ms = 0;
+        }
+        assert!(
+            recovery.due(),
+            "a stall without a pending rebind must still reopen the socket"
+        );
+        assert!(recovery.snapshot().0, "due() restores the pending rebind");
+    }
+
+    #[test]
+    fn concurrent_failure_and_rebind_never_stall_without_a_pending_rebind() {
+        let recovery = Recovery::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let recovery = recovery.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let (want, stalled) = recovery.snapshot();
+                    assert!(want || !stalled, "stalled without a pending rebind");
+                    let _ = recovery.due();
+                    let (want, stalled) = recovery.snapshot();
+                    assert!(
+                        want || !stalled,
+                        "due() left transmits stalled with no rebind"
+                    );
+                }
+            })
+        };
+        let fail = {
+            let recovery = recovery.clone();
+            std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    recovery.note_send_failure();
+                }
+            })
+        };
+        let rebound = {
+            let recovery = recovery.clone();
+            std::thread::spawn(move || {
+                for i in 0..20_000 {
+                    if i % 2 == 0 {
+                        recovery.rebind_ok();
+                    } else {
+                        recovery.rebind_failed();
+                    }
+                    recovery.request();
+                }
+            })
+        };
+        fail.join().expect("send-failure thread");
+        rebound.join().expect("rebind thread");
+        stop.store(true, Ordering::Relaxed);
+        sampler.join().expect("sampler thread");
+        let (want, stalled) = recovery.snapshot();
+        assert!(
+            want || !stalled,
+            "final state stalled without a pending rebind"
+        );
+    }
+
+    #[test]
     fn clocks_that_move_together_are_not_a_wake() {
         let recovery = Recovery::new();
         assert!(!recovery.woke());
@@ -494,7 +803,13 @@ mod tests {
     }
 
     fn transmit_to(dest: SocketAddr, contents: &[u8]) -> Transmit<'_> {
-        Transmit { destination: dest, ecn: None, contents, segment_size: None, src_ip: None }
+        Transmit {
+            destination: dest,
+            ecn: None,
+            contents,
+            segment_size: None,
+            src_ip: None,
+        }
     }
 
     /// After a rebind onto the same port, the old socket is retired so
@@ -519,12 +834,19 @@ mod tests {
         let mut cx = Context::from_waker(waker);
         let mut iov = [IoSliceMut::new(&mut buf)];
         match old.poll_recv(&mut cx, &mut iov, &mut meta) {
-            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::NotConnected, "retired poll_recv must error so Quinn drops prev_socket"),
+            Poll::Ready(Err(e)) => assert_eq!(
+                e.kind(),
+                io::ErrorKind::NotConnected,
+                "retired poll_recv must error so Quinn drops prev_socket"
+            ),
             other => panic!("retired socket poll_recv was {other:?}"),
         }
 
         let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        sender.send_to(b"after-rebind", SocketAddr::from(([127, 0, 0, 1], port))).await.unwrap();
+        sender
+            .send_to(b"after-rebind", SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
 
         let got = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -557,11 +879,17 @@ mod tests {
         #[cfg(not(unix))]
         let filtered = io::Error::from(io::ErrorKind::PermissionDenied);
 
-        assert!(!send_failure_recovers(link_local, &host_unreach, &recovery), "fe80:: must not rebind");
+        assert!(
+            !send_failure_recovers(link_local, &host_unreach, &recovery),
+            "fe80:: must not rebind"
+        );
         assert!(!recovery.stalled());
         assert!(!recovery.due());
 
-        assert!(!send_failure_recovers(routed, &filtered, &recovery), "one filtered destination must not rebind");
+        assert!(
+            !send_failure_recovers(routed, &filtered, &recovery),
+            "one filtered destination must not rebind"
+        );
         assert!(!recovery.stalled());
         assert!(!recovery.due());
 
@@ -577,7 +905,10 @@ mod tests {
         let bad_fd = io::Error::from_raw_os_error(libc::EBADF);
         #[cfg(not(unix))]
         let bad_fd = io::Error::from(io::ErrorKind::BrokenPipe);
-        assert!(send_failure_recovers(routed, &bad_fd, &recovery), "a dead socket still rebinds");
+        assert!(
+            send_failure_recovers(routed, &bad_fd, &recovery),
+            "a dead socket still rebinds"
+        );
         recovery.note_send_failure();
         assert!(recovery.stalled());
         assert!(recovery.due());
@@ -608,11 +939,18 @@ mod tests {
         // the shared socket must stay usable for other peers.
         let dest: SocketAddr = "[fe80::1]:9".parse().unwrap();
         let _ = seen.try_send(&transmit_to(dest, b"probe"));
-        assert!(!recovery.stalled(), "a link-local send failure stalled the socket");
-        assert!(!recovery.due(), "a link-local send failure asked for a rebind");
+        assert!(
+            !recovery.stalled(),
+            "a link-local send failure stalled the socket"
+        );
+        assert!(
+            !recovery.due(),
+            "a link-local send failure asked for a rebind"
+        );
 
         let other: SocketAddr = "[::1]:9".parse().unwrap();
-        seen.try_send(&transmit_to(other, b"still-sending")).expect("sends to other peers continue");
+        seen.try_send(&transmit_to(other, b"still-sending"))
+            .expect("sends to other peers continue");
     }
 
     struct Flag(AtomicBool);
@@ -647,8 +985,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let waited = start.elapsed();
-        assert!(waited >= Duration::from_millis(180), "wait ended too soon: {waited:?}");
-        assert!(waited < Duration::from_millis(600), "wait ran long: {waited:?}");
+        assert!(
+            waited >= Duration::from_millis(180),
+            "wait ended too soon: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_millis(600),
+            "wait ran long: {waited:?}"
+        );
     }
 
     #[tokio::test]
@@ -673,5 +1017,38 @@ mod tests {
         })
         .await;
         assert!(ready.is_ok(), "sends resume as soon as the stall ends");
+    }
+
+    /// Two connections sharing the socket must both observe writability.
+    /// Tokio's `poll_send_ready` would keep only the later waker.
+    #[tokio::test]
+    async fn two_pollers_on_one_socket_both_become_writable() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("127.0.0.1:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery).unwrap());
+        let mut first = seen.clone().create_io_poller();
+        let mut second = seen.create_io_poller();
+        let flag_a = Arc::new(Flag(AtomicBool::new(false)));
+        let flag_b = Arc::new(Flag(AtomicBool::new(false)));
+        let waker_a = Waker::from(flag_a.clone());
+        let waker_b = Waker::from(flag_b.clone());
+        let mut cx_a = Context::from_waker(&waker_a);
+        let mut cx_b = Context::from_waker(&waker_b);
+        let ready = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let first_ready = first.as_mut().poll_writable(&mut cx_a);
+                let second_ready = second.as_mut().poll_writable(&mut cx_b);
+                if first_ready.is_ready() && second_ready.is_ready() {
+                    return (first_ready, second_ready);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both pollers saw the shared socket as writable");
+        assert!(
+            matches!(ready.0, Poll::Ready(Ok(()))) && matches!(ready.1, Poll::Ready(Ok(()))),
+            "pollers ready with {ready:?}"
+        );
     }
 }

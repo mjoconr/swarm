@@ -2,9 +2,10 @@
 //! report trouble with the socket (a send the system refused, and why,
 //! with the address and interface it was from and to; a receive that
 //! failed) only through `tracing`, which nothing here listened to: those
-//! packets were dropped without a word. Warnings and errors from them are
-//! passed on, each line as it comes (quinn-udp says a refused send at
-//! most once a minute itself).
+//! packets were dropped without a word. Warnings and errors from them,
+//! and from Swarm's own UDP socket (`udpsock`), are passed on, each line
+//! as it comes (quinn-udp says a refused send at most once a minute
+//! itself).
 
 use std::sync::OnceLock;
 
@@ -26,7 +27,7 @@ pub fn forward(log: crate::node::Logger) {
 struct Forward;
 
 fn wanted(meta: &Metadata<'_>) -> bool {
-    *meta.level() <= Level::WARN && meta.target().starts_with("quinn")
+    *meta.level() <= Level::WARN && (meta.target().starts_with("quinn") || meta.target().ends_with("udpsock"))
 }
 
 impl Subscriber for Forward {
@@ -57,7 +58,12 @@ impl Subscriber for Forward {
         let mut text = Text(String::new());
         event.record(&mut text);
         if let Some(log) = LOG.get() {
-            log(format!("QUIC ({}): {}", event.metadata().target(), text.0.trim()));
+            let target = event.metadata().target();
+            if target.starts_with("quinn") {
+                log(format!("QUIC ({target}): {}", text.0.trim()));
+            } else {
+                log(text.0.trim().to_string());
+            }
         }
     }
 
