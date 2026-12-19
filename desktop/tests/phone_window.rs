@@ -187,26 +187,42 @@ fn the_phone_window_takes_one_thing_at_a_time() {
         cameras(names);
         draw(&window);
         pressed.borrow_mut().clear();
-        let mut x = 4.0;
-        while x < 412.0 {
-            let before = pressed.borrow().len();
-            tap(&ui, &window, x, 880.0);
-            if pressed.borrow().len() == before {
-                tap(&ui, &window, 206.0, 400.0);
+        let mut y = 760.0;
+        while y < 915.0 {
+            let mut x = 4.0;
+            while x < 412.0 {
+                let before = pressed.borrow().len();
+                tap(&ui, &window, x, y);
+                if pressed.borrow().len() == before {
+                    tap(&ui, &window, 206.0, 400.0);
+                }
+                x += 6.0;
             }
-            x += 6.0;
+            y += 8.0;
         }
-        let mut seen: Vec<&str> = pressed.borrow().clone();
-        seen.dedup();
+        let mut seen: Vec<&str> = Vec::new();
+        for name in pressed.borrow().iter() {
+            if !seen.contains(name) {
+                seen.push(*name);
+            }
+        }
         seen
     };
     assert_eq!(buttons(&["Selfie"]), ["mute", "camera", "file", "hang up"]);
     pressed.borrow_mut().clear();
     let mut camera_x = 4.0;
-    while pressed.borrow().last() != Some(&"camera") {
-        tap(&ui, &window, camera_x, 880.0);
+    let mut camera_y = 780.0;
+    'camera: while pressed.borrow().last() != Some(&"camera") {
+        tap(&ui, &window, camera_x, camera_y);
         camera_x += 4.0;
-        assert!(camera_x < 412.0, "Camera found");
+        if camera_x >= 412.0 {
+            camera_x = 4.0;
+            camera_y += 6.0;
+        }
+        assert!(camera_y < 915.0, "Camera found");
+        if pressed.borrow().last() == Some(&"camera") {
+            break 'camera;
+        }
     }
     let chosen = |on: bool| {
         cameras(&["Selfie", "Back"]);
@@ -215,12 +231,16 @@ fn the_phone_window_takes_one_thing_at_a_time() {
         pressed.borrow_mut().clear();
         let mut y = 860.0;
         while y > 600.0 {
-            tap(&ui, &window, camera_x, 880.0);
+            tap(&ui, &window, camera_x, camera_y);
             tap(&ui, &window, camera_x, y);
             y -= 4.0;
         }
-        let mut seen: Vec<&str> = pressed.borrow().clone();
-        seen.dedup();
+        let mut seen: Vec<&str> = Vec::new();
+        for name in pressed.borrow().iter() {
+            if !seen.contains(name) {
+                seen.push(*name);
+            }
+        }
         seen
     };
     assert_eq!(chosen(true), ["camera", "back"], "Off, then Back: Selfie's on already");

@@ -2081,11 +2081,13 @@ mod tests {
         let row = ["Microphone", "Camera", "Invite…", "File", "End call"].map(button);
         assert!(phone.root_element().query_descendants().match_predicate(|e| e.accessible_label().as_deref() == Some("Switch")).find_first().is_none(), "no Switch");
         for b in &row {
-            assert_eq!(b.absolute_position().y, file.absolute_position().y, "one row");
             assert_eq!(b.size().height, file.size().height, "one style");
+            assert!(b.size().height >= 44.0, "easy to tap: {:?}", b.accessible_label());
             assert!(b.absolute_position().x >= 0.0 && b.absolute_position().x + b.size().width <= 412.0, "on the screen: {:?} {:?}", b.accessible_label(), row.iter().map(|b| (b.absolute_position().x, b.size().width)).collect::<Vec<_>>());
+            assert!(b.absolute_position().y >= 0.0 && b.absolute_position().y + b.size().height <= 915.0, "on the screen: {:?}", b.accessible_label());
         }
-        assert!(row[0].absolute_position().x < file.absolute_position().x && file.absolute_position().x < row[4].absolute_position().x, "in the middle");
+        assert!(row[0].absolute_position().y <= file.absolute_position().y, "Microphone above or beside File");
+        assert!(file.absolute_position().y <= row[4].absolute_position().y + 1.0, "End call on the lower row");
         let stage = ElementHandle::find_by_element_type_name(&phone, "CallStage").next().expect("the call");
         assert!(stage.absolute_position().y + stage.size().height >= 915.0 - 1.0, "the call to the bottom");
         click(phone.window(), middle(&file));

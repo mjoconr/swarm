@@ -261,13 +261,19 @@ export component HelpLabel inherits Rectangle {
 }
 
 // One line of Settings: its name (and help), then what changes it.
-export component SettingRow inherits HorizontalLayout {
+// On a phone the name sits above, full width, so a long label and the
+// buttons beside the field stay on screen.
+export component SettingRow inherits VerticalLayout {
     in property <string> label;
     in property <string> help;
-    spacing: 8px;
-    // Up to 180px, less in a narrow window, leaving room for what's set.
-    HelpLabel { label: root.label; help: root.help; width: Look.phone ? 118px : clamp(root.width * 0.3, 100px, 180px); }
-    @children
+    spacing: Look.phone ? 4px : 0px;
+    if Look.phone: HelpLabel { label: root.label; help: root.help; }
+    HorizontalLayout {
+        spacing: 8px;
+        // Up to 180px, less in a narrow window, leaving room for what's set.
+        if !Look.phone: HelpLabel { label: root.label; help: root.help; width: clamp(root.width * 0.3, 100px, 180px); }
+        @children
+    }
 }
 
 // A page that scrolls when it's taller than the window (a large text
@@ -290,7 +296,7 @@ export component Page inherits ScrollView {
                 width: min(root.column, root.visible-width - 14px);
                 spacing: 8px;
                 @children
-                end := Rectangle { height: 0px; }
+                end := Rectangle { height: Look.phone ? 20px : 0px; }
             }
         }
     }
@@ -464,16 +470,20 @@ export component ChatHeader inherits HorizontalLayout {
 
 // A line of a details view that's a choice: its label in FieldLine's
 // column, then the choice (`current` of `model`).
-export component ChoiceLine inherits HorizontalLayout {
+export component ChoiceLine inherits VerticalLayout {
     in property <string> label;
     in property <[string]> model;
     in property <int> current;
     in property <length> label-width: 100px;
     callback chosen(int);
     changed current => { combo.current-index = root.current; }
-    spacing: 12px;
-    Text { text: root.label; color: Dim.text; width: root.label-width; vertical-alignment: center; }
-    combo := ComboBox { model: root.model; current-index: root.current; horizontal-stretch: 1; max-width: 340px; selected => { root.chosen(self.current-index); } }
+    spacing: Look.phone ? 4px : 0px;
+    if Look.phone: Text { text: root.label; color: Dim.text; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 12px;
+        if !Look.phone: Text { text: root.label; color: Dim.text; width: root.label-width; vertical-alignment: center; }
+        combo := ComboBox { model: root.model; current-index: root.current; horizontal-stretch: 1; max-width: Look.phone ? 100000px : 340px; selected => { root.chosen(self.current-index); } }
+    }
 }
 
 // How calls are answered, as a ChoiceLine lists them (the controller's
@@ -502,13 +512,17 @@ export component LevelBar inherits Rectangle {
 }
 
 // A labelled line of a details view, as the terminal UI's `label  value`.
-export component FieldLine inherits HorizontalLayout {
+export component FieldLine inherits VerticalLayout {
     in property <string> label;
     in property <string> value;
     in property <length> label-width: 100px;
-    spacing: 12px;
-    Text { text: label; color: Dim.text; width: root.label-width; }
-    TextInput { text: value; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; }
+    spacing: Look.phone ? 2px : 0px;
+    if Look.phone && root.label != "": Text { text: root.label; color: Dim.text; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 12px;
+        if !Look.phone: Text { text: root.label; color: Dim.text; width: root.label-width; }
+        TextInput { text: root.value; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; }
+    }
 }
 
 // What a field asks of a phone's keyboard. Each says all three: a
@@ -725,7 +739,7 @@ export component CallButton inherits Rectangle {
     // Its key (`m`, `Esc`), shown to the mouse over it when it can be used.
     in property <string> shortcut;
     callback clicked();
-    height: 30px;
+    height: Look.phone ? 44px : 30px;
     width: label.preferred-width + 2 * sides;
     border-radius: 4px;
     border-width: tone == 0 ? 1px : 0px;
@@ -1280,13 +1294,17 @@ export component Dialog inherits Rectangle {
     // Its frame flashing, half a second on and half off, for attention.
     in property <bool> flash: false;
     property <bool> lit: !flash || mod(animation-tick() / 1ms, 1000) < 500;
+    // A phone, or a short window: keep the card at the top so the
+    // keyboard doesn't cover Cancel.
+    property <bool> compact: Look.phone || root.height < 480px;
     background: #00000040;
     TouchArea { }
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 3;
-        width: min(parent.width - 40px, 480px);
-        height: card.preferred-height;
+        y: root.compact ? 8px : (parent.height - self.height) / 3;
+        width: min(parent.width - (root.compact ? 16px : 40px), 480px);
+        height: min(card.preferred-height, parent.height - 16px);
+        clip: true;
         card := Panel {
             fill: Palette.background; raised: true; centred: true;
             title: root.title; title-colour: root.colour;
@@ -1326,15 +1344,34 @@ export component Picker inherits Dialog {
                 edited(t) => { App.pick(root.kind, t); }
                 accepted => { if (App.picks.length > 0) { App.pick(0, ""); root.chose(App.picks[0]); } }
             }
-            for name[i] in App.picks: Rectangle {
-                height: Look.phone ? 44px : 30px;
-                border-radius: 3px;
-                background: touch.has-hover || (i == 0 && root.typed != "") ? Palette.selection-background : transparent;
-                Text {
-                    x: 10px; height: parent.height; vertical-alignment: center; text: name;
-                    color: touch.has-hover || (i == 0 && root.typed != "") ? Palette.selection-foreground : Palette.foreground;
+            if !Look.phone: VerticalLayout {
+                spacing: 6px;
+                for name[i] in App.picks: Rectangle {
+                    height: 30px;
+                    border-radius: 3px;
+                    background: touch.has-hover || (i == 0 && root.typed != "") ? Palette.selection-background : transparent;
+                    Text {
+                        x: 10px; height: parent.height; vertical-alignment: center; text: name;
+                        color: touch.has-hover || (i == 0 && root.typed != "") ? Palette.selection-foreground : Palette.foreground;
+                    }
+                    touch := TouchArea { mouse-cursor: pointer; clicked => { App.pick(0, ""); root.chose(name); } }
                 }
-                touch := TouchArea { mouse-cursor: pointer; clicked => { App.pick(0, ""); root.chose(name); } }
+            }
+            if Look.phone: ScrollView {
+                height: 96px;
+                VerticalLayout {
+                    spacing: 4px;
+                    for name[i] in App.picks: Rectangle {
+                        height: 44px;
+                        border-radius: 3px;
+                        background: i == 0 && root.typed != "" ? Palette.selection-background : transparent;
+                        Text {
+                            x: 10px; height: parent.height; vertical-alignment: center; text: name;
+                            color: i == 0 && root.typed != "" ? Palette.selection-foreground : Palette.foreground;
+                        }
+                        TouchArea { clicked => { App.pick(0, ""); root.chose(name); } }
+                    }
+                }
             }
             if App.picks.length == 0: Text {
                 text: root.typed == "" ? (root.kind == 1 ? "Nobody else can be added now." : "All your contacts are in it.") : "Nobody of that name.";
@@ -2150,7 +2187,7 @@ export component YouEditor inherits VerticalLayout {
             width: 96px; height: 96px; border-radius: 48px; clip: true; background: #202020;
             Image { source: App.preview-frame; image-fit: cover; width: parent.width; height: parent.height; }
         }
-            VerticalLayout {
+        VerticalLayout {
             alignment: center; horizontal-stretch: 1;
             HorizontalLayout {
                 spacing: 8px; alignment: start;
@@ -2164,7 +2201,7 @@ export component YouEditor inherits VerticalLayout {
     }
     SettingRow {
         label: "Manually set IP address"; help: "Where you can be reached that this device can't see for itself: your router's public address with a port forwarded to one of your devices, say, or a host name for it. Several are separated by commas; add :port if it isn't 1977. It's first in your code wherever you show it, on all your devices, so anyone who scans your code sees it.";
-        LineEdit { text <=> new-manual; input-method-hints: Typing.exact; placeholder-text: App.me.manual != "" ? App.me.manual : "none"; horizontal-stretch: 1; accepted => { if (new-manual != "") { App.set-manual-address(new-manual); new-manual = ""; root.done(); } } }
+        LineEdit { text <=> new-manual; input-method-hints: Typing.exact; placeholder-text: App.me.manual != "" ? App.me.manual : "none"; horizontal-stretch: 1; min-width: 80px; accepted => { if (new-manual != "") { App.set-manual-address(new-manual); new-manual = ""; root.done(); } } }
         if Look.ios: Button { text: "Paste"; clicked => { let t = App.clipboard-text(); if (t != "") { new-manual = t; } } }
         Button { text: "Set"; enabled: new-manual != ""; clicked => { App.set-manual-address(new-manual); new-manual = ""; root.done(); } }
         if App.me.manual != "": Button { text: "Clear"; clicked => { App.set-manual-address(""); root.done(); } }
@@ -2180,7 +2217,7 @@ export component YouEditor inherits VerticalLayout {
 // keeps it in its place and tries it at once. An IP, or a host name looked
 // up at each try (a dynamic-DNS name, say), with :port if it isn't 1977;
 // several separated by commas. `clearable`: emptied, Set clears it.
-export component AddressSetter inherits HorizontalLayout {
+export component AddressSetter inherits VerticalLayout {
     in property <string> current;
     in property <string> help;
     in property <bool> clearable;
@@ -2188,38 +2225,61 @@ export component AddressSetter inherits HorizontalLayout {
     callback set(string);
     changed current => { root.typed = root.current; }
     spacing: 6px;
-    LineEdit {
-        text <=> root.typed; input-method-hints: Typing.exact; placeholder-text: "IP address or host name"; horizontal-stretch: 1;
+    HorizontalLayout {
+        spacing: 6px;
+        if !Look.phone: LineEdit {
+            text <=> root.typed; input-method-hints: Typing.exact; placeholder-text: "IP address or host name"; horizontal-stretch: 1;
+            accepted => { if (root.typed != root.current && (root.typed != "" || root.clearable)) { root.set(root.typed); } }
+        }
+        if !Look.phone && Look.ios: Button { text: "Paste"; clicked => { let t = App.clipboard-text(); if (t != "") { root.typed = t; } } }
+        if !Look.phone: Button { text: "Set address"; enabled: root.typed != root.current && (root.typed != "" || root.clearable); clicked => { root.set(root.typed); } }
+        if !Look.phone: HelpLabel { label: ""; help: root.help; }
+    }
+    if Look.phone: LineEdit {
+        text <=> root.typed; input-method-hints: Typing.exact; placeholder-text: "IP address or host name";
         accepted => { if (root.typed != root.current && (root.typed != "" || root.clearable)) { root.set(root.typed); } }
     }
-    if Look.ios: Button { text: "Paste"; clicked => { let t = App.clipboard-text(); if (t != "") { root.typed = t; } } }
-    Button { text: "Set address"; enabled: root.typed != root.current && (root.typed != "" || root.clearable); clicked => { root.set(root.typed); } }
-    HelpLabel { label: ""; help: root.help; }
+    if Look.phone: HorizontalLayout {
+        spacing: 6px;
+        if Look.ios: Button { text: "Paste"; clicked => { let t = App.clipboard-text(); if (t != "") { root.typed = t; } } }
+        Button { text: "Set address"; enabled: root.typed != root.current && (root.typed != "" || root.clearable); clicked => { root.set(root.typed); } }
+        HelpLabel { label: ""; help: root.help; }
+        Rectangle { horizontal-stretch: 1; }
+    }
 }
 
 // A line of a contact's details: its label, then what's there.
-export component DetailRow inherits HorizontalLayout {
+// On a phone the label sits above, so a long value or tick isn't cut off.
+export component DetailRow inherits VerticalLayout {
     in property <string> label;
     in property <string> help;
     in property <length> label-width: 150px;
-    spacing: 12px;
-    HelpLabel { label: root.label; help: root.help; width: root.label-width; }
-    @children
+    spacing: Look.phone ? 4px : 0px;
+    if Look.phone && root.label != "": HelpLabel { label: root.label; help: root.help; }
+    HorizontalLayout {
+        spacing: 12px;
+        if !Look.phone: HelpLabel { label: root.label; help: root.help; width: root.label-width; }
+        @children
+    }
 }
 
 // A contact's address, as typed: shown, with Edit to change it (an
 // AddressSetter's field, Set address keeping it).
-export component AddressEditor inherits HorizontalLayout {
+export component AddressEditor inherits VerticalLayout {
     in property <string> current;
     in property <string> help;
     in property <bool> clearable;
     property <bool> editing;
     callback set(string);
     spacing: 6px;
-    if !root.editing: TextInput { text: root.current != "" ? root.current : "none"; read-only: true; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center; }
-    if !root.editing: Button { text: "Edit"; clicked => { root.editing = true; } }
-    if root.editing: AddressSetter { current: root.current; help: root.help; clearable: root.clearable; horizontal-stretch: 1; set(text) => { root.editing = false; root.set(text); } }
-    if root.editing: Button { text: "Cancel"; clicked => { root.editing = false; } }
+    HorizontalLayout {
+        spacing: 6px;
+        if !root.editing: TextInput { text: root.current != "" ? root.current : "none"; read-only: true; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center; }
+        if !root.editing: Button { text: "Edit"; clicked => { root.editing = true; } }
+        if root.editing && !Look.phone: AddressSetter { current: root.current; help: root.help; clearable: root.clearable; horizontal-stretch: 1; set(text) => { root.editing = false; root.set(text); } }
+        if root.editing: Button { text: "Cancel"; clicked => { root.editing = false; } }
+    }
+    if root.editing && Look.phone: AddressSetter { current: root.current; help: root.help; clearable: root.clearable; set(text) => { root.editing = false; root.set(text); } }
 }
 
 // A contact's details (App.pd), the same in the window and on a phone:
@@ -2258,8 +2318,8 @@ export component ContactDetails inherits VerticalLayout {
     }
     ContactCode { theirs: true; bare: true; side: root.phone ? 240px : 200px; }
     Rectangle { height: 4px; }
-    DetailRow { label: "Key"; TextInput { text: App.pd.key; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; min-height: 22px; vertical-alignment: center; } }
-    DetailRow { label: "Status"; TextInput { text: App.pd.status; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
+    DetailRow { label: "Key"; TextInput { text: App.pd.key; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; min-height: 22px; vertical-alignment: top; } }
+    DetailRow { label: "Status"; TextInput { text: App.pd.status; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: top; } }
     ChoiceLine {
         label: "Max bandwidth"; label-width: root.label-width; model: App.pd-limit-choices; current: App.pd.limit-index;
         chosen(i) => { App.set-contact-limit(i); root.done(); }
@@ -2367,9 +2427,9 @@ export component DevicePanel inherits VerticalLayout {
         }
     }
     Rectangle { height: 4px; }
-    DetailRow { label: "Key"; label-width: root.label-width; TextInput { text: App.dd.key; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; min-height: 22px; vertical-alignment: center; } }
-    DetailRow { label: "Status"; label-width: root.label-width; TextInput { text: App.dd.status; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
-    DetailRow { label: "Added"; label-width: root.label-width; TextInput { text: App.dd.added; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
+    DetailRow { label: "Key"; label-width: root.label-width; TextInput { text: App.dd.key; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; min-height: 22px; vertical-alignment: top; } }
+    DetailRow { label: "Status"; label-width: root.label-width; TextInput { text: App.dd.status; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: top; } }
+    DetailRow { label: "Added"; label-width: root.label-width; TextInput { text: App.dd.added; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: top; } }
     if App.dd.this: ChoiceLine {
         label: "Max sending"; label-width: root.label-width; model: App.dd-limit-choices; current: App.dd.limit-index;
         chosen(i) => { App.device-bandwidth-limit(i); root.done(); }
@@ -2381,7 +2441,7 @@ export component DevicePanel inherits VerticalLayout {
     if App.dd.this: DetailRow {
         label: "Receive only"; label-width: root.label-width;
         help: "With its screen off, this device dials no one: your other devices and contacts connect to it, and it waits for them. With the screen on, or in a call, it dials as usual, so a contact behind a port forward is found directly. It saves a phone's battery when another of your devices can always reach it (over a VPN home, say). A computer, which has no screen to say so, never dials.";
-        CheckBox { text: "Don't dial anyone while the screen is off"; checked: App.dd.receive-only; toggled => { App.device-receive-only(self.checked); root.done(); } }
+        CheckBox { text: "Don't dial anyone while the screen is off"; checked: App.dd.receive-only; toggled => { App.device-receive-only(self.checked); root.done(); } horizontal-stretch: 1; }
         Rectangle { horizontal-stretch: 1; }
     }
     if !App.dd.this: ChoiceLine { label: "Its calls"; label-width: root.label-width; model: Answering.choices; current: App.dd.answer-index; chosen(i) => { App.set-answer(i); root.done(); } }
@@ -2397,7 +2457,7 @@ export component DevicePanel inherits VerticalLayout {
     if App.dd.linked: DetailRow {
         label: "Relays for others"; label-width: root.label-width;
         help: "Passes connections on between your other devices and contacts who can't reach each other directly. It can't read what it passes on.";
-        CheckBox { text: "Pass connections on for your other devices"; checked: App.dd.relay; toggled => { App.device-relay(self.checked); root.done(); } }
+        CheckBox { text: "Pass connections on for your other devices"; checked: App.dd.relay; toggled => { App.device-relay(self.checked); root.done(); } horizontal-stretch: 1; }
         Rectangle { horizontal-stretch: 1; }
     }
     if !App.dd.this: Rectangle { height: 4px; }
