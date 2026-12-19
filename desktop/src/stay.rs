@@ -447,7 +447,8 @@ mod windows {
     pub fn listen() {}
 
     pub fn hook_session_end(window: &slint::Window) {
-        let Ok(handle) = window.window_handle().window_handle() else { return };
+        let handle = window.window_handle();
+        let Ok(handle) = handle.window_handle() else { return };
         let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
         let hwnd = h.hwnd.get() as HWND;
         unsafe {
@@ -473,7 +474,8 @@ mod windows {
     }
 
     pub fn flash(window: &slint::Window) {
-        let Ok(handle) = window.window_handle().window_handle() else { return };
+        let handle = window.window_handle();
+        let Ok(handle) = handle.window_handle() else { return };
         let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
         let hwnd = h.hwnd.get() as HWND;
         let info = FLASHWINFO {
