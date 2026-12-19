@@ -31,7 +31,7 @@ static const UInt32 kMaxFrames = 4096;
 @property(nonatomic) uint32_t rate;
 @property(nonatomic) BOOL speaker;
 @property(nonatomic) BOOL playback;
-@property(nonatomic) BOOL capture;
+@property(nonatomic) BOOL capturing;
 - (void)deliverInput:(AudioUnitRenderActionFlags *)flags stamp:(const AudioTimeStamp *)stamp frames:(UInt32)frames;
 - (void)deliverOutput:(float *)out frames:(UInt32)frames;
 @property(nonatomic) SwarmIosCapture onCapture;
@@ -140,7 +140,7 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     // AllowBluetooth is the HFP option. The newer HFP name is not in every
     // SDK this build uses; the old one is the same bit.
     AVAudioSessionCategoryOptions options = AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP;
-    if (!self.capture) {
+    if (!self.capturing) {
         // View-only: play their sound with no microphone, so iPhone is
         // not asked for it.
         if (![session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:error]) {
@@ -186,7 +186,7 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
 - (BOOL)openUnit:(NSError **)error {
     AudioComponentDescription description = {0};
     description.componentType = kAudioUnitType_Output;
-    description.componentSubType = self.capture ? kAudioUnitSubType_VoiceProcessingIO : kAudioUnitSubType_RemoteIO;
+    description.componentSubType = self.capturing ? kAudioUnitSubType_VoiceProcessingIO : kAudioUnitSubType_RemoteIO;
     description.componentManufacturer = kAudioUnitManufacturer_Apple;
     AudioComponent component = AudioComponentFindNext(NULL, &description);
     if (!component) {
@@ -196,7 +196,7 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     if (!component || AudioComponentInstanceNew(component, &_unit) != noErr || !_unit) {
         return [self failOpen:error];
     }
-    UInt32 enable = self.capture ? 1 : 0;
+    UInt32 enable = self.capturing ? 1 : 0;
     AudioUnitSetProperty(_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enable, sizeof(enable));
     UInt32 output = _playback ? 1 : 0;
     AudioUnitSetProperty(_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &output, sizeof(output));
@@ -206,7 +206,7 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     AudioUnitSetProperty(_unit, kAUVoiceIOProperty_VoiceProcessingEnableAGC, kAudioUnitScope_Global, 0, &agc, sizeof(agc));
     AudioStreamBasicDescription format = monoFloat(self.rate);
     OSStatus inputFormat = noErr;
-    if (self.capture) {
+    if (self.capturing) {
         inputFormat = AudioUnitSetProperty(_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &format, sizeof(format));
     }
     OSStatus outputFormat = noErr;
@@ -218,7 +218,7 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     }
     UInt32 maxFrames = kMaxFrames;
     AudioUnitSetProperty(_unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
-    if (self.capture) {
+    if (self.capturing) {
         AURenderCallbackStruct input = {.inputProc = renderInput, .inputProcRefCon = (__bridge void *)self};
         AudioUnitSetProperty(_unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1, &input, sizeof(input));
     }
@@ -350,17 +350,17 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
 
 - (BOOL)enableCapture {
     [_lock lock];
-    if (self.capture) {
+    if (self.capturing) {
         [_lock unlock];
         return YES;
     }
-    self.capture = YES;
+    self.capturing = YES;
     [self stopUnit];
     NSError *error = nil;
     BOOL ok = [self configureSession:&error] && [self openUnit:&error];
     if (!ok) {
         NSLog(@"swarm: the microphone didn't start (%@)", error.localizedDescription);
-        self.capture = NO;
+        self.capturing = NO;
         [self configureSession:nil];
         [self openUnit:nil];
     }
@@ -438,7 +438,7 @@ void *swarm_ios_audio_start(uint32_t rate, int speaker, int playback, int captur
         SwarmAudio *audio = [[SwarmAudio alloc] init];
         audio.speaker = speaker != 0;
         audio.playback = playback != 0;
-        audio.capture = capture != 0;
+        audio.capturing = capture != 0;
         audio.onCapture = onCapture;
         audio.onRender = render;
         audio.context = context;
