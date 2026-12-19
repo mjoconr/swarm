@@ -112,7 +112,17 @@ export component PhoneWindow inherits Window {
 
     property <bool> keyboard-up: self.virtual-keyboard-size.height > 0;
     property <length> top-inset: self.safe-area-insets.top;
-    property <length> bottom-inset: keyboard-up ? max(self.safe-area-insets.bottom, root.height - self.virtual-keyboard-position.y) : self.safe-area-insets.bottom;
+    property <length> left-inset: self.safe-area-insets.left;
+    property <length> right-inset: self.safe-area-insets.right;
+    // How much of the window the keyboard covers, from its top if that
+    // is known, otherwise from its height.
+    property <length> keyboard-cover: !keyboard-up ? 0px
+        : self.virtual-keyboard-position.y > 0px ? max(0px, root.height - self.virtual-keyboard-position.y)
+        : self.virtual-keyboard-size.height;
+    property <length> bottom-inset: max(self.safe-area-insets.bottom, root.keyboard-cover);
+    // Portrait, or a short landscape window: stack call controls.
+    property <bool> narrow: root.width < 560px;
+    property <length> call-bar-height: narrow ? (App.call.screen-count > 1 ? 148px : 96px) : 44px;
 
     public function focus-keys() { keys.focus(); }
     // Another tab. Between Contacts, Chats and Transfers, what's chosen
@@ -191,11 +201,12 @@ export component PhoneWindow inherits Window {
         }
 
         VerticalLayout {
-            x: root.safe-area-insets.left; y: root.top-inset;
-            width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+            x: root.left-inset; y: root.top-inset;
+            width: root.width - root.left-inset - root.right-inset;
             height: root.height - root.top-inset - root.bottom-inset;
 
             if outside: Page {
+                width: parent.width; height: parent.height;
                 if view == Pane.first-run: FirstRunCard { new-name <=> new-name; pass <=> pass; pass-again <=> pass-again; restore-words <=> restore-words; suggested: suggested; }
                 if view == Pane.locked: LockedCard { pass <=> pass; }
                 if view == Pane.unlock: UnlockCard { pass <=> pass; pass-again <=> pass-again; pass-new-again <=> pass-new-again; restore-words <=> restore-words; }
@@ -232,17 +243,35 @@ export component PhoneWindow inherits Window {
                         if open && view == Pane.peer && App.peer.says != "": Text { text: "“" + App.peer.says + "”"; font-size: 12px; font-italic: true; color: Dim.text; overflow: elide; }
                         if open && view == Pane.channel: Text { text: App.channel.detail; font-size: 12px; color: Dim.text; overflow: elide; }
                     }
-                    if open && view == Pane.peer && App.call.text == "": BarButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); } }
-                    if open && view == Pane.peer && App.call.text == "": BarButton { text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
-                    if open && view == Pane.peer && App.call.text == "": BarButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
-                    if open && view == Pane.peer && App.call.text == "": BarButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
-                    if open && view == Pane.peer && App.call.text == "": BarButton { text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
                     if open && view == Pane.channel: BarButton { text: "Call"; clicked => { App.place-call(false); } }
                     if open && view == Pane.channel && App.call.text == "": BarButton { text: "Video"; clicked => { App.place-call(true); } }
                     if open && view == Pane.channel: BarButton { text: "Add"; clicked => { picking = 2; } }
                     if open && view == Pane.peer && App.call.add-to-call != "": BarButton { text: "Add to call"; why: App.call.call-why; clicked => { App.place-call(false); } }
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; background: Dim.rule; }
+            }
+
+            if root.narrow && !outside && open && view == Pane.peer && peer-form == 0 && App.call.text == "": Rectangle {
+                height: 96px;
+                VerticalLayout {
+                    padding-left: 8px; padding-right: 8px; spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        BarButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); } }
+                        BarButton { text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
+                        BarButton { text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        BarButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
+                        BarButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
+                    }
+                }
             }
 
             if !outside: Rectangle {
@@ -290,6 +319,7 @@ export component PhoneWindow inherits Window {
 
             if !outside: Rectangle {
                 vertical-stretch: 1;
+                clip: true;
 
                 if !open && peer-form == 0 && (chats || view == Pane.peers || view == Pane.channels || view == Pane.transfers): VerticalLayout {
                     ListView {
@@ -415,6 +445,8 @@ export component PhoneWindow inherits Window {
                 }
 
                 if open && view == Pane.request: Page {
+                    width: parent.width; height: parent.height;
+                    column: 100000px; centred: false;
                     Text { text: App.req.label + " has added you as a contact."; wrap: word-wrap; }
                     FieldLine { label: "key"; value: App.req.key; label-width: 70px; }
                     FieldLine { label: "address"; value: App.req.address; label-width: 70px; }
@@ -429,6 +461,8 @@ export component PhoneWindow inherits Window {
                 }
 
                 if open && view == Pane.peers && peer-form == 0: Page {
+                    width: parent.width; height: parent.height;
+                    column: 100000px; centred: false;
                     if App.pd.shown: ContactDetails { phone: true; label-width: 150px; chat => { to-chat(); } add-people => { picking = 3; } done => { focus-keys(); } }
                     if App.dd.shown: DevicePanel { done => { focus-keys(); } }
                     if App.pd.me && App.device-code != "": DeviceCodeCard { side: 240px; done => { focus-keys(); } }
@@ -468,6 +502,8 @@ export component PhoneWindow inherits Window {
                 }
 
                 if peer-form != 0: Page {
+                    width: parent.width; height: parent.height;
+                    column: 100000px; centred: false;
                     if peer-form == 1: CodeScanner { }
                                 Labelled { label: peer-form == 2 ? "Their new code (paste a swarm: code they've sent)" : "Their code (paste a swarm: code)"; exact: true; paste: true; text <=> f-code; }
                                 if code-read.note != "": Text { text: code-read.note; wrap: word-wrap; font-size: 12px; color: code-read.ok ? Dim.text : Roles.status(NoteKind.warning); }
@@ -498,6 +534,8 @@ export component PhoneWindow inherits Window {
                 }
 
                 if open && view == Pane.channels: Page {
+                    width: parent.width; height: parent.height;
+                    column: 100000px; centred: false;
                     if App.cd.shown: FieldLine { label: "in it"; value: App.cd.members; label-width: 70px; }
                     if App.cd.shown: Labelled { label: App.cd.named ? "New name (blank: its members' names)" : "A name for it"; text <=> group-name; }
                     if App.cd.shown: HorizontalLayout {
@@ -542,9 +580,14 @@ export component PhoneWindow inherits Window {
                 }
             }
 
-            if !outside && App.top.status != "": Text {
-                text: App.top.status; color: Roles.status(App.top.status-kind); font-size: 13px;
-                horizontal-alignment: center; wrap: word-wrap;
+            if !outside && App.top.status != "": Rectangle {
+                height: status-line.preferred-height + 10px;
+                background: Palette.background;
+                status-line := Text {
+                    x: 8px; width: parent.width - 16px; height: parent.height;
+                    text: App.top.status; color: Roles.status(App.top.status-kind); font-size: 13px;
+                    horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+                }
             }
         }
     }
@@ -557,7 +600,7 @@ export component PhoneWindow inherits Window {
             property <length> long: min(parent.width, parent.height) * 5 / 9;
             width: self.wide ? self.long : self.long * 9 / 16;
             height: self.wide ? self.long * 9 / 16 : self.long;
-            x: parent.width - self.width - 12px; y: root.top-inset + 12px;
+            x: parent.width - self.width - 12px - root.right-inset; y: root.top-inset + 12px;
             background: #202020;
             if App.call.local-on: Image { source: App.local-frame; image-fit: cover; width: parent.width; height: parent.height; }
             if !App.call.local-on: NoPicture { note: App.me.pictured ? "" : "camera off"; avatar: App.my-avatar; pictured: App.me.pictured; width: parent.width; height: parent.height; }
@@ -578,7 +621,7 @@ export component PhoneWindow inherits Window {
             }
         }
         if !App.call.video-shown && App.call-members.length > 0: Rectangle {
-            x: 12px; y: parent.height - root.bottom-inset - 80px - self.height; width: members-column.preferred-width + 16px; height: members-column.preferred-height + 12px;
+            x: 12px + root.left-inset; y: parent.height - root.bottom-inset - root.call-bar-height - 16px - self.height; width: min(parent.width - 24px - root.left-inset - root.right-inset, members-column.preferred-width + 16px); height: members-column.preferred-height + 12px;
             background: #00000090; border-radius: 4px;
             members-column := VerticalLayout {
                 padding: 6px; padding-left: 8px; padding-right: 8px; spacing: 4px;
@@ -590,32 +633,95 @@ export component PhoneWindow inherits Window {
             }
         }
         TouchArea { clicked => { controls-shown = !controls-shown; last-touch = animation-tick(); } }
-        CallButton { x: 12px; y: root.top-inset + 12px; on-dark: true; sides: 12px; text: "‹"; clicked => { call-hidden = true; } }
+        CallButton { x: 12px + root.left-inset; y: root.top-inset + 12px; on-dark: true; sides: 12px; text: "‹"; clicked => { call-hidden = true; } }
         Timer {
             interval: 500ms; running: controls-shown && App.call.video-shown && !camera-menu;
             triggered => { if (animation-tick() - last-touch > 4s) { controls-shown = false; } }
         }
-        if controls-shown || !App.call.video-shown: HorizontalLayout {
-            y: parent.height - root.bottom-inset - self.preferred-height - 20px; height: self.preferred-height;
-            spacing: 4px; alignment: center;
-            if call-on: CallButton { on-dark: true; sides: 6px; text: App.call.quiet ? "Add sound" : "Microphone"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); last-touch = animation-tick(); } }
-            if call-on && Look.ios: CallButton { on-dark: true; sides: 6px; text: "Speaker"; tone: App.call.speaker ? 3 : 0; clicked => { App.toggle-speaker(); last-touch = animation-tick(); } }
-            if App.call.screen-count > 1: CallButton { on-dark: true; sides: 6px; text: "Screen 1"; tone: App.call.screen-at == 1 ? 3 : 0; clicked => { App.show-screen(1); last-touch = animation-tick(); } }
-            if App.call.screen-count > 1: CallButton { on-dark: true; sides: 6px; text: "Screen 2"; tone: App.call.screen-at == 2 ? 3 : 0; clicked => { App.show-screen(2); last-touch = animation-tick(); } }
-            if App.call.screen-count > 1: CallButton { on-dark: true; sides: 6px; text: "All"; tone: App.call.screen-at == 0 ? 3 : 0; clicked => { App.show-screen(0); last-touch = animation-tick(); } }
-            if call-on: CallButton {
-                on-dark: true; sides: 6px; text: "Camera"; tone: App.call.local-on ? 3 : 0;
-                clicked => {
-                    if (App.call-cameras.length > 1) {
-                        camera-menu-x = self.absolute-position.x; camera-menu-y = self.absolute-position.y; camera-menu-w = self.width;
-                        camera-menu = !camera-menu;
-                    } else { App.toggle-camera(); }
-                    last-touch = animation-tick();
+        if controls-shown || !App.call.video-shown: call-bar := Rectangle {
+            x: root.left-inset + 8px;
+            width: parent.width - root.left-inset - root.right-inset - 16px;
+            y: parent.height - root.bottom-inset - self.height - 12px;
+            height: root.call-bar-height;
+            if !root.narrow: HorizontalLayout {
+                spacing: 6px; alignment: center;
+                if call-on: CallButton { on-dark: true; sides: 10px; text: App.call.quiet ? "Add sound" : "Microphone"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); last-touch = animation-tick(); } }
+                if call-on && Look.ios: CallButton { on-dark: true; sides: 10px; text: "Speaker"; tone: App.call.speaker ? 3 : 0; clicked => { App.toggle-speaker(); last-touch = animation-tick(); } }
+                if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "Screen 1"; tone: App.call.screen-at == 1 ? 3 : 0; clicked => { App.show-screen(1); last-touch = animation-tick(); } }
+                if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "Screen 2"; tone: App.call.screen-at == 2 ? 3 : 0; clicked => { App.show-screen(2); last-touch = animation-tick(); } }
+                if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "All"; tone: App.call.screen-at == 0 ? 3 : 0; clicked => { App.show-screen(0); last-touch = animation-tick(); } }
+                if call-on: CallButton {
+                    on-dark: true; sides: 10px; text: "Camera"; tone: App.call.local-on ? 3 : 0;
+                    clicked => {
+                        if (App.call-cameras.length > 1) {
+                            camera-menu-x = self.absolute-position.x; camera-menu-y = self.absolute-position.y; camera-menu-w = self.width;
+                            camera-menu = !camera-menu;
+                        } else { App.toggle-camera(); }
+                        last-touch = animation-tick();
+                    }
+                }
+                if call-on && App.addable.length > 0: CallButton { on-dark: true; sides: 10px; text: "Invite…"; clicked => { picking = 1; last-touch = animation-tick(); } }
+                if call-on: CallButton { on-dark: true; sides: 10px; text: "File"; clicked => { App.send-file(); last-touch = animation-tick(); } }
+                CallButton { on-dark: true; sides: 10px; text: App.call.screen ? "End" : "End call"; tone: 2; clicked => { App.hang-up(); } }
+            }
+            if root.narrow: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    if call-on: Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: App.call.quiet ? "Add sound" : "Microphone"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); last-touch = animation-tick(); } }
+                    }
+                    if call-on && Look.ios: Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "Speaker"; tone: App.call.speaker ? 3 : 0; clicked => { App.toggle-speaker(); last-touch = animation-tick(); } }
+                    }
+                    if call-on: Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton {
+                            width: parent.width; height: parent.height;
+                            on-dark: true; sides: 8px; text: "Camera"; tone: App.call.local-on ? 3 : 0;
+                            clicked => {
+                                if (App.call-cameras.length > 1) {
+                                    camera-menu-x = self.absolute-position.x; camera-menu-y = self.absolute-position.y; camera-menu-w = self.width;
+                                    camera-menu = !camera-menu;
+                                } else { App.toggle-camera(); }
+                                last-touch = animation-tick();
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    if call-on && App.addable.length > 0: Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "Invite…"; clicked => { picking = 1; last-touch = animation-tick(); } }
+                    }
+                    if call-on: Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "File"; clicked => { App.send-file(); last-touch = animation-tick(); } }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: App.call.screen ? "End" : "End call"; tone: 2; clicked => { App.hang-up(); } }
+                    }
+                }
+                if App.call.screen-count > 1: HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "Screen 1"; tone: App.call.screen-at == 1 ? 3 : 0; clicked => { App.show-screen(1); last-touch = animation-tick(); } }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "Screen 2"; tone: App.call.screen-at == 2 ? 3 : 0; clicked => { App.show-screen(2); last-touch = animation-tick(); } }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1; height: 44px;
+                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "All"; tone: App.call.screen-at == 0 ? 3 : 0; clicked => { App.show-screen(0); last-touch = animation-tick(); } }
+                    }
                 }
             }
-            if call-on && App.addable.length > 0: CallButton { on-dark: true; sides: 6px; text: "Invite…"; clicked => { picking = 1; last-touch = animation-tick(); } }
-            if call-on: CallButton { on-dark: true; sides: 6px; text: "File"; clicked => { App.send-file(); last-touch = animation-tick(); } }
-            CallButton { on-dark: true; sides: 6px; text: App.call.screen ? "End" : "End call"; tone: 2; clicked => { App.hang-up(); } }
         }
         if camera-menu && call-on: TouchArea { clicked => { camera-menu = false; last-touch = animation-tick(); } }
         if camera-menu && call-on: Rectangle {
@@ -644,10 +750,10 @@ export component PhoneWindow inherits Window {
     if App.qr-big != 0 && (App.qr-big != 3 || App.device-code != ""): QrBig { x: 0; y: 0; width: root.width; height: root.height; }
 
     if Tip.text != "": Rectangle {
-        property <length> w: root.width - 24px;
-        x: 12px;
+        property <length> w: root.width - 24px - root.left-inset - root.right-inset;
+        x: 12px + root.left-inset;
         y: Tip.below + 4px + self.height <= root.height - root.bottom-inset ? Tip.below + 4px : max(root.top-inset, Tip.above - self.height - 4px);
-        width: w; height: tip-column.preferred-height;
+        width: root.width - 24px - root.left-inset - root.right-inset; height: tip-column.preferred-height;
         background: #2b2d31; border-radius: 6px;
         drop-shadow-blur: 8px; drop-shadow-color: #00000060;
         tip-column := VerticalLayout {
@@ -658,12 +764,16 @@ export component PhoneWindow inherits Window {
     }
 
     asks := Asks {
-        y: root.top-inset; height: root.height - root.top-inset - root.bottom-inset;
+        x: root.left-inset; y: root.top-inset;
+        width: root.width - root.left-inset - root.right-inset;
+        height: root.height - root.top-inset - root.bottom-inset;
         ring-choice <=> ring-choice;
         done => { focus-keys(); }
     }
     if picking != 0: Picker {
-        y: root.top-inset; height: root.height - root.top-inset - root.bottom-inset;
+        x: root.left-inset; y: root.top-inset;
+        width: root.width - root.left-inset - root.right-inset;
+        height: root.height - root.top-inset - root.bottom-inset;
         title: picking == 1 ? "Invite to the call" : picking == 2 ? "Add to " + App.channel.name : "Start a group: who else?";
         kind: picking;
         chose(name) => {
