@@ -6,6 +6,13 @@
 //! keep arriving, and nothing is sent. This wrapper calls `try_send`,
 //! so a refused send is seen, and asks for the endpoint to be rebound
 //! onto a fresh socket.
+//!
+//! After a rebind the previous socket is retired so macOS delivers
+//! `*:1977` to the replacement. Quinn's connection drivers still hold
+//! the old `SendPoller` until they process the rebind event. A poller
+//! error would stop that driver for good: receives continue, transmits
+//! never resume. A retired poller therefore stays pending and wakes the
+//! driver, which takes the rebind on the next poll.
 
 use std::future::Future;
 use std::io::{self, IoSliceMut};
@@ -47,6 +54,8 @@ struct Flags {
     failures: u32,
     /// Consecutive per-destination send failures to a routed address.
     dest_failures: u32,
+    /// Last millisecond a per-destination or link-local send failure was logged.
+    last_dest_log_ms: u64,
 }
 
 /// Shared by the socket and the task that rebinds it.
@@ -81,6 +90,7 @@ impl Recovery {
                 next_ms: 0,
                 failures: 0,
                 dest_failures: 0,
+                last_dest_log_ms: 0,
             }),
             origin: Instant::now(),
             last_wall: Mutex::new(SystemTime::now()),
@@ -126,6 +136,18 @@ impl Recovery {
         flags.dest_failures >= DEST_FAILURES_BEFORE_REBIND
     }
 
+    /// Whether a per-destination or link-local failure should be written
+    /// to `SWARM_LOG` now. Those can repeat for every `fe80::` probe.
+    fn should_log_dest_failure(&self) -> bool {
+        let mut flags = self.flags();
+        let now = self.now_ms();
+        if flags.last_dest_log_ms != 0 && now.saturating_sub(flags.last_dest_log_ms) < 1_000 {
+            return false;
+        }
+        flags.last_dest_log_ms = now.max(1);
+        true
+    }
+
     /// The addresses changed, or the machine woke: rebind even if sends
     /// are still succeeding, since the socket may be bound to a path
     /// that has gone.
@@ -146,15 +168,8 @@ impl Recovery {
     /// Whether a rebind is due now. A request inside the wait stays
     /// pending until the wait is over, so a host with no network is
     /// not rebound in a tight loop.
-    ///
-    /// A stall always implies a pending rebind: if those ever drifted
-    /// apart, transmits would stay refused with nothing asking for a
-    /// new socket.
     pub fn due(&self) -> bool {
-        let mut flags = self.flags();
-        if flags.stalled {
-            flags.want = true;
-        }
+        let flags = self.flags();
         flags.want && self.now_ms() >= flags.next_ms
     }
 
@@ -280,7 +295,7 @@ impl SeenSocket {
         // Close the fd now so the kernel delivers `*:port` packets to
         // the replacement, even before Quinn drops `prev_socket`.
         let _ = self.io.lock().unwrap_or_else(|e| e.into_inner()).take();
-        tracing::debug!(local = %self.local, "retired the previous QUIC socket");
+        tracing::warn!(local = %self.local, "retired the previous QUIC socket");
     }
 
     fn retired(&self) -> bool {
@@ -344,9 +359,19 @@ async fn write_watch(weak: Weak<SeenSocket>) {
             return;
         }
         let ready = std::future::poll_fn(|cx| sock.poll_write_ready(cx)).await;
-        if ready.is_err() || sock.retired() {
+        if sock.retired() {
             sock.write_ready.notify_waiters();
             return;
+        }
+        if let Err(error) = ready {
+            // A readiness error must not kill the only writer watcher:
+            // after the next `WouldBlock`, every `SendPoller` waits on
+            // `write_ready`, and receives would keep working while
+            // transmits stopped.
+            tracing::warn!(%error, "QUIC socket write watcher hit an error; waiting again");
+            sock.write_ready.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
         }
         sock.write_ready.notify_waiters();
         // Stay parked while the socket remains writable. A later
@@ -374,7 +399,11 @@ async fn write_watch(weak: Weak<SeenSocket>) {
 /// unreachable or filtered peer would otherwise stop every other send.
 fn send_failure_recovers(dest: SocketAddr, error: &io::Error, recovery: &Recovery) -> bool {
     if ipv6_link_local(dest) {
-        tracing::debug!(%dest, error = %error, "QUIC send to a link-local address failed");
+        // Warn so `SWARM_LOG` records Little Snitch / CFIL refusals to
+        // `fe80::` peers. Debug never left the process.
+        if recovery.should_log_dest_failure() {
+            tracing::warn!(%dest, error = %error, "QUIC send to a link-local address failed");
+        }
         return false;
     }
     if per_destination_error(error) {
@@ -382,7 +411,9 @@ fn send_failure_recovers(dest: SocketAddr, error: &io::Error, recovery: &Recover
             tracing::warn!(%dest, error = %error, "repeated QUIC sends failed; rebinding the socket");
             return true;
         }
-        tracing::debug!(%dest, error = %error, "QUIC send to one destination failed");
+        if recovery.should_log_dest_failure() {
+            tracing::warn!(%dest, error = %error, "QUIC send to one destination failed");
+        }
         return false;
     }
     tracing::warn!(%dest, error = %error, "QUIC socket send failed; rebinding");
@@ -572,9 +603,7 @@ impl std::fmt::Debug for SendPoller {
 impl UdpPoller for SendPoller {
     fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         if self.socket.retired() {
-            self.waiting = None;
-            self.write_wait = None;
-            return Poll::Ready(Err(SeenSocket::retired_error()));
+            return self.pending_until_rebind(cx);
         }
         if !self.socket.recovery.stalled() {
             self.waiting = None;
@@ -606,10 +635,32 @@ impl UdpPoller for SendPoller {
 }
 
 impl SendPoller {
+    /// Quinn 0.11.11 treats a `UdpPoller` error as fatal: `drive_transmit`
+    /// returns it and the connection driver exits. Receives keep arriving
+    /// on the endpoint, and this connection never sends again. After a
+    /// rebind the driver still holds this poller until it processes
+    /// `ConnectionEvent::Rebind`, so a retired socket stays pending.
+    /// The first poll asks to be woken once so that next poll can take
+    /// the rebind; later polls wait on `write_ready` rather than spinning.
+    fn pending_until_rebind(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.waiting = None;
+        if self.write_wait.is_none() {
+            self.write_wait = Some(Box::pin(self.socket.write_ready.clone().notified_owned()));
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let _ = self
+            .write_wait
+            .as_mut()
+            .expect("just set")
+            .as_mut()
+            .poll(cx);
+        Poll::Pending
+    }
+
     fn poll_write_ready(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         if self.socket.retired() {
-            self.write_wait = None;
-            return Poll::Ready(Err(SeenSocket::retired_error()));
+            return self.pending_until_rebind(cx);
         }
         // Register before checking readiness so a wakeup between the
         // check and the wait cannot be lost.
@@ -623,8 +674,7 @@ impl SendPoller {
             .as_mut()
             .poll(cx);
         if self.socket.retired() {
-            self.write_wait = None;
-            return Poll::Ready(Err(SeenSocket::retired_error()));
+            return self.pending_until_rebind(cx);
         }
         if self.socket.writable_now() {
             self.write_wait = None;
@@ -723,21 +773,12 @@ mod tests {
     }
 
     #[test]
-    fn due_asks_for_a_rebind_if_sends_are_stalled() {
+    fn a_send_failure_stalls_and_asks_for_a_rebind() {
         let recovery = Recovery::new();
         recovery.note_send_failure();
-        recovery.rebind_ok();
-        {
-            let mut flags = recovery.flags();
-            flags.stalled = true;
-            flags.want = false;
-            flags.next_ms = 0;
-        }
-        assert!(
-            recovery.due(),
-            "a stall without a pending rebind must still reopen the socket"
-        );
-        assert!(recovery.snapshot().0, "due() restores the pending rebind");
+        let (want, stalled) = recovery.snapshot();
+        assert!(want && stalled, "a refused send stalls and asks for a rebind together");
+        assert!(recovery.due(), "the first failure is tried at once");
     }
 
     #[test]
@@ -1049,6 +1090,48 @@ mod tests {
         assert!(
             matches!(ready.0, Poll::Ready(Ok(()))) && matches!(ready.1, Poll::Ready(Ok(()))),
             "pollers ready with {ready:?}"
+        );
+    }
+
+    /// Quinn's connection driver treats a poller error as fatal. After
+    /// `retire`, a poller the connection has not yet replaced must stay
+    /// pending so the next poll can take the rebind event.
+    #[tokio::test]
+    async fn a_retired_poller_does_not_fail_the_connection_driver() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("127.0.0.1:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery).unwrap());
+        let mut poller = seen.clone().create_io_poller();
+        let flag = Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let ready = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if poller.as_mut().poll_writable(&mut cx).is_ready() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(ready.is_ok(), "socket became writable");
+        seen.retire();
+        match poller.as_mut().poll_writable(&mut cx) {
+            Poll::Ready(Err(e)) => {
+                panic!(
+                    "retired poll_writable returned {e}: Quinn would stop this connection's sends"
+                )
+            }
+            Poll::Ready(Ok(())) => {
+                panic!(
+                    "retired poll_writable reported writable: Quinn would spin in drive_transmit"
+                )
+            }
+            Poll::Pending => {}
+        }
+        assert!(
+            flag.0.load(Ordering::SeqCst),
+            "retired poller must wake the driver so it can process the rebind"
         );
     }
 }

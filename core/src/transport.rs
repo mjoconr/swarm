@@ -289,7 +289,9 @@ pub fn request_rebind(endpoint: &Endpoint) {
 pub fn rebind_endpoint(endpoint: &Endpoint) -> std::io::Result<()> {
     let like = endpoint.local_addr()?;
     let socket = dual_stack_socket(like, true)?;
-    let recovery = recovery_on(endpoint).unwrap_or_else(crate::udpsock::Recovery::new);
+    let recovery = recovery_on(endpoint).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotConnected, "QUIC socket recovery is missing")
+    })?;
     let seen = Arc::new(crate::udpsock::SeenSocket::new(socket, recovery.clone())?);
     let socket = Arc::new(Limited::new(seen.clone()));
     // Quinn keeps the previous socket as `prev_socket` until that
@@ -298,6 +300,9 @@ pub fn rebind_endpoint(endpoint: &Endpoint) -> std::io::Result<()> {
     // incoming packets, so the new socket never receives and the old
     // one would stay open. Retire the old socket only after the swap:
     // an error from the endpoint's current socket would stop the driver.
+    // Connection drivers still hold the old send poller until they take
+    // the rebind event: that poller must not return an error, or Quinn
+    // stops the connection's transmits while receives keep working.
     endpoint.rebind_abstract(socket)?;
     if let Some(old) = recovery.swap_live(&seen) {
         old.retire();
@@ -1140,5 +1145,106 @@ mod tests {
             .expect("read")
             .expect("bytes");
         assert_eq!(&buf[..n], b"after-rebind");
+    }
+
+    /// After a rebind the rebound side must still send. Quinn 0.11.11
+    /// treats a `UdpPoller` error as fatal to that connection's driver:
+    /// receives keep arriving on the endpoint, and nothing is transmitted.
+    /// The older receive-only check passed even when transmit had died.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rebound_endpoint_can_still_transmit() {
+        let server_id = Arc::new(Identity::generate());
+        let server_key = server_id.public_key_bytes();
+        let server = bind("[::1]:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accepting = server.clone();
+        let identity = server_id.clone();
+        let accepted = tokio::spawn(async move {
+            let incoming = accepting.accept().await.expect("accept");
+            accept_incoming(incoming, Keys { user: &identity, device: &identity }).await.expect("handshake")
+        });
+        let client = bind("[::1]:0".parse().unwrap()).unwrap();
+        let client_id = Identity::generate();
+        let mut dialed = tokio::time::timeout(Duration::from_secs(10), dial(&client, addr, Keys::new_device(&client_id), server_key))
+            .await
+            .expect("dial finished")
+            .expect("dial");
+        let mut accepted = accepted.await.expect("server task");
+        rebind_endpoint(&server).expect("rebind");
+        // Give the connection driver a turn to observe the retired socket
+        // before the rebound side is asked to send.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        accepted.send.write_all(b"tx-after-rebind").await.expect("write");
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(10), dialed.recv.read(&mut buf))
+            .await
+            .expect("read finished")
+            .expect("read")
+            .expect("bytes");
+        assert_eq!(&buf[..n], b"tx-after-rebind");
+        let _keep = dialed.connection;
+    }
+
+    /// Rebind while both sides are sending. A connection driver that is
+    /// inside `drive_transmit` when the old socket is retired must not
+    /// die: the peer would keep delivering packets (`rxbytes` grows) and
+    /// this side would never send again (`txbytes` frozen).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn transmit_survives_rebind_during_concurrent_sends() {
+        let server_id = Arc::new(Identity::generate());
+        let server_key = server_id.public_key_bytes();
+        let server = bind("[::1]:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accepting = server.clone();
+        let identity = server_id.clone();
+        let accepted = tokio::spawn(async move {
+            let incoming = accepting.accept().await.expect("accept");
+            accept_incoming(incoming, Keys { user: &identity, device: &identity }).await.expect("handshake")
+        });
+        let client = bind("[::1]:0".parse().unwrap()).unwrap();
+        let client_id = Identity::generate();
+        let dialed = tokio::time::timeout(Duration::from_secs(10), dial(&client, addr, Keys::new_device(&client_id), server_key))
+            .await
+            .expect("dial finished")
+            .expect("dial");
+        let accepted = accepted.await.expect("server task");
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client_conn = dialed.connection.clone();
+        let server_conn = accepted.connection.clone();
+        let pump = |conn: quinn::Connection, stop: Arc<std::sync::atomic::AtomicBool>| {
+            tokio::spawn(async move {
+                let mut n = 0u8;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = conn.send_datagram(bytes::Bytes::from(vec![n]));
+                    n = n.wrapping_add(1);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let client_pump = pump(client_conn, stop.clone());
+        let server_pump = pump(server_conn, stop.clone());
+
+        for i in 0..40 {
+            rebind_endpoint(&server).unwrap_or_else(|e| panic!("rebind {i}: {e}"));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // After the last rebind the server must still be able to send a
+        // stream byte the client can read. Datagrams alone can be dropped.
+        let mut accepted = accepted;
+        let mut dialed = dialed;
+        accepted.send.write_all(b"still-sending").await.expect("write after rebinds");
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(10), dialed.recv.read(&mut buf))
+            .await
+            .expect("client read timed out: rebound endpoint stopped transmitting")
+            .expect("read")
+            .expect("bytes");
+        assert_eq!(&buf[..n], b"still-sending");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = client_pump.await;
+        let _ = server_pump.await;
     }
 }
