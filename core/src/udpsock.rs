@@ -359,9 +359,19 @@ async fn write_watch(weak: Weak<SeenSocket>) {
             return;
         }
         let ready = std::future::poll_fn(|cx| sock.poll_write_ready(cx)).await;
-        if ready.is_err() || sock.retired() {
+        if sock.retired() {
             sock.write_ready.notify_waiters();
             return;
+        }
+        if let Err(error) = ready {
+            // A readiness error must not kill the only writer watcher:
+            // after the next `WouldBlock`, every `SendPoller` waits on
+            // `write_ready`, and receives would keep working while
+            // transmits stopped.
+            tracing::warn!(%error, "QUIC socket write watcher hit an error; waiting again");
+            sock.write_ready.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
         }
         sock.write_ready.notify_waiters();
         // Stay parked while the socket remains writable. A later
