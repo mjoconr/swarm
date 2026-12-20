@@ -1579,6 +1579,11 @@ export struct CallShown {
     muted: bool,
     // The phone's loudspeaker, rather than the earpiece.
     speaker: bool,
+    // Where the iPhone call is playing: iPhone, Speaker, Headphones, or
+    // the Bluetooth device's name. Empty off a call.
+    audio-route: string,
+    // Which of App.call-audio-routes is playing, or -1.
+    audio-route-index: int,
     calling-out: bool,
     video-shown: bool,
     local-on: bool,
@@ -1814,6 +1819,9 @@ export global App {
     // In a call, the same by short names (Selfie, Back), for the phone's
     // Camera to offer; App.settings.camera-index is the one chosen.
     in property <[string]> call-cameras;
+    // In a call on iPhone: iPhone, Speaker, and any headphones or
+    // Bluetooth device that's connected.
+    in property <[string]> call-audio-routes;
 
     // Things asking for an answer.
     in property <Asking> ask;
@@ -1889,6 +1897,8 @@ export global App {
     callback control-key(string, bool);
     callback toggle-mute();
     callback toggle-speaker();
+    // In a call on iPhone: play through this of App.call-audio-routes.
+    callback choose-audio-route(int);
     callback preview(bool);
     callback answer(bool);
     callback reject-call();

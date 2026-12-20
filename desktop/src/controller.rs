@@ -90,6 +90,8 @@ pub enum Action {
     ToggleMute,
     /// The phone's speaker, or the earpiece.
     ToggleSpeaker,
+    /// The iPhone call's output: this of the routes the window listed.
+    ChooseAudioRoute(usize),
     Preview(bool),
     Answer(bool),
     Reject,
@@ -1328,6 +1330,7 @@ impl State {
                 self.note(note);
             }
             Action::ToggleSpeaker => self.calls.toggle_speaker(),
+            Action::ChooseAudioRoute(index) => self.calls.choose_audio_route(index),
             Action::Preview(open) => {
                 self.avatar_taking = false;
                 if open {

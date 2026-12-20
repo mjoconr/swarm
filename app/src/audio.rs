@@ -159,7 +159,8 @@ impl AudioHandle {
 
     /// Plays through the phone's speaker (`true`) or the earpiece. A
     /// video call starts on the speaker. On a computer this is remembered
-    /// and the output device is unchanged.
+    /// and the output device is unchanged. Headphones already connected
+    /// stay the route until the person picks Speaker.
     pub fn set_speaker(&self, on: bool) {
         self.speaker.store(on, Ordering::Relaxed);
         #[cfg(target_os = "ios")]
@@ -167,7 +168,60 @@ impl AudioHandle {
     }
 
     pub fn speaker_on(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            if self.ios.running() {
+                return unsafe { swarm_ios_audio_speaker_on() != 0 };
+            }
+        }
         self.speaker.load(Ordering::Relaxed)
+    }
+
+    /// The iPhone outputs a call can use: iPhone, Speaker, and any
+    /// headphones or Bluetooth device that's connected. Empty elsewhere.
+    pub fn call_routes(&self) -> Vec<String> {
+        #[cfg(target_os = "ios")]
+        {
+            return ios_call_routes().0;
+        }
+        #[cfg(not(target_os = "ios"))]
+        Vec::new()
+    }
+
+    /// Which of `call_routes` is playing, or -1.
+    pub fn call_route_index(&self) -> i32 {
+        #[cfg(target_os = "ios")]
+        {
+            return ios_call_routes().1;
+        }
+        #[cfg(not(target_os = "ios"))]
+        -1
+    }
+
+    /// The output a call is using, in a short name ("iPhone", "Speaker",
+    /// "Headphones", or the Bluetooth device's own name).
+    pub fn call_route_label(&self) -> String {
+        #[cfg(target_os = "ios")]
+        {
+            let label = ios_route_label(-1);
+            if !label.is_empty() {
+                return label;
+            }
+        }
+        if self.speaker_on() { "Speaker".into() } else { "iPhone".into() }
+    }
+
+    /// Plays the call through `call_routes()[index]`.
+    pub fn choose_call_route(&self, index: i32) {
+        #[cfg(target_os = "ios")]
+        {
+            unsafe { swarm_ios_audio_choose_route(index) };
+            self.speaker.store(self.speaker_on(), Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = index;
+        }
     }
 
     /// Another voice to play, mixed with the rest: a conference's other
@@ -412,6 +466,31 @@ unsafe extern "C" {
     fn swarm_ios_audio_set_speaker(handle: *mut c_void, speaker: i32);
     fn swarm_ios_audio_rate(handle: *mut c_void) -> u32;
     fn swarm_ios_audio_stop(handle: *mut c_void);
+    fn swarm_ios_audio_route_count(selected: *mut i32) -> i32;
+    fn swarm_ios_audio_route_label(index: i32, buf: *mut c_char, cap: i32) -> i32;
+    fn swarm_ios_audio_choose_route(index: i32);
+    fn swarm_ios_audio_speaker_on() -> i32;
+}
+
+#[cfg(target_os = "ios")]
+fn ios_route_label(index: i32) -> String {
+    let mut buf = [0 as c_char; 64];
+    let ok = unsafe { swarm_ios_audio_route_label(index, buf.as_mut_ptr(), buf.len() as i32) };
+    if ok == 0 {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+#[cfg(target_os = "ios")]
+fn ios_call_routes() -> (Vec<String>, i32) {
+    let mut selected = -1;
+    let count = unsafe { swarm_ios_audio_route_count(&mut selected) };
+    if count <= 0 {
+        return (Vec::new(), -1);
+    }
+    let labels = (0..count).map(ios_route_label).collect();
+    (labels, selected)
 }
 
 #[cfg(target_os = "ios")]
@@ -435,6 +514,10 @@ impl IosControl {
         if let Some(raw) = *slot {
             unsafe { swarm_ios_audio_set_speaker(raw.as_ptr(), i32::from(on)) };
         }
+    }
+
+    fn running(&self) -> bool {
+        self.raw.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     fn set(&self, raw: *mut c_void) {
