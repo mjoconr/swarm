@@ -337,11 +337,18 @@ mod tests {
         let port = handle.local_addr().unwrap().port();
         let addr: SocketAddr = format!("[::1]:{port}").parse().unwrap();
 
-        async fn staller(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
+        async fn try_staller(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection), String> {
             let ep = crate::transport::bind("[::1]:0".parse().unwrap()).unwrap();
-            let connecting = ep.connect(addr, "::1").unwrap();
-            let conn = tokio::time::timeout(Duration::from_secs(3), connecting).await.expect("staller timed out").expect("staller was refused");
-            (ep, conn)
+            let connecting = ep.connect(addr, "::1").map_err(|e| format!("staller could not start: {e}"))?;
+            match tokio::time::timeout(Duration::from_secs(3), connecting).await {
+                Ok(Ok(conn)) => Ok((ep, conn)),
+                Ok(Err(e)) => Err(format!("staller was refused: {e}")),
+                Err(_) => Err("staller timed out".into()),
+            }
+        }
+
+        async fn staller(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
+            try_staller(addr).await.unwrap_or_else(|e| panic!("{e}"))
         }
 
         let mut held = Vec::new();
@@ -359,7 +366,21 @@ mod tests {
         .expect("dial timed out")
         .expect("a finished handshake needs a free slot, then gives it back");
 
-        held.push(staller(addr).await);
+        // `dial` returns when this side has finished the handshake. The
+        // server drops that handshake slot only after its accept task
+        // returns, which can be a moment later: the last staller waits
+        // until the slot is actually free.
+        let mut last = None;
+        for _ in 0..40 {
+            match try_staller(addr).await {
+                Ok(pair) => {
+                    last = Some(pair);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        held.push(last.expect("a finished handshake did not give its slot back"));
 
         let extra = crate::transport::bind("[::1]:0".parse().unwrap()).unwrap();
         let refused = tokio::time::timeout(Duration::from_secs(2), extra.connect(addr, "::1").unwrap()).await;
