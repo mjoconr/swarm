@@ -13,6 +13,18 @@
 //! error would stop that driver for good: receives continue, transmits
 //! never resume. A retired poller therefore stays pending and wakes the
 //! driver, which takes the rebind on the next poll.
+//!
+//! Tokio's UDP writability is edge-triggered (`kqueue` `EV_CLEAR` on
+//! macOS, `EPOLLET` on Linux). `try_io` clears the cached writable bit
+//! when a send returns `WouldBlock`. A datagram socket can stay
+//! writable after that — `ENOBUFS` on macOS is the usual case, and a
+//! spurious `WouldBlock` does the same — so the reactor never delivers
+//! another writable edge. Waiting on `poll_send_ready` then wedges
+//! every transmit on the endpoint: receives continue, `try_send` is
+//! never called again, and nothing is logged. Sends therefore go
+//! straight to the non-blocking socket, and a blocked poller retries
+//! after a short wait instead of sleeping until a writable edge that
+//! may never come.
 
 use std::future::Future;
 use std::io::{self, IoSliceMut};
@@ -39,6 +51,12 @@ const SLEPT_FOR: Duration = Duration::from_secs(5);
 const DEST_FAILURES_BEFORE_REBIND: u32 = 8;
 /// How long `SendPoller` waits while a rebind is pending.
 const STALL_WAIT: Duration = Duration::from_millis(200);
+/// How long a poller waits after `WouldBlock` / `ENOBUFS` before
+/// probing the socket again. Edge-triggered writability may never
+/// wake the waiter, so this bound is what keeps TX from wedging.
+const WRITE_RETRY: Duration = Duration::from_millis(20);
+/// Immediate `sendmsg` retries when the stack reports `ENOBUFS`.
+const ENOBUFS_RETRIES: u32 = 3;
 
 /// Recovery flags that must move together. A stall without a pending
 /// rebind would refuse every send and never ask `watch_socket` to open
@@ -233,15 +251,13 @@ pub struct SeenSocket {
     local: SocketAddr,
     retired: AtomicBool,
     recv_waker: Mutex<Option<Waker>>,
-    /// Fan-out for write readiness. Tokio's `poll_send_ready` keeps only
-    /// the most recent writer waker, and every QUIC connection shares
-    /// this socket, so each `SendPoller` waits here instead. One watcher
-    /// task is the only caller of `poll_send_ready`.
+    /// Wakes pollers after `retire`. Transmit readiness itself does not
+    /// wait on Tokio's writable edge: that edge may never arrive again
+    /// after `WouldBlock` on a datagram socket.
     write_ready: Arc<Notify>,
-    /// Signalled when a send finds the socket no longer writable, so the
-    /// watcher can wait for the next writable edge without spinning.
-    writes_blocked: Arc<Notify>,
-    watch_started: AtomicBool,
+    /// A send returned `WouldBlock` or `ENOBUFS`. Pollers retry after
+    /// `WRITE_RETRY` rather than waiting for a reactor wakeup.
+    send_blocked: AtomicBool,
 }
 
 impl std::fmt::Debug for SeenSocket {
@@ -267,8 +283,7 @@ impl SeenSocket {
             retired: AtomicBool::new(false),
             recv_waker: Mutex::new(None),
             write_ready: Arc::new(Notify::new()),
-            writes_blocked: Arc::new(Notify::new()),
-            watch_started: AtomicBool::new(false),
+            send_blocked: AtomicBool::new(false),
         })
     }
 
@@ -291,7 +306,6 @@ impl SeenSocket {
             waker.wake();
         }
         self.write_ready.notify_waiters();
-        self.writes_blocked.notify_waiters();
         // Close the fd now so the kernel delivers `*:port` packets to
         // the replacement, even before Quinn drops `prev_socket`.
         let _ = self.io.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -306,24 +320,53 @@ impl SeenSocket {
         io::Error::new(io::ErrorKind::NotConnected, "QUIC socket retired")
     }
 
-    fn ensure_write_watch(self: &Arc<Self>) {
-        if self.watch_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if tokio::runtime::Handle::try_current().is_err() {
-            self.watch_started.store(false, Ordering::Release);
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        tokio::spawn(write_watch(weak));
+    fn send_blocked(&self) -> bool {
+        self.send_blocked.load(Ordering::Acquire)
     }
 
-    /// Whether Tokio currently considers the socket writable. Does not
-    /// register a waker: waiters use `write_ready` instead.
-    fn writable_now(&self) -> bool {
-        if self.retired() {
-            return false;
+    fn note_send_blocked(&self) {
+        self.send_blocked.store(true, Ordering::Release);
+    }
+
+    fn note_send_unblocked(&self) {
+        self.send_blocked.store(false, Ordering::Release);
+    }
+
+    /// One non-blocking `sendmsg`. Tokio's cached writable bit is not
+    /// consulted: after `WouldBlock` that bit can stay clear while the
+    /// datagram socket is still writable.
+    fn send_now(&self, sock: &tokio::net::UdpSocket, transmit: &Transmit) -> io::Result<()> {
+        let mut attempt = 0;
+        loop {
+            match self.state.try_send(sock.into(), transmit) {
+                Ok(()) => return Ok(()),
+                Err(error) if is_enobufs(&error) && attempt < ENOBUFS_RETRIES => {
+                    attempt += 1;
+                }
+                Err(error) if is_enobufs(&error) => {
+                    // Treat a persistent `ENOBUFS` as back-pressure.
+                    // Mapping it through `try_io` would clear Tokio's
+                    // writable bit and, on macOS, wait forever for a
+                    // `kqueue` edge that `ENOBUFS` does not produce.
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(error) => return Err(error),
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn clear_tokio_write_ready_for_test(&self) {
+        let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sock) = io.as_ref() {
+            let _ = sock.try_io(tokio::io::Interest::WRITABLE, || {
+                Err::<(), _>(io::ErrorKind::WouldBlock.into())
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn tokio_write_ready_for_test(&self) -> bool {
         let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         match io.as_ref() {
             Some(sock) => sock
@@ -333,63 +376,17 @@ impl SeenSocket {
         }
     }
 
-    fn poll_write_ready(&self, cx: &mut Context) -> Poll<io::Result<()>> {
-        if self.retired() {
-            return Poll::Ready(Err(Self::retired_error()));
-        }
-        let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-        match io.as_ref() {
-            Some(io) => io.poll_send_ready(cx),
-            None => Poll::Ready(Err(Self::retired_error())),
-        }
-    }
-
-    fn note_writes_blocked(&self) {
-        self.writes_blocked.notify_waiters();
-    }
-}
-
-/// The only task that waits on Tokio's single writer slot. When the
-/// socket becomes writable it wakes every `SendPoller`.
-async fn write_watch(weak: Weak<SeenSocket>) {
-    loop {
-        let Some(sock) = weak.upgrade() else { return };
-        if sock.retired() {
-            sock.write_ready.notify_waiters();
-            return;
-        }
-        let ready = std::future::poll_fn(|cx| sock.poll_write_ready(cx)).await;
-        if sock.retired() {
-            sock.write_ready.notify_waiters();
-            return;
-        }
-        if let Err(error) = ready {
-            // A readiness error must not kill the only writer watcher:
-            // after the next `WouldBlock`, every `SendPoller` waits on
-            // `write_ready`, and receives would keep working while
-            // transmits stopped.
-            tracing::warn!(%error, "QUIC socket write watcher hit an error; waiting again");
-            sock.write_ready.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        }
-        sock.write_ready.notify_waiters();
-        // Stay parked while the socket remains writable. A later
-        // `WouldBlock` from `try_send` wakes this wait.
-        loop {
-            if sock.retired() {
-                sock.write_ready.notify_waiters();
-                return;
+    #[cfg(test)]
+    async fn wait_tokio_writable_for_test(&self) {
+        std::future::poll_fn(|cx| {
+            let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+            match io.as_ref() {
+                Some(sock) => sock.poll_send_ready(cx),
+                None => Poll::Ready(Ok(())),
             }
-            if !sock.writable_now() {
-                break;
-            }
-            let blocked = sock.writes_blocked.clone().notified_owned();
-            if !sock.writable_now() || sock.retired() {
-                break;
-            }
-            blocked.await;
-        }
+        })
+        .await
+        .expect("tokio reports the socket writable");
     }
 }
 
@@ -467,13 +464,29 @@ fn dest_errno(_code: i32) -> bool {
     false
 }
 
+fn is_enobufs(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ENOBUFS)
+    }
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(10055) // WSAENOBUFS
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 impl AsyncUdpSocket for SeenSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.ensure_write_watch();
         Box::pin(SendPoller {
             socket: self,
             waiting: None,
             write_wait: None,
+            blocked_wait: None,
         })
     }
 
@@ -489,17 +502,16 @@ impl AsyncUdpSocket for SeenSocket {
             let Some(sock) = io.as_ref() else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
-            sock.try_io(tokio::io::Interest::WRITABLE, || {
-                self.state.try_send(sock.into(), transmit)
-            })
+            self.send_now(sock, transmit)
         };
         match sent {
             Ok(()) => {
+                self.note_send_unblocked();
                 self.recovery.note_send_ok();
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.note_writes_blocked();
+                self.note_send_blocked();
                 Err(e)
             }
             Err(e) => {
@@ -510,6 +522,7 @@ impl AsyncUdpSocket for SeenSocket {
                         io.as_ref().map(|sock| send_plain(sock, transmit))
                     };
                     if matches!(plain, Some(Ok(()))) {
+                        self.note_send_unblocked();
                         self.recovery.note_send_ok();
                         return Ok(());
                     }
@@ -592,6 +605,9 @@ struct SendPoller {
     socket: Arc<SeenSocket>,
     waiting: Option<Pin<Box<tokio::time::Sleep>>>,
     write_wait: Option<Pin<Box<OwnedNotified>>>,
+    /// After `WouldBlock`, wait this long and probe again. A writable
+    /// edge from the reactor is not required.
+    blocked_wait: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl std::fmt::Debug for SendPoller {
@@ -662,38 +678,29 @@ impl SendPoller {
         if self.socket.retired() {
             return self.pending_until_rebind(cx);
         }
-        // Register before checking readiness so a wakeup between the
-        // check and the wait cannot be lost.
-        if self.write_wait.is_none() {
-            self.write_wait = Some(Box::pin(self.socket.write_ready.clone().notified_owned()));
-        }
-        let notified = self
-            .write_wait
-            .as_mut()
-            .expect("just set")
-            .as_mut()
-            .poll(cx);
-        if self.socket.retired() {
-            return self.pending_until_rebind(cx);
-        }
-        if self.socket.writable_now() {
+        if !self.socket.send_blocked() {
+            self.blocked_wait = None;
             self.write_wait = None;
             return Poll::Ready(Ok(()));
         }
-        match notified {
-            Poll::Ready(()) => {
-                self.write_wait = None;
-                if self.socket.writable_now() {
-                    Poll::Ready(Ok(()))
-                } else {
-                    // The watcher woke us, but the socket is not writable
-                    // yet. Ask to be polled again so we re-register.
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }
-            Poll::Pending => Poll::Pending,
+        // A datagram socket can stay writable after `WouldBlock`, so the
+        // reactor may never fire again. Probe after a short wait instead
+        // of sleeping on Tokio's cached writable bit.
+        if self.blocked_wait.is_none() {
+            self.blocked_wait = Some(Box::pin(tokio::time::sleep(WRITE_RETRY)));
         }
+        if self
+            .blocked_wait
+            .as_mut()
+            .expect("just set")
+            .as_mut()
+            .poll(cx)
+            .is_pending()
+        {
+            return Poll::Pending;
+        }
+        self.blocked_wait = None;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -960,8 +967,7 @@ mod tests {
         let recovery = Recovery::new();
         let socket = reuse_socket("[::]:0".parse().unwrap());
         let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
-        // Quinn polls writable before `try_send`. A fresh Tokio socket
-        // reports `WouldBlock` until that first readiness check.
+        // Quinn polls writable before `try_send`.
         let mut poller = seen.clone().create_io_poller();
         let flag = Arc::new(Flag(AtomicBool::new(false)));
         let waker = Waker::from(flag);
@@ -1061,7 +1067,6 @@ mod tests {
     }
 
     /// Two connections sharing the socket must both observe writability.
-    /// Tokio's `poll_send_ready` would keep only the later waker.
     #[tokio::test]
     async fn two_pollers_on_one_socket_both_become_writable() {
         let recovery = Recovery::new();
@@ -1132,6 +1137,115 @@ mod tests {
         assert!(
             flag.0.load(Ordering::SeqCst),
             "retired poller must wake the driver so it can process the rebind"
+        );
+    }
+
+    #[test]
+    fn enobufs_is_transient_backpressure() {
+        #[cfg(unix)]
+        let error = io::Error::from_raw_os_error(libc::ENOBUFS);
+        #[cfg(windows)]
+        let error = io::Error::from_raw_os_error(10055);
+        #[cfg(not(any(unix, windows)))]
+        let error = io::Error::other("ENOBUFS");
+        assert!(is_enobufs(&error), "ENOBUFS must be recognised as back-pressure");
+        assert!(
+            !per_destination_error(&error),
+            "ENOBUFS is socket back-pressure, not a per-destination refusal"
+        );
+    }
+
+    /// Tokio clears cached UDP write readiness when `try_io` sees
+    /// `WouldBlock`. The socket can still be writable, and an
+    /// edge-triggered reactor then never fires again. That is the
+    /// macOS 09:46:34 freeze: `try_send` stopped being called, no
+    /// link-local warning was logged, `txbytes` froze, receives
+    /// continued, and the socket was never rebound.
+    #[tokio::test]
+    async fn sends_continue_after_tokio_write_readiness_is_cleared() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("127.0.0.1:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
+        seen.wait_tokio_writable_for_test().await;
+        assert!(
+            seen.tokio_write_ready_for_test(),
+            "precondition: Tokio has observed the socket as writable"
+        );
+
+        seen.clear_tokio_write_ready_for_test();
+        assert!(
+            !seen.tokio_write_ready_for_test(),
+            "WouldBlock cleared Tokio's cached writable bit"
+        );
+        let hung = tokio::time::timeout(
+            Duration::from_millis(200),
+            seen.wait_tokio_writable_for_test(),
+        )
+        .await;
+        assert!(
+            hung.is_err(),
+            "edge-triggered writability must not recover on its own: that is the wedge"
+        );
+
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = receiver.local_addr().unwrap();
+        seen.try_send(&transmit_to(dest, b"after-wedge"))
+            .expect("send must not wait on Tokio's cleared writable bit");
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut buf))
+            .await
+            .expect("receiver timed out: transmit stayed wedged")
+            .expect("recv");
+        assert_eq!(&buf[..n], b"after-wedge");
+        assert!(!recovery.stalled());
+        assert!(!recovery.due());
+
+        let mut poller = seen.create_io_poller();
+        let flag = Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(flag);
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            poller.as_mut().poll_writable(&mut cx).is_ready(),
+            "poll_writable must not wait for a writable edge that will never come"
+        );
+    }
+
+    /// After `WouldBlock`, Quinn asks `poll_writable` to wait. Recovery
+    /// must not depend on a reactor writable edge.
+    #[tokio::test]
+    async fn a_blocked_poller_retries_without_a_writable_edge() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("127.0.0.1:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery).unwrap());
+        seen.note_send_blocked();
+        let mut poller = seen.clone().create_io_poller();
+        let flag = Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            poller.as_mut().poll_writable(&mut cx).is_pending(),
+            "a blocked poller waits before probing again"
+        );
+        let ready = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if poller.as_mut().poll_writable(&mut cx).is_ready() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "blocked poller stayed pending: TX would freeze with no writable edge"
+        );
+
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        seen.try_send(&transmit_to(receiver.local_addr().unwrap(), b"probe"))
+            .expect("probe send after the retry");
+        assert!(
+            !seen.send_blocked(),
+            "a successful send clears the blocked flag"
         );
     }
 }
