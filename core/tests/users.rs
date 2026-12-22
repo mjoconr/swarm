@@ -570,6 +570,8 @@ async fn a_group_is_on_every_device_and_leaving_it_on_one_leaves_it_on_all() {
     let (group, _) = desk.handle.create_group(&["bob"]).unwrap();
     let roster = |paths: &swarm_core::node::Paths| swarm_core::channel::replay(&group, &swarm_core::channel::load_roster(&paths.channels(), &group).unwrap_or_default());
     wait_for_long("the phone to be in it", || roster(&phone.paths).is_member(&me)).await;
+    let bob_key = bob.identity.public_key_bytes();
+    wait_for_long("bob to be in it", || roster(&bob.paths).is_member(&bob_key)).await;
     bob.handle.post_to_channel(&group, "hi owen").unwrap();
     wait_for_long("the phone to have bob's post", || swarm_core::channel::load_posts(&phone.paths.channels(), &group).unwrap_or_default().len() == 1).await;
 

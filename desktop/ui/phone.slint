@@ -59,12 +59,16 @@ export component PhoneWindow inherits Window {
     property <bool> can-ask-control: App.call.can-control || App.call.control-state != Controlling.no;
     property <bool> controlling-now: App.call.control-state == Controlling.yes || App.call.control-state == Controlling.paused;
     property <bool> typing-keys;
-    changed call-shown => { call-hidden = false; controls-shown = true; camera-menu = false; typing-keys = false; }
+    changed call-shown => { call-hidden = false; controls-shown = true; camera-menu = false; audio-menu = false; typing-keys = false; }
     changed controlling-now => { if (!controlling-now) { typing-keys = false; } else { controls-shown = true; } }
     property <bool> camera-menu;
     property <length> camera-menu-x;
     property <length> camera-menu-y;
     property <length> camera-menu-w;
+    property <bool> audio-menu;
+    property <length> audio-menu-x;
+    property <length> audio-menu-y;
+    property <length> audio-menu-w;
     property <int> scanned: App.me.scanned-count;
     changed scanned => { if (App.me.scanned-name != "") { f-name = App.me.scanned-name; } f-address = App.me.scanned-address; f-key = App.me.scanned-key; }
 
@@ -737,7 +741,7 @@ export component PhoneWindow inherits Window {
             }
         }
         Timer {
-            interval: 500ms; running: controls-shown && App.call.video-shown && !camera-menu && !root.controlling-now && !root.typing-keys;
+            interval: 500ms; running: controls-shown && App.call.video-shown && !camera-menu && !audio-menu && !root.controlling-now && !root.typing-keys;
             triggered => { if (animation-tick() - last-touch > 4s) { controls-shown = false; } }
         }
         if controls-shown || !App.call.video-shown: call-bar := Rectangle {
@@ -748,7 +752,16 @@ export component PhoneWindow inherits Window {
             if !root.narrow: HorizontalLayout {
                 spacing: 6px; alignment: center;
                 if call-on: CallButton { on-dark: true; sides: 10px; text: App.call.quiet ? "Add sound" : "Microphone"; tone: App.call.quiet || App.call.muted ? 0 : 3; clicked => { App.toggle-mute(); last-touch = animation-tick(); } }
-                if call-on && Look.ios: CallButton { on-dark: true; sides: 10px; text: "Speaker"; tone: App.call.speaker ? 3 : 0; clicked => { App.toggle-speaker(); last-touch = animation-tick(); } }
+                if call-on && Look.ios: CallButton {
+                    on-dark: true; sides: 10px;
+                    text: App.call.audio-route != "" ? App.call.audio-route : "Audio";
+                    tone: App.call.speaker || (App.call.audio-route != "" && App.call.audio-route != "iPhone") ? 3 : 0;
+                    clicked => {
+                        audio-menu-x = self.absolute-position.x; audio-menu-y = self.absolute-position.y; audio-menu-w = self.width;
+                        camera-menu = false; audio-menu = !audio-menu;
+                        last-touch = animation-tick();
+                    }
+                }
                 if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "Screen 1"; tone: App.call.screen-at == 1 ? 3 : 0; clicked => { App.show-screen(1); last-touch = animation-tick(); } }
                 if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "Screen 2"; tone: App.call.screen-at == 2 ? 3 : 0; clicked => { App.show-screen(2); last-touch = animation-tick(); } }
                 if App.call.screen-count > 1: CallButton { on-dark: true; sides: 10px; text: "All"; tone: App.call.screen-at == 0 ? 3 : 0; clicked => { App.show-screen(0); last-touch = animation-tick(); } }
@@ -757,7 +770,7 @@ export component PhoneWindow inherits Window {
                     clicked => {
                         if (App.call-cameras.length > 1) {
                             camera-menu-x = self.absolute-position.x; camera-menu-y = self.absolute-position.y; camera-menu-w = self.width;
-                            camera-menu = !camera-menu;
+                            audio-menu = false; camera-menu = !camera-menu;
                         } else { App.toggle-camera(); }
                         last-touch = animation-tick();
                     }
@@ -785,7 +798,16 @@ export component PhoneWindow inherits Window {
                     }
                     if call-on && Look.ios: Rectangle {
                         horizontal-stretch: 1; height: 44px;
-                        CallButton { width: parent.width; height: parent.height; on-dark: true; sides: 8px; text: "Speaker"; tone: App.call.speaker ? 3 : 0; clicked => { App.toggle-speaker(); last-touch = animation-tick(); } }
+                        CallButton {
+                            width: parent.width; height: parent.height; on-dark: true; sides: 8px;
+                            text: App.call.audio-route != "" ? App.call.audio-route : "Audio";
+                            tone: App.call.speaker || (App.call.audio-route != "" && App.call.audio-route != "iPhone") ? 3 : 0;
+                            clicked => {
+                                audio-menu-x = self.absolute-position.x; audio-menu-y = self.absolute-position.y; audio-menu-w = self.width;
+                                camera-menu = false; audio-menu = !audio-menu;
+                                last-touch = animation-tick();
+                            }
+                        }
                     }
                     if call-on: Rectangle {
                         horizontal-stretch: 1; height: 44px;
@@ -795,7 +817,7 @@ export component PhoneWindow inherits Window {
                             clicked => {
                                 if (App.call-cameras.length > 1) {
                                     camera-menu-x = self.absolute-position.x; camera-menu-y = self.absolute-position.y; camera-menu-w = self.width;
-                                    camera-menu = !camera-menu;
+                                    audio-menu = false; camera-menu = !camera-menu;
                                 } else { App.toggle-camera(); }
                                 last-touch = animation-tick();
                             }
@@ -872,6 +894,24 @@ export component PhoneWindow inherits Window {
                 if App.call.local-on: CallButton {
                     on-dark: true; text: "Off";
                     clicked => { App.toggle-camera(); camera-menu = false; last-touch = animation-tick(); }
+                }
+            }
+        }
+        if audio-menu && call-on: TouchArea { clicked => { audio-menu = false; last-touch = animation-tick(); } }
+        if audio-menu && call-on: Rectangle {
+            property <length> w: max(audio-menu-w + 24px, 120px);
+            x: max(8px, min(parent.width - self.w - 8px, audio-menu-x + audio-menu-w / 2 - self.w / 2));
+            y: audio-menu-y - self.height - 8px;
+            width: self.w; height: audio-column.preferred-height;
+            background: #000000c0; border-radius: 6px;
+            audio-column := VerticalLayout {
+                padding: 6px; spacing: 4px;
+                for name[i] in App.call-audio-routes: CallButton {
+                    on-dark: true; text: name; tone: i == App.call.audio-route-index ? 3 : 0;
+                    clicked => {
+                        App.choose-audio-route(i);
+                        audio-menu = false; last-touch = animation-tick();
+                    }
                 }
             }
         }

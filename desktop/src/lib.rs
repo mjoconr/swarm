@@ -604,6 +604,7 @@ fn wire(ui: &App, tx: mpsc::UnboundedSender<Action>) {
     on!(on_control_key, |text, down| Action::ControlKey(text.to_string(), down));
     on!(on_toggle_mute, | | Action::ToggleMute);
     on!(on_toggle_speaker, | | Action::ToggleSpeaker);
+    on!(on_choose_audio_route, |index| Action::ChooseAudioRoute(index.max(0) as usize));
     on!(on_preview, |open| Action::Preview(open));
     on!(on_answer, |video| Action::Answer(video));
     on!(on_reject_call, | | Action::Reject);

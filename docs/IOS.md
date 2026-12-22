@@ -140,10 +140,11 @@ a stream, and `cpal` 0.18 does know iOS, but a stream opened with no
 `AVAudioSession` records silence or fails, ignores the silent switch,
 and has no story for a real phone call or Siri taking the audio. The
 session wants play-and-record, voice-chat mode, and Bluetooth allowed,
-and it wants the interruption notifications. Phase 1 does not open the
-microphone. `audio::open` returns the `TODO(ios)` error, and the
-ringtone and message-sound paths are the same kind of refusal, so a
-half-configured session is not left running.
+and it wants the interruption notifications. The call UI lists iPhone,
+Speaker, and any headphones or Bluetooth device that's connected, so
+the person can pick where the call plays. A headset plugged in or
+connected mid-call takes the route; Swarm does not force the speaker
+back on. Leaving Swarm during a call still keeps audio going.
 
 Opus itself is built by `tools/build-ios.sh` for the iOS SDK and linked
 statically. The crate would otherwise take whatever `pkg-config` finds,

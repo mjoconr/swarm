@@ -128,6 +128,21 @@ impl Active {
         self.audio.speaker_on()
     }
 
+    /// iPhone, Speaker, and any headphones or Bluetooth device on this call.
+    pub fn audio_routes(&self) -> Vec<String> {
+        self.audio.call_routes()
+    }
+
+    /// Which of `audio_routes` is playing, or -1.
+    pub fn audio_route_index(&self) -> i32 {
+        self.audio.call_route_index()
+    }
+
+    /// The output this call is using, in a short name.
+    pub fn audio_route_label(&self) -> String {
+        self.audio.call_route_label()
+    }
+
     /// Whom a file sent from the call goes to (see `file_goes_to`), given
     /// the keys of the person whose chat is open.
     pub fn file_goes_to(&self, open: &[[u8; 32]]) -> Option<[u8; 32]> {
@@ -2175,6 +2190,12 @@ impl Calls {
     pub fn toggle_speaker(&mut self) {
         let Some(active) = self.active.as_ref() else { return };
         active.audio.set_speaker(!active.audio.speaker_on());
+    }
+
+    /// Plays the iPhone call through this of `audio_routes`.
+    pub fn choose_audio_route(&mut self, index: usize) {
+        let Some(active) = self.active.as_ref() else { return };
+        active.audio.choose_call_route(index as i32);
     }
 
     /// Turns the camera on or off (on in place of the screen, if that's
