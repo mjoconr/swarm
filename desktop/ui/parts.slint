@@ -2326,6 +2326,28 @@ export component ContactDetails inherits VerticalLayout {
             VerticalLayout { alignment: center; Button { text: "Cancel"; clicked => { root.renaming = false; root.done(); } } }
         }
     }
+    if root.phone: GridLayout {
+        spacing: 6px;
+        Row {
+            Button { text: "Chat"; primary: true; clicked => { root.chat(); } }
+            Button { text: "Send File"; clicked => { App.send-file(); root.done(); } }
+        }
+        Row {
+            WhyButton { text: "Audio Call"; why: App.call.call-why; clicked => { App.place-call(false); root.done(); } }
+            WhyButton { text: "Video Call"; why: App.call.video-why; clicked => { App.place-call(true); root.done(); } }
+        }
+        Row {
+            WhyButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); root.done(); } }
+            WhyButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); root.done(); } }
+        }
+        Row {
+            WhyButton { text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); root.done(); } }
+        }
+        Row {
+            Button { text: "Add people…"; clicked => { root.add-people(); } }
+            Button { text: App.peer.asked ? "Cancel request…" : "Remove…"; clicked => { App.remove-peer(); root.done(); } }
+        }
+    }
     ContactCode { theirs: true; bare: true; side: root.phone ? 240px : 200px; }
     Rectangle { height: 4px; }
     DetailRow { label: "Key"; TextInput { text: App.pd.key; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; min-height: 22px; vertical-alignment: top; } }
@@ -2369,28 +2391,6 @@ export component ContactDetails inherits VerticalLayout {
         Button { text: "Send File"; clicked => { App.send-file(); root.done(); } }
         Rectangle { horizontal-stretch: 1; }
         Button { text: App.peer.asked ? "Cancel request…" : "Remove…"; clicked => { App.remove-peer(); root.done(); } }
-    }
-    if root.phone: GridLayout {
-        spacing: 6px;
-        Row {
-            Button { text: "Chat"; primary: true; clicked => { root.chat(); } }
-            Button { text: "Send File"; clicked => { App.send-file(); root.done(); } }
-        }
-        Row {
-            WhyButton { text: "Audio Call"; why: App.call.call-why; clicked => { App.place-call(false); root.done(); } }
-            WhyButton { text: "Video Call"; why: App.call.video-why; clicked => { App.place-call(true); root.done(); } }
-        }
-        Row {
-            WhyButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); root.done(); } }
-            WhyButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); root.done(); } }
-        }
-        Row {
-            WhyButton { text: "Help their computer"; why: App.call.screen-why; clicked => { App.screen-help(); root.done(); } }
-        }
-        Row {
-            Button { text: "Add people…"; clicked => { root.add-people(); } }
-            Button { text: App.peer.asked ? "Cancel request…" : "Remove…"; clicked => { App.remove-peer(); root.done(); } }
-        }
     }
     Rectangle { height: 4px; }
     DetailRow { label: "Address in use"; TextInput { text: App.pd.in-use; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
