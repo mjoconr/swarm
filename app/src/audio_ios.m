@@ -4,23 +4,32 @@
 // echo canceller runs, then a VoiceProcessingIO unit at the call's rate
 // (48 kHz when the phone will take it). Interruptions (a real phone
 // call, Siri) stop the unit and start it again when iOS says to.
-// Route changes re-apply the speaker or the earpiece. With
-// UIBackgroundModes audio, an active session keeps the call alive when
-// Swarm is backgrounded. The camera may pause; audio does not. The
-// session is activated when the call starts and deactivated when it
-// ends. The Rust side owns the buffers and the echo reference; this
-// file only moves samples.
+// Headphones, AirPods and other Bluetooth devices are allowed, and a
+// route change follows them instead of forcing the speaker or the
+// earpiece back on. With UIBackgroundModes audio, an active session
+// keeps the call alive when Swarm is backgrounded. The camera may
+// pause; audio does not. The session is activated when the call starts
+// and deactivated when it ends. The Rust side owns the buffers and the
+// echo reference; this file only moves samples.
 
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <UIKit/UIKit.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 typedef void (*SwarmIosCapture)(void *, const float *, uint32_t, uint32_t);
 typedef void (*SwarmIosRender)(void *, float *, uint32_t, uint32_t);
 
 static const UInt32 kMaxFrames = 4096;
+
+typedef NS_ENUM(NSInteger, SwarmRoutePick) {
+    SwarmRoutePickAuto = 0,
+    SwarmRoutePickReceiver,
+    SwarmRoutePickSpeaker,
+    SwarmRoutePickPort,
+};
 
 @interface SwarmAudio : NSObject {
     AudioUnit _unit;
@@ -30,7 +39,12 @@ static const UInt32 kMaxFrames = 4096;
 }
 @property(nonatomic) uint32_t rate;
 @property(nonatomic) BOOL speaker;
+@property(nonatomic) BOOL preferSpeaker;
 @property(nonatomic) BOOL playback;
+@property(nonatomic) SwarmRoutePick pick;
+@property(nonatomic, copy) NSString *pickedUID;
+@property(nonatomic) BOOL applyingRoute;
+@property(nonatomic, strong) NSMutableSet<NSString *> *knownHeadsets;
 - (void)deliverInput:(AudioUnitRenderActionFlags *)flags stamp:(const AudioTimeStamp *)stamp frames:(UInt32)frames;
 - (void)deliverOutput:(float *)out frames:(UInt32)frames;
 @property(nonatomic) SwarmIosCapture onCapture;
@@ -44,8 +58,12 @@ static const UInt32 kMaxFrames = 4096;
 @property(nonatomic, strong) NSLock *lock;
 - (BOOL)start:(NSError **)error;
 - (void)setSpeakerOn:(BOOL)speaker;
+- (void)chooseRoute:(NSInteger)index;
 - (void)shutdown;
 @end
+
+static SwarmAudio *activeAudio = nil;
+static NSLock *activeLock = nil;
 
 static char *copyError(NSString *message) {
     return strdup(message.UTF8String ?: "The microphone didn't start. Try the call again.");
@@ -95,6 +113,293 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     return noErr;
 }
 
+static BOOL isPhone(void) {
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+}
+
+static BOOL portIsWired(NSString *type) {
+    return [type isEqualToString:AVAudioSessionPortHeadphones]
+        || [type isEqualToString:AVAudioSessionPortHeadsetMic]
+        || [type isEqualToString:AVAudioSessionPortUSBAudio];
+}
+
+static BOOL portIsBluetooth(NSString *type) {
+    return [type isEqualToString:AVAudioSessionPortBluetoothHFP]
+        || [type isEqualToString:AVAudioSessionPortBluetoothA2DP]
+        || [type isEqualToString:AVAudioSessionPortBluetoothLE]
+        || [type isEqualToString:AVAudioSessionPortCarAudio]
+        || [type isEqualToString:AVAudioSessionPortAirPlay];
+}
+
+static BOOL portIsHeadset(NSString *type) {
+    return portIsWired(type) || portIsBluetooth(type);
+}
+
+static NSString *friendlyName(NSString *type, NSString *portName) {
+    if ([type isEqualToString:AVAudioSessionPortBuiltInReceiver]) {
+        return @"iPhone";
+    }
+    if ([type isEqualToString:AVAudioSessionPortBuiltInSpeaker]) {
+        return @"Speaker";
+    }
+    if (portIsWired(type)) {
+        return @"Headphones";
+    }
+    if ([type isEqualToString:AVAudioSessionPortCarAudio]) {
+        return portName.length > 0 ? portName : @"Car";
+    }
+    if ([type isEqualToString:AVAudioSessionPortAirPlay]) {
+        return portName.length > 0 ? portName : @"AirPlay";
+    }
+    if (portName.length > 0) {
+        return portName;
+    }
+    if (portIsBluetooth(type)) {
+        return @"Headphones";
+    }
+    return @"Headphones";
+}
+
+static NSString *shortLabel(NSString *name) {
+    if (name.length <= 16) {
+        return name;
+    }
+    return @"Headphones";
+}
+
+static AVAudioSessionPortDescription *builtInMic(AVAudioSession *session) {
+    for (AVAudioSessionPortDescription *port in session.availableInputs) {
+        if ([port.portType isEqualToString:AVAudioSessionPortBuiltInMic]) {
+            return port;
+        }
+    }
+    return nil;
+}
+
+static AVAudioSessionPortDescription *inputForUID(AVAudioSession *session, NSString *uid) {
+    if (uid.length == 0) {
+        return nil;
+    }
+    for (AVAudioSessionPortDescription *port in session.availableInputs) {
+        if ([port.UID isEqualToString:uid]) {
+            return port;
+        }
+        // Wired headsets often expose the mic as HeadsetMic while the
+        // output UID is Headphones. Match on the shared prefix if needed.
+        if (portIsWired(port.portType) && [uid containsString:port.portName ?: @""] && port.portName.length > 0) {
+            return port;
+        }
+    }
+    return nil;
+}
+
+static BOOL sessionHasHeadset(AVAudioSession *session) {
+    for (AVAudioSessionPortDescription *port in session.currentRoute.outputs) {
+        if (portIsHeadset(port.portType)) {
+            return YES;
+        }
+    }
+    for (AVAudioSessionPortDescription *port in session.currentRoute.inputs) {
+        if (portIsHeadset(port.portType)) {
+            return YES;
+        }
+    }
+    for (AVAudioSessionPortDescription *port in session.availableInputs) {
+        if (portIsHeadset(port.portType)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void addHeadsetIdentity(NSMutableSet<NSString *> *set, AVAudioSessionPortDescription *port) {
+    if (!port || !portIsHeadset(port.portType)) {
+        return;
+    }
+    // HFP and A2DP for the same Bluetooth headset use different UIDs.
+    // The port name stays the same, so a profile switch is not treated
+    // as a newly connected device.
+    if (portIsWired(port.portType)) {
+        [set addObject:@"wired"];
+        return;
+    }
+    NSString *name = port.portName.length > 0 ? port.portName : (port.UID.length > 0 ? port.UID : port.portType);
+    [set addObject:[@"bt:" stringByAppendingString:name]];
+}
+
+static NSMutableSet<NSString *> *headsetIdentities(AVAudioSession *session) {
+    NSMutableSet<NSString *> *set = [NSMutableSet set];
+    for (AVAudioSessionPortDescription *port in session.availableInputs) {
+        addHeadsetIdentity(set, port);
+    }
+    for (AVAudioSessionPortDescription *port in session.currentRoute.outputs) {
+        addHeadsetIdentity(set, port);
+    }
+    for (AVAudioSessionPortDescription *port in session.currentRoute.inputs) {
+        addHeadsetIdentity(set, port);
+    }
+    return set;
+}
+
+static BOOL outputIsSpeaker(AVAudioSession *session) {
+    return [session.currentRoute.outputs.firstObject.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker];
+}
+
+static BOOL outputIsReceiver(AVAudioSession *session) {
+    return [session.currentRoute.outputs.firstObject.portType isEqualToString:AVAudioSessionPortBuiltInReceiver];
+}
+
+static BOOL inputIsBuiltInMic(AVAudioSession *session) {
+    NSString *type = session.currentRoute.inputs.firstObject.portType ?: session.preferredInput.portType;
+    return [type isEqualToString:AVAudioSessionPortBuiltInMic];
+}
+
+static void addRoute(NSMutableArray<NSDictionary *> *routes, NSMutableSet<NSString *> *seen, NSString *key, NSString *label, NSString *kind, NSString *uid) {
+    if (key.length == 0 || [seen containsObject:key]) {
+        return;
+    }
+    [seen addObject:key];
+    NSMutableDictionary *row = [@{
+        @"key" : key,
+        @"label" : shortLabel(label.length > 0 ? label : @"Headphones"),
+        @"kind" : kind,
+    } mutableCopy];
+    if (uid.length > 0) {
+        row[@"uid"] = uid;
+    }
+    [routes addObject:row];
+}
+
+static NSArray<NSDictionary *> *buildRoutes(void) {
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    NSMutableArray<NSDictionary *> *routes = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    if (isPhone()) {
+        addRoute(routes, seen, @"receiver", @"iPhone", @"receiver", nil);
+    }
+    addRoute(routes, seen, @"speaker", @"Speaker", @"speaker", nil);
+
+    BOOL wired = NO;
+    NSString *wiredUID = nil;
+    for (AVAudioSessionPortDescription *port in session.availableInputs) {
+        if (portIsWired(port.portType)) {
+            wired = YES;
+            wiredUID = port.UID;
+        }
+    }
+    for (AVAudioSessionPortDescription *port in session.currentRoute.outputs) {
+        if (portIsWired(port.portType)) {
+            wired = YES;
+            if (wiredUID.length == 0) {
+                wiredUID = port.UID;
+            }
+        }
+    }
+    for (AVAudioSessionPortDescription *port in session.currentRoute.inputs) {
+        if (portIsWired(port.portType)) {
+            wired = YES;
+            if (wiredUID.length == 0) {
+                wiredUID = port.UID;
+            }
+        }
+    }
+    if (wired) {
+        addRoute(routes, seen, @"headphones", @"Headphones", @"wired", wiredUID);
+    }
+
+    void (^consider)(AVAudioSessionPortDescription *) = ^(AVAudioSessionPortDescription *port) {
+        if (!port || !portIsBluetooth(port.portType)) {
+            return;
+        }
+        NSString *uid = port.UID.length > 0 ? port.UID : port.portName;
+        NSString *key = [NSString stringWithFormat:@"port:%@", uid ?: port.portType];
+        addRoute(routes, seen, key, friendlyName(port.portType, port.portName), @"port", port.UID);
+    };
+    for (AVAudioSessionPortDescription *port in session.availableInputs) {
+        consider(port);
+    }
+    for (AVAudioSessionPortDescription *port in session.currentRoute.outputs) {
+        consider(port);
+    }
+    for (AVAudioSessionPortDescription *port in session.currentRoute.inputs) {
+        consider(port);
+    }
+    return routes;
+}
+
+static NSInteger selectedRouteIndex(NSArray<NSDictionary *> *routes) {
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    AVAudioSessionPortDescription *output = session.currentRoute.outputs.firstObject;
+    NSString *type = output.portType ?: @"";
+    NSString *want = nil;
+    if ([type isEqualToString:AVAudioSessionPortBuiltInSpeaker]) {
+        want = @"speaker";
+    } else if ([type isEqualToString:AVAudioSessionPortBuiltInReceiver]) {
+        want = @"receiver";
+    } else if (portIsWired(type)) {
+        want = @"headphones";
+    } else if (portIsBluetooth(type)) {
+        NSString *uid = output.UID.length > 0 ? output.UID : output.portName;
+        want = [NSString stringWithFormat:@"port:%@", uid ?: type];
+    }
+    if (want) {
+        NSInteger i = 0;
+        for (NSDictionary *row in routes) {
+            if ([row[@"key"] isEqualToString:want]) {
+                return i;
+            }
+            i++;
+        }
+        if (portIsBluetooth(type)) {
+            i = 0;
+            for (NSDictionary *row in routes) {
+                if ([row[@"kind"] isEqualToString:@"port"] && [row[@"label"] isEqualToString:shortLabel(friendlyName(type, output.portName))]) {
+                    return i;
+                }
+                i++;
+            }
+        }
+    }
+    return routes.count > 0 ? 0 : -1;
+}
+
+static NSString *currentRouteLabel(void) {
+    AVAudioSessionPortDescription *output = AVAudioSession.sharedInstance.currentRoute.outputs.firstObject;
+    if (!output) {
+        return isPhone() ? @"iPhone" : @"Speaker";
+    }
+    return shortLabel(friendlyName(output.portType, output.portName));
+}
+
+static int copyCString(NSString *text, char *buf, int cap) {
+    if (!buf || cap <= 0) {
+        return 0;
+    }
+    const char *utf8 = (text ?: @"").UTF8String ?: "";
+    strncpy(buf, utf8, (size_t)cap - 1);
+    buf[cap - 1] = 0;
+    return 1;
+}
+
+static NSLock *routeLock(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        activeLock = [[NSLock alloc] init];
+    });
+    return activeLock;
+}
+
+static SwarmAudio *currentAudio(void) {
+    [routeLock() lock];
+    SwarmAudio *audio = activeAudio;
+    [routeLock() unlock];
+    return audio;
+}
+
+static NSArray<NSDictionary *> *listedRoutes(void) {
+    return buildRoutes();
+}
+
 @implementation SwarmAudio
 
 - (instancetype)init {
@@ -102,6 +407,8 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
         _lock = [[NSLock alloc] init];
         _capture = calloc(kMaxFrames, sizeof(float));
         _rate = 48000;
+        _pick = SwarmRoutePickAuto;
+        _knownHeadsets = [NSMutableSet set];
     }
     return self;
 }
@@ -134,11 +441,16 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     }
 }
 
+- (AVAudioSessionCategoryOptions)sessionOptions {
+    // AllowBluetooth is the HFP option. The newer HFP name is not in every
+    // SDK this build uses; the old one is the same bit. A2DP lets a
+    // Bluetooth speaker that has no microphone still play the call.
+    return AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+}
+
 - (BOOL)configureSession:(NSError **)error {
     AVAudioSession *session = AVAudioSession.sharedInstance;
-    // AllowBluetooth is the HFP option. The newer HFP name is not in every
-    // SDK this build uses; the old one is the same bit.
-    AVAudioSessionCategoryOptions options = AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+    AVAudioSessionCategoryOptions options = [self sessionOptions];
     if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeVoiceChat options:options error:error]) {
         // Voice-chat is the call path. If the phone refuses that mode,
         // play-and-record in the default mode still keeps audio alive
@@ -154,18 +466,128 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     if (![session setActive:YES error:error]) {
         return NO;
     }
-    double rate = session.sampleRate;
+    [self syncRateFromSession];
+    self.preferSpeaker = self.speaker;
+    [self.knownHeadsets setSet:headsetIdentities(session)];
+    if (sessionHasHeadset(session)) {
+        self.pick = SwarmRoutePickAuto;
+        self.speaker = NO;
+    } else {
+        self.pick = self.speaker ? SwarmRoutePickSpeaker : (isPhone() ? SwarmRoutePickReceiver : SwarmRoutePickSpeaker);
+    }
+    [self applyRoute];
+    return YES;
+}
+
+- (void)syncRateFromSession {
+    double rate = AVAudioSession.sharedInstance.sampleRate;
     if (rate < 8000 || rate > 192000) {
         rate = 48000;
     }
     self.rate = (uint32_t)rate;
-    [self applySpeaker];
-    return YES;
 }
 
-- (void)applySpeaker {
-    AVAudioSessionPortOverride port = self.speaker ? AVAudioSessionPortOverrideSpeaker : AVAudioSessionPortOverrideNone;
-    [AVAudioSession.sharedInstance overrideOutputAudioPort:port error:nil];
+- (void)preferInput:(AVAudioSessionPortDescription *)port {
+    if (!port) {
+        return;
+    }
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    if ([session.preferredInput.UID isEqualToString:port.UID]) {
+        return;
+    }
+    [session setPreferredInput:port error:nil];
+}
+
+- (BOOL)routeMatchesPick {
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    SwarmRoutePick pick = self.pick;
+    if (pick == SwarmRoutePickAuto) {
+        if (sessionHasHeadset(session)) {
+            pick = SwarmRoutePickPort;
+        } else if (self.preferSpeaker || !isPhone()) {
+            pick = SwarmRoutePickSpeaker;
+        } else {
+            pick = SwarmRoutePickReceiver;
+        }
+    }
+    if (pick == SwarmRoutePickSpeaker) {
+        return outputIsSpeaker(session);
+    }
+    if (pick == SwarmRoutePickReceiver) {
+        return outputIsReceiver(session) && inputIsBuiltInMic(session);
+    }
+    AVAudioSessionPortDescription *output = session.currentRoute.outputs.firstObject;
+    return output && portIsHeadset(output.portType);
+}
+
+- (void)applyRoute {
+    if (self.applyingRoute) {
+        return;
+    }
+    self.applyingRoute = YES;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    BOOL headset = sessionHasHeadset(session);
+    SwarmRoutePick pick = self.pick;
+    if (pick == SwarmRoutePickAuto) {
+        if (headset) {
+            pick = SwarmRoutePickPort;
+        } else if (self.preferSpeaker || !isPhone()) {
+            pick = SwarmRoutePickSpeaker;
+        } else {
+            pick = SwarmRoutePickReceiver;
+        }
+    }
+    if (pick == SwarmRoutePickSpeaker) {
+        // Built-in mic first: while Bluetooth HFP is connected, the
+        // speaker override only sticks after the call leaves the
+        // headset microphone.
+        if (!outputIsSpeaker(session) || !inputIsBuiltInMic(session)) {
+            [self preferInput:builtInMic(session)];
+            [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:nil];
+        }
+        self.speaker = YES;
+        self.applyingRoute = NO;
+        return;
+    }
+    if (outputIsSpeaker(session) || self.speaker) {
+        [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:nil];
+    }
+    self.speaker = NO;
+    if (pick == SwarmRoutePickReceiver) {
+        if (!outputIsReceiver(session) || !inputIsBuiltInMic(session)) {
+            [self preferInput:builtInMic(session)];
+        }
+        self.applyingRoute = NO;
+        return;
+    }
+    AVAudioSessionPortDescription *wanted = inputForUID(session, self.pickedUID);
+    if (!wanted) {
+        for (AVAudioSessionPortDescription *port in session.availableInputs) {
+            if (portIsHeadset(port.portType)) {
+                wanted = port;
+                break;
+            }
+        }
+    }
+    if (!wanted) {
+        for (AVAudioSessionPortDescription *port in session.currentRoute.inputs) {
+            if (portIsHeadset(port.portType)) {
+                wanted = port;
+                break;
+            }
+        }
+    }
+    if (wanted) {
+        [self preferInput:wanted];
+        self.pickedUID = wanted.UID;
+    } else if (!headset) {
+        [self preferInput:builtInMic(session)];
+        if (self.pick == SwarmRoutePickAuto && (self.preferSpeaker || !isPhone())) {
+            [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:nil];
+            self.speaker = YES;
+        }
+    }
+    self.applyingRoute = NO;
 }
 
 - (BOOL)failOpen:(NSError **)error {
@@ -237,11 +659,24 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     }
     [self stopUnit];
     NSError *error = nil;
-    if (![AVAudioSession.sharedInstance setActive:YES error:&error] || ![self openUnit:&error]) {
+    if (![AVAudioSession.sharedInstance setActive:YES error:&error]) {
+        NSLog(@"swarm: call audio didn't resume (%@)", error.localizedDescription);
+        return;
+    }
+    [self syncRateFromSession];
+    if (![self openUnit:&error]) {
         NSLog(@"swarm: call audio didn't resume (%@)", error.localizedDescription);
     } else {
-        [self applySpeaker];
+        [self applyRoute];
     }
+}
+
+- (BOOL)rateChanged {
+    double rate = AVAudioSession.sharedInstance.sampleRate;
+    if (rate < 8000 || rate > 192000) {
+        return NO;
+    }
+    return fabs(rate - (double)self.rate) > 1.0;
 }
 
 - (void)handleInterruption:(NSNotification *)note {
@@ -266,9 +701,45 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
 
 - (void)handleRoute:(NSNotification *)note {
     NSNumber *reason = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+    NSUInteger why = reason.unsignedIntegerValue;
     [_lock lock];
-    [self applySpeaker];
-    if (reason.unsignedIntegerValue == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+    if (self.applyingRoute) {
+        [_lock unlock];
+        return;
+    }
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    NSMutableSet<NSString *> *now = headsetIdentities(session);
+    BOOL freshHeadset = NO;
+    for (NSString *identity in now) {
+        if (![self.knownHeadsets containsObject:identity]) {
+            freshHeadset = YES;
+            break;
+        }
+    }
+    BOOL headsetGone = self.knownHeadsets.count > 0 && now.count == 0;
+    [self.knownHeadsets setSet:now];
+
+    // Our own speaker override, preferred-input change, or category
+    // re-assert also posts a route change. Re-applying the route on
+    // those notifications is what bounced Speaker and Bluetooth.
+    BOOL ours = why == AVAudioSessionRouteChangeReasonOverride
+        || why == AVAudioSessionRouteChangeReasonCategoryChange
+        || why == AVAudioSessionRouteChangeReasonRouteConfigurationChange;
+    if (why == AVAudioSessionRouteChangeReasonNewDeviceAvailable && freshHeadset) {
+        // A headset that was not already connected: follow it.
+        self.pick = SwarmRoutePickAuto;
+        self.pickedUID = nil;
+        self.speaker = NO;
+        [self applyRoute];
+    } else if ((why == AVAudioSessionRouteChangeReasonOldDeviceUnavailable || headsetGone) && now.count == 0) {
+        self.speaker = self.preferSpeaker;
+        self.pick = self.preferSpeaker ? SwarmRoutePickSpeaker : (isPhone() ? SwarmRoutePickReceiver : SwarmRoutePickSpeaker);
+        self.pickedUID = nil;
+        [self applyRoute];
+    } else if (!ours && ![self routeMatchesPick]) {
+        [self applyRoute];
+    }
+    if ((why == AVAudioSessionRouteChangeReasonOldDeviceUnavailable && now.count == 0) || [self rateChanged]) {
         [self restartUnit];
     }
     [_lock unlock];
@@ -285,12 +756,17 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
     [_lock lock];
     if (!_interrupted) {
         NSError *error = nil;
-        if (![AVAudioSession.sharedInstance setActive:YES error:&error]) {
+        AVAudioSession *session = AVAudioSession.sharedInstance;
+        // Re-assert the call category so a background trip cannot drop
+        // Bluetooth or play-and-record. The session stays active, which
+        // is what keeps the call going with Swarm off screen.
+        [session setCategory:AVAudioSessionCategoryPlayAndRecord mode:session.mode options:[self sessionOptions] error:nil];
+        if (![session setActive:YES error:&error]) {
             NSLog(@"swarm: call audio session didn't stay active (%@)", error.localizedDescription);
         } else if (!_running) {
             [self restartUnit];
         } else {
-            [self applySpeaker];
+            [self applyRoute];
         }
     }
     [_lock unlock];
@@ -326,18 +802,78 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
         return NO;
     }
     [self watchSession];
+    [routeLock() lock];
+    activeAudio = self;
+    [routeLock() unlock];
     return YES;
+}
+
+- (void)confirmPickLater {
+    __weak SwarmAudio *weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SwarmAudio *audio = weak;
+        if (!audio) {
+            return;
+        }
+        [audio.lock lock];
+        if (![audio routeMatchesPick]) {
+            [audio applyRoute];
+        }
+        [audio.lock unlock];
+    });
 }
 
 - (void)setSpeakerOn:(BOOL)speaker {
     [_lock lock];
     self.speaker = speaker;
-    [self applySpeaker];
+    self.preferSpeaker = speaker;
+    self.pickedUID = nil;
+    if (speaker) {
+        self.pick = SwarmRoutePickSpeaker;
+    } else if (sessionHasHeadset(AVAudioSession.sharedInstance)) {
+        self.pick = SwarmRoutePickAuto;
+    } else {
+        self.pick = isPhone() ? SwarmRoutePickReceiver : SwarmRoutePickSpeaker;
+    }
+    [self applyRoute];
     [_lock unlock];
+    [self confirmPickLater];
+}
+
+- (void)chooseRoute:(NSInteger)index {
+    [_lock lock];
+    NSArray<NSDictionary *> *routes = listedRoutes();
+    if (index < 0 || index >= (NSInteger)routes.count) {
+        [_lock unlock];
+        return;
+    }
+    NSDictionary *row = routes[(NSUInteger)index];
+    NSString *kind = row[@"kind"];
+    self.pickedUID = row[@"uid"];
+    if ([kind isEqualToString:@"speaker"]) {
+        self.pick = SwarmRoutePickSpeaker;
+        self.speaker = YES;
+        self.preferSpeaker = YES;
+    } else if ([kind isEqualToString:@"receiver"]) {
+        self.pick = SwarmRoutePickReceiver;
+        self.speaker = NO;
+        self.preferSpeaker = NO;
+    } else {
+        self.pick = SwarmRoutePickPort;
+        self.speaker = NO;
+    }
+    [self applyRoute];
+    [_lock unlock];
+    [self confirmPickLater];
 }
 
 - (void)shutdown {
     [_lock lock];
+    [routeLock() lock];
+    if (activeAudio == self) {
+        activeAudio = nil;
+    }
+    [routeLock() unlock];
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     if (self.interruptionObserver) {
         [center removeObserver:self.interruptionObserver];
@@ -360,7 +896,9 @@ static OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *flags, c
         self.foregroundObserver = nil;
     }
     [self stopUnit];
-    [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:nil];
+    [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
     [_lock unlock];
 }
 
@@ -445,5 +983,50 @@ void swarm_ios_audio_stop(void *handle) {
     @autoreleasepool {
         SwarmAudio *audio = (__bridge_transfer SwarmAudio *)handle;
         [audio shutdown];
+    }
+}
+
+int swarm_ios_audio_route_count(int *selected) {
+    @autoreleasepool {
+        if (!currentAudio()) {
+            if (selected) {
+                *selected = -1;
+            }
+            return 0;
+        }
+        NSArray<NSDictionary *> *routes = listedRoutes();
+        if (selected) {
+            *selected = (int)selectedRouteIndex(routes);
+        }
+        return (int)routes.count;
+    }
+}
+
+int swarm_ios_audio_route_label(int index, char *buf, int cap) {
+    @autoreleasepool {
+        if (index < 0) {
+            return copyCString(currentRouteLabel(), buf, cap);
+        }
+        NSArray<NSDictionary *> *routes = listedRoutes();
+        if (index >= (int)routes.count) {
+            return copyCString(@"", buf, cap);
+        }
+        return copyCString(routes[(NSUInteger)index][@"label"], buf, cap);
+    }
+}
+
+void swarm_ios_audio_choose_route(int index) {
+    @autoreleasepool {
+        SwarmAudio *audio = currentAudio();
+        if (audio) {
+            [audio chooseRoute:index];
+        }
+    }
+}
+
+int swarm_ios_audio_speaker_on(void) {
+    @autoreleasepool {
+        AVAudioSessionPortDescription *output = AVAudioSession.sharedInstance.currentRoute.outputs.firstObject;
+        return [output.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker] ? 1 : 0;
     }
 }

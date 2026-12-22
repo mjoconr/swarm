@@ -121,6 +121,8 @@ pub struct Snapshot {
     pub speakers: Vec<String>,
     /// The same by short names, for the phone's Camera in a call.
     pub call_cameras: Vec<String>,
+    /// iPhone, Speaker, and any headphones or Bluetooth device, in a call.
+    pub call_audio_routes: Vec<String>,
     pub ask: crate::Asking,
     /// Control of a shared screen, either way.
     pub control: swarm_app::calls::ControlState,
@@ -479,6 +481,9 @@ pub fn build(state: &mut State) -> Snapshot {
         snap.call.live = true;
         snap.call.muted = call.muted();
         snap.call.speaker = call.speaker_on();
+        snap.call.audio_route = call.audio_route_label().into();
+        snap.call.audio_route_index = call.audio_route_index();
+        snap.call_audio_routes = call.audio_routes();
         snap.control = call.control_state();
         let control = &snap.control;
         snap.call.control_asking = control.asking.clone().unwrap_or_default().into();
@@ -1195,6 +1200,10 @@ pub fn apply(app: &App, window: &slint::Window, snap: Snapshot) {
         let shown = app.get_call_cameras();
         if shown.row_count() != snap.call_cameras.len() || shown.iter().zip(&snap.call_cameras).any(|(a, b)| a.as_str() != b) {
             app.set_call_cameras(std::rc::Rc::new(VecModel::from(snap.call_cameras.iter().map(|c| SharedString::from(c.as_str())).collect::<Vec<_>>())).into());
+        }
+        let shown = app.get_call_audio_routes();
+        if shown.row_count() != snap.call_audio_routes.len() || shown.iter().zip(&snap.call_audio_routes).any(|(a, b)| a.as_str() != b) {
+            app.set_call_audio_routes(std::rc::Rc::new(VecModel::from(snap.call_audio_routes.iter().map(|c| SharedString::from(c.as_str())).collect::<Vec<_>>())).into());
         }
     }
     app.set_ask(snap.ask.clone());
