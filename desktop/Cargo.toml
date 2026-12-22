@@ -37,6 +37,19 @@ raw-window-handle = "0.6"
 # it runs on has them).
 i-slint-common = { version = "=1.18.1", features = ["fontconfig-dlopen"] }
 
+# Logout, shutdown, SIGTERM: quit without the confirmation dialog.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+# Dock reopen, bringing the window forward, and quitting on logout.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSNotification", "NSString", "NSObject"] }
+
 # The phone app (android/): Android's own activity in place of a desktop
 # window, drawn with OpenGL ES.
 [target.'cfg(target_os = "android")'.dependencies]

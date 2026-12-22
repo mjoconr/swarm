@@ -1,0 +1,549 @@
+//! Keep Swarm running when the window is closed, on a Mac and on
+//! Windows: the node stays online, a menu-bar or tray icon stays, and
+//! quitting asks first. Linux still quits when the window is closed.
+//! The phone apps never come here.
+
+use crate::{AppWindow, SwarmTray};
+use slint::{CloseRequestResponse, ComponentHandle};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The window's close button hides it, rather than quitting, on a Mac
+/// and on Windows.
+pub fn stays() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+}
+
+/// Logout, shutdown, SIGTERM or SIGINT: quit at once, with no dialog.
+static FORCED: AtomicBool = AtomicBool::new(false);
+
+pub fn force_quit() {
+    FORCED.store(true, Ordering::Relaxed);
+}
+
+pub fn forced() -> bool {
+    FORCED.load(Ordering::Relaxed)
+}
+
+/// What the close button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Hide the window; Swarm keeps running.
+    Hide,
+    /// Let the window close, which ends the event loop.
+    Quit,
+}
+
+pub fn close_action() -> CloseAction {
+    close_action_for(stays(), forced())
+}
+
+pub fn close_action_for(stays: bool, forced: bool) -> CloseAction {
+    if stays && !forced {
+        CloseAction::Hide
+    } else {
+        CloseAction::Quit
+    }
+}
+
+/// What an explicit Quit / Exit does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitAction {
+    /// Show the confirmation first.
+    Ask,
+    /// Quit now, with no dialog.
+    QuitNow,
+}
+
+pub fn quit_action() -> QuitAction {
+    quit_action_for(stays(), forced())
+}
+
+pub fn quit_action_for(stays: bool, forced: bool) -> QuitAction {
+    if stays && !forced {
+        QuitAction::Ask
+    } else {
+        QuitAction::QuitNow
+    }
+}
+
+/// The hide / confirm / quit moves, for the tests: close hides, Quit
+/// asks, Keep running puts the dialog away, Quit Swarm ends it, and a
+/// forced quit never asks.
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Session {
+    pub stays: bool,
+    pub hidden: bool,
+    pub confirm: bool,
+    pub quit: bool,
+    pub forced: bool,
+}
+
+#[cfg(test)]
+impl Session {
+    pub fn close_clicked(&mut self) {
+        if self.quit {
+            return;
+        }
+        match close_action_for(self.stays, self.forced) {
+            CloseAction::Hide => {
+                self.hidden = true;
+                self.confirm = false;
+            }
+            CloseAction::Quit => self.quit = true,
+        }
+    }
+
+    pub fn quit_asked(&mut self) {
+        if self.quit {
+            return;
+        }
+        match quit_action_for(self.stays, self.forced) {
+            QuitAction::Ask => {
+                self.hidden = false;
+                self.confirm = true;
+            }
+            QuitAction::QuitNow => self.quit = true,
+        }
+    }
+
+    pub fn keep_running(&mut self) {
+        self.confirm = false;
+    }
+
+    pub fn confirm_quit(&mut self) {
+        if self.confirm || self.forced || !self.stays {
+            self.confirm = false;
+            self.quit = true;
+        }
+    }
+
+    pub fn os_quit(&mut self) {
+        self.forced = true;
+        self.confirm = false;
+        self.quit = true;
+    }
+
+    pub fn open(&mut self) {
+        if !self.quit {
+            self.hidden = false;
+        }
+    }
+}
+
+thread_local! {
+    static WINDOW: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) };
+    static TRAY: RefCell<Option<SwarmTray>> = const { RefCell::new(None) };
+}
+
+/// The tray, hide-on-close, and quit confirmation, on a Mac and on
+/// Windows. Held by `run` until the event loop ends, so the icon stays.
+pub fn install(ui: &AppWindow) -> Option<SwarmTray> {
+    if !stays() {
+        return None;
+    }
+    WINDOW.with(|slot| *slot.borrow_mut() = Some(ui.as_weak()));
+    listen_for_os_quit();
+    #[cfg(target_os = "macos")]
+    macos::watch_reopen(ui.as_weak());
+
+    ui.window().on_close_requested({
+        let weak = ui.as_weak();
+        move || match close_action() {
+            CloseAction::Hide => {
+                if let Some(ui) = weak.upgrade() {
+                    hide_window(&ui);
+                }
+                CloseRequestResponse::HideWindow
+            }
+            CloseAction::Quit => {
+                quit_now();
+                CloseRequestResponse::HideWindow
+            }
+        }
+    });
+
+    ui.global::<crate::App>().on_keep_running({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<crate::App>().set_quit_confirm_shown(false);
+            }
+        }
+    });
+    ui.global::<crate::App>().on_confirm_quit(|| {
+        quit_now();
+    });
+
+    match SwarmTray::new() {
+        Ok(tray) => {
+            let weak = ui.as_weak();
+            tray.on_open(move || {
+                if let Some(ui) = weak.upgrade() {
+                    show_window(&ui);
+                }
+            });
+            tray.on_quit(|| asked_to_quit());
+            if let Err(why) = tray.show() {
+                eprintln!("Swarm: the menu bar or tray icon didn't show: {why}");
+                return None;
+            }
+            TRAY.with(|slot| *slot.borrow_mut() = Some(tray.clone_strong()));
+            Some(tray)
+        }
+        Err(why) => {
+            eprintln!("Swarm: the menu bar or tray icon didn't start: {why}");
+            None
+        }
+    }
+}
+
+/// Quit, Ctrl-Q, q, or Quit Swarm in the tray: ask first on a Mac and
+/// on Windows, unless the computer is shutting down.
+pub fn asked_to_quit() {
+    match quit_action() {
+        QuitAction::QuitNow => quit_now(),
+        QuitAction::Ask => {
+            WINDOW.with(|slot| {
+                if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+                    show_window(&ui);
+                    ui.global::<crate::App>().set_quit_confirm_shown(true);
+                } else {
+                    quit_now();
+                }
+            });
+        }
+    }
+}
+
+fn quit_now() {
+    force_quit();
+    WINDOW.with(|slot| {
+        if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+            ui.global::<crate::App>().set_quit_confirm_shown(false);
+        }
+    });
+    TRAY.with(|slot| {
+        if let Some(tray) = slot.borrow_mut().take() {
+            let _ = tray.hide();
+        }
+    });
+    let _ = slint::quit_event_loop();
+}
+
+fn hide_window(ui: &AppWindow) {
+    ui.global::<crate::App>().set_quit_confirm_shown(false);
+    let _ = ui.hide();
+    crate::IN_USE.store(false, Ordering::Relaxed);
+}
+
+/// Show the window and bring it to the front: Open Swarm, a Dock click,
+/// a ringing call, a screen-share or a remote-help request.
+pub fn show_window(ui: &AppWindow) {
+    let _ = ui.show();
+    bring_to_front(ui.window());
+}
+
+pub fn surface(window: &slint::Window) {
+    if !stays() {
+        return;
+    }
+    let _ = window.show();
+    bring_to_front(window);
+}
+
+/// A call ringing, someone asking to share a screen, or a remote-help
+/// request, while the window is hidden: show it so it isn't missed.
+pub fn surface_if_needed(window: &slint::Window, ring: bool, screen: bool, control: bool) {
+    if !stays() || !(ring || screen || control) {
+        return;
+    }
+    if !window.is_visible() {
+        surface(window);
+    } else {
+        bring_to_front(window);
+    }
+}
+
+fn bring_to_front(window: &slint::Window) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use slint::winit_030::WinitWindowAccessor;
+        window.with_winit_window(|winit| {
+            winit.set_visible(true);
+            winit.set_minimized(false);
+            winit.focus_window();
+        });
+    }
+    #[cfg(target_os = "macos")]
+    macos::activate();
+    #[cfg(windows)]
+    windows::flash(window);
+    let _ = window;
+}
+
+fn listen_for_os_quit() {
+    #[cfg(unix)]
+    unix_signals();
+    #[cfg(target_os = "macos")]
+    macos::listen();
+    #[cfg(windows)]
+    windows::listen();
+}
+
+#[cfg(unix)]
+fn unix_signals() {
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn handle_signal(_: libc::c_int) {
+    force_quit();
+    let _ = slint::invoke_from_event_loop(|| {
+        quit_now();
+    });
+}
+
+/// After the window is shown: Windows session end. Dock reopen is
+/// watched from `install`.
+pub fn after_shown_window(window: &slint::Window) {
+    if !stays() {
+        return;
+    }
+    #[cfg(windows)]
+    windows::hook_session_end(window);
+    let _ = window;
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use objc2::rc::Retained;
+    use objc2::runtime::NSObject;
+    use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{NSApplication, NSWorkspace};
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
+
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+
+    pub fn activate() {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    }
+
+    pub fn listen() {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let observer = QuitObserver::new(mtm);
+        unsafe {
+            center.addObserver_selector_name_object(observer.as_ref(), sel!(powerOff:), Some(&NSString::from_str("NSWorkspaceWillPowerOffNotification")), None);
+        }
+        std::mem::forget(observer);
+    }
+
+    pub fn watch_reopen(weak: slint::Weak<AppWindow>) {
+        if WATCHING.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        REOPEN.with(|slot| *slot.borrow_mut() = Some(weak));
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let observer = ReopenObserver::new(mtm);
+        let center = NSNotificationCenter::defaultCenter();
+        unsafe {
+            center.addObserver_selector_name_object(
+                observer.as_ref(),
+                sel!(becameActive:),
+                Some(&NSString::from_str("NSApplicationDidBecomeActiveNotification")),
+                None,
+            );
+        }
+        std::mem::forget(observer);
+    }
+
+    thread_local! {
+        static REOPEN: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) };
+    }
+
+    fn reopen_if_hidden() {
+        REOPEN.with(|slot| {
+            if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+                if !ui.window().is_visible() {
+                    show_window(&ui);
+                }
+            }
+        });
+    }
+
+    struct QuitObserverIvars;
+
+    define_class!(
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = QuitObserverIvars]
+        struct QuitObserver;
+
+        unsafe impl NSObjectProtocol for QuitObserver {}
+
+        impl QuitObserver {
+            #[unsafe(method(powerOff:))]
+            fn power_off(&self, _note: &NSNotification) {
+                force_quit();
+                quit_now();
+            }
+        }
+    );
+
+    impl QuitObserver {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(QuitObserverIvars);
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    struct ReopenObserverIvars;
+
+    define_class!(
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = ReopenObserverIvars]
+        struct ReopenObserver;
+
+        unsafe impl NSObjectProtocol for ReopenObserver {}
+
+        impl ReopenObserver {
+            #[unsafe(method(becameActive:))]
+            fn became_active(&self, _note: &NSNotification) {
+                reopen_if_hidden();
+            }
+        }
+    );
+
+    impl ReopenObserver {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(ReopenObserverIvars);
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::sync::atomic::AtomicIsize;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, FlashWindowEx, GetWindowLongPtrW, SetWindowLongPtrW, FLASHWINFO, FLASHW_ALL,
+        FLASHW_TIMERNOFG, GWLP_WNDPROC, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
+
+    static OLD_PROC: AtomicIsize = AtomicIsize::new(0);
+
+    pub fn listen() {}
+
+    pub fn hook_session_end(window: &slint::Window) {
+        let handle = window.window_handle();
+        let Ok(handle) = handle.window_handle() else { return };
+        let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
+        let hwnd = h.hwnd.get() as HWND;
+        unsafe {
+            let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if prev == 0 {
+                return;
+            }
+            OLD_PROC.store(prev, Ordering::Relaxed);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, session_proc as *const () as isize);
+        }
+    }
+
+    unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION {
+            force_quit();
+            let _ = slint::invoke_from_event_loop(|| quit_now());
+        }
+        let old = OLD_PROC.load(Ordering::Relaxed);
+        if old == 0 {
+            return 0;
+        }
+        CallWindowProcW(Some(std::mem::transmute(old)), hwnd, msg, wparam, lparam)
+    }
+
+    pub fn flash(window: &slint::Window) {
+        let handle = window.window_handle();
+        let Ok(handle) = handle.window_handle() else { return };
+        let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
+        let hwnd = h.hwnd.get() as HWND;
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+            uCount: 5,
+            dwTimeout: 0,
+        };
+        unsafe {
+            FlashWindowEx(&info);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_hides_on_a_mac_and_on_windows_and_quits_elsewhere() {
+        assert_eq!(close_action_for(true, false), CloseAction::Hide);
+        assert_eq!(close_action_for(true, true), CloseAction::Quit);
+        assert_eq!(close_action_for(false, false), CloseAction::Quit);
+    }
+
+    #[test]
+    fn quit_asks_first_unless_the_computer_is_stopping() {
+        assert_eq!(quit_action_for(true, false), QuitAction::Ask);
+        assert_eq!(quit_action_for(true, true), QuitAction::QuitNow);
+        assert_eq!(quit_action_for(false, false), QuitAction::QuitNow);
+    }
+
+    #[test]
+    fn close_hides_quit_asks_keep_running_dismisses_and_quit_swarm_ends_it() {
+        let mut s = Session { stays: true, ..Default::default() };
+        s.close_clicked();
+        assert!(s.hidden && !s.quit && !s.confirm, "close hides");
+        s.open();
+        assert!(!s.hidden, "Open Swarm shows it again");
+        s.quit_asked();
+        assert!(s.confirm && !s.quit && !s.hidden, "Quit asks, and shows the window");
+        s.keep_running();
+        assert!(!s.confirm && !s.quit, "Keep running leaves Swarm going");
+        s.quit_asked();
+        s.confirm_quit();
+        assert!(s.quit && !s.confirm, "Quit Swarm ends it");
+    }
+
+    #[test]
+    fn logout_or_sigterm_quits_without_the_dialog() {
+        let mut s = Session { stays: true, hidden: true, ..Default::default() };
+        s.os_quit();
+        assert!(s.quit && !s.confirm);
+        let mut closing = Session { stays: true, forced: true, ..Default::default() };
+        closing.close_clicked();
+        assert!(closing.quit, "close during shutdown quits");
+        closing.quit_asked();
+        assert!(closing.quit && !closing.confirm);
+    }
+
+    #[test]
+    fn linux_close_still_quits() {
+        let mut s = Session { stays: false, ..Default::default() };
+        s.close_clicked();
+        assert!(s.quit && !s.hidden);
+        s = Session { stays: false, ..Default::default() };
+        s.quit_asked();
+        assert!(s.quit && !s.confirm);
+    }
+}

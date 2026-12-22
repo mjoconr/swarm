@@ -16,6 +16,7 @@ pub mod keys;
 use swarm_app::notify;
 mod offscreen;
 mod snapshot;
+mod stay;
 
 use controller::Action;
 use swarm_core::lock::Locked;
@@ -56,7 +57,7 @@ fn in_sight() -> bool {
 
 /// The window's the one in use (has the keyboard), as last drawn: on a
 /// computer, a message's sound is only made while it isn't.
-static IN_USE: AtomicBool = AtomicBool::new(true);
+pub(crate) static IN_USE: AtomicBool = AtomicBool::new(true);
 
 fn window_in_use() -> bool {
     IN_USE.load(Ordering::Relaxed)
@@ -126,14 +127,19 @@ fn notify(notice: Notice) {
 }
 use tokio::sync::{mpsc, oneshot};
 
-/// Opens the window and runs until it's closed. `cover` is the default
-/// cover rate (`swarm --cover`).
+/// Opens the window and runs until Swarm is quit. On a Mac and on
+/// Windows, closing the window hides it and the tray icon stays, so
+/// calls and messages still arrive. `cover` is the default cover rate
+/// (`swarm --cover`).
 pub fn run(cover: Option<u64>) -> anyhow::Result<()> {
     control_bar::ON_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
     let ui = AppWindow::new()?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     wheel_sizes_text(&ui);
-    run_in(ui, cover, true)
+    let tray = stay::install(&ui);
+    run_in(ui, cover, true)?;
+    drop(tray);
+    Ok(())
 }
 
 /// Ctrl and the mouse wheel make the text a size larger (up) or smaller
@@ -439,7 +445,7 @@ fn text_at(window: &slint::Window, x: f32, y: f32) -> Option<(String, usize)> {
 }
 
 /// Runs the controller with `ui` (the desktop's window or the phone's)
-/// until it's closed. `chat_shown`: whether the chat selected shows from
+/// until Swarm is quit. `chat_shown`: whether the chat selected shows from
 /// the start (the phone's opens on its list).
 fn run_in<W: ComponentHandle + 'static>(ui: W, cover: Option<u64>, chat_shown: bool) -> anyhow::Result<()>
 where
@@ -452,7 +458,16 @@ where
     help::wire(&ui);
     let _ = ACTIONS.set(tx.clone());
     runtime.spawn(controller::run(Ui::of(&ui), rx, cover, chat_shown));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     ui.run()?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        ui.show()?;
+        stay::after_shown_window(ui.window());
+        // A visible tray keeps this going after the window is hidden.
+        slint::run_event_loop()?;
+        let _ = ui.hide();
+    }
 
     let (done_tx, done_rx) = oneshot::channel();
     if tx.send(Action::Quit(done_tx)).is_ok() {
@@ -566,7 +581,7 @@ fn wire(ui: &App, tx: mpsc::UnboundedSender<Action>) {
     on!(on_new_post, | | Action::NewPost);
     on!(on_text_size, |step| Action::TextSize(step));
     ui.on_quit(|| {
-        let _ = slint::quit_event_loop();
+        stay::asked_to_quit();
     });
     ui.on_used(note_keyed);
     ui.on_open_link(|url| swarm_app::links::open(&url));

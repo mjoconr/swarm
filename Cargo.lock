@@ -6545,6 +6545,10 @@ dependencies = [
  "i-slint-backend-testing",
  "i-slint-common",
  "i-slint-core",
+ "libc",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "raw-window-handle",
  "slint",
  "slint-build",
@@ -6552,6 +6556,7 @@ dependencies = [
  "swarm-core",
  "swarm-desktop",
  "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

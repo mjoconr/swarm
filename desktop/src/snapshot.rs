@@ -1207,6 +1207,7 @@ pub fn apply(app: &App, window: &slint::Window, snap: Snapshot) {
         }
     }
     app.set_ask(snap.ask.clone());
+    crate::stay::surface_if_needed(window, snap.ask.ring_shown, snap.ask.screen_shown, !snap.call.control_asking.is_empty());
     let control = &snap.control;
     let notice = if let Some((name, paused)) = control.controller.as_ref() {
         Some(crate::control_bar::Notice {
