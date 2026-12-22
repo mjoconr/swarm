@@ -15,7 +15,7 @@ use crate::item_tree::ItemWeak;
 use crate::items::{ColorScheme, MenuEntry};
 use crate::menus::MenuVTable;
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use objc2::rc::Retained;
@@ -46,6 +46,7 @@ struct MenuActionIvars {
     self_weak: ItemWeak,
     status_item: Retained<NSStatusItem>,
     menu: RefCell<Option<Retained<NSMenu>>>,
+    popping: Cell<bool>,
 }
 
 define_class!(
@@ -71,7 +72,7 @@ define_class!(
         // the menu.
         #[unsafe(method(tray_clicked:))]
         fn tray_clicked(&self, _sender: *const objc2::runtime::AnyObject) {
-            if POPPING_MENU.with(|flag| flag.get()) {
+            if self.ivars().popping.get() {
                 return;
             }
             let has_menu = self.ivars().menu.borrow().is_some();
@@ -96,6 +97,7 @@ impl MenuAction {
             self_weak,
             status_item,
             menu: RefCell::new(None),
+            popping: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -107,17 +109,17 @@ impl MenuAction {
     fn popup_menu(&self) {
         // `performClick` can deliver the button action again; ignore that
         // nested click so the menu is not opened twice.
-        if POPPING_MENU.with(|flag| flag.replace(true)) {
+        if self.ivars().popping.replace(true) {
             return;
         }
         let menu = self.ivars().menu.borrow().clone();
         let Some(menu) = menu else {
-            POPPING_MENU.with(|flag| flag.set(false));
+            self.ivars().popping.set(false);
             return;
         };
         let status_item = &self.ivars().status_item;
         let Some(button) = status_item.button(self.mtm()) else {
-            POPPING_MENU.with(|flag| flag.set(false));
+            self.ivars().popping.set(false);
             return;
         };
         // Attach only while the menu is open so AppKit positions it under
@@ -126,12 +128,8 @@ impl MenuAction {
         status_item.setMenu(Some(&menu));
         unsafe { button.performClick(None) };
         status_item.setMenu(None);
-        POPPING_MENU.with(|flag| flag.set(false));
+        self.ivars().popping.set(false);
     }
-}
-
-thread_local! {
-    static POPPING_MENU: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 fn wants_context_menu() -> bool {
