@@ -5,7 +5,7 @@ export { App, Look, Row, ChatLine, Member, CallMember, PostItem, TransferItem, H
 
 // The menu bar (a Mac) and the notification area (Windows). Open Swarm
 // brings the window back; Quit Swarm asks first. A left click opens the
-// window on Windows; on a Mac a click opens this menu.
+// window; a right click opens this menu.
 export component SwarmTray inherits SystemTrayIcon {
     icon: @image-url("../../assets/icon/linux/64.png");
     tooltip: "Swarm";
@@ -290,6 +290,7 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (event.modifiers.control && event.text == "q") { App.quit(); return accept; }
+            if (event.modifiers.control && event.text == "w") { App.hide-window(); return accept; }
             if (event.modifiers.control && (event.text == "=" || event.text == "+")) { App.text-size(1); return accept; }
             if (event.modifiers.control && event.text == "-") { App.text-size(-1); return accept; }
             if (event.modifiers.control && event.text == "0") { App.text-size(0); return accept; }

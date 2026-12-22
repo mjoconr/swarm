@@ -1989,6 +1989,9 @@ export global App {
     in-out property <bool> quit-confirm-shown;
     callback keep-running();
     callback confirm-quit();
+    // Cmd-W on a Mac, Ctrl-W on Windows: hide the window, same as the
+    // close button. Cmd-H stays the system's own hide and keeps the Dock.
+    callback hide-window();
     // A key pressed anywhere in the window, a box being typed in too: it's
     // in use (for locking when left).
     callback used();

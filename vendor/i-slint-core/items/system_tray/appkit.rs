@@ -15,6 +15,7 @@ use crate::item_tree::ItemWeak;
 use crate::items::{ColorScheme, MenuEntry};
 use crate::menus::MenuVTable;
 
+use core::cell::RefCell;
 use core::ffi::c_void;
 
 use objc2::rc::Retained;
@@ -24,7 +25,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObject,
@@ -42,6 +44,8 @@ const MAX_DEPTH: usize = 15;
 
 struct MenuActionIvars {
     self_weak: ItemWeak,
+    status_item: Retained<NSStatusItem>,
+    menu: RefCell<Option<Retained<NSMenu>>>,
 }
 
 define_class!(
@@ -61,12 +65,20 @@ define_class!(
             activate_entry(&self.ivars().self_weak, entry_index);
         }
 
-        // Wired as the status-bar button's action. Fires only when AppKit
-        // hasn't auto-popped a menu — i.e. when no `NSMenu` is attached
-        // (which `rebuild_menu` toggles based on whether the slint menu
-        // currently has any entries).
+        // Wired as the status-bar button's action. The menu is not left
+        // attached, so AppKit delivers clicks here: a left click fires
+        // slint's `clicked`, and a right click (or Control-click) pops
+        // the menu.
         #[unsafe(method(tray_clicked:))]
         fn tray_clicked(&self, _sender: *const objc2::runtime::AnyObject) {
+            if POPPING_MENU.with(|flag| flag.get()) {
+                return;
+            }
+            let has_menu = self.ivars().menu.borrow().is_some();
+            if wants_context_menu() && has_menu {
+                self.popup_menu();
+                return;
+            }
             let Some(item_rc) = self.ivars().self_weak.upgrade() else { return };
             let Some(tray) = item_rc.downcast::<super::SystemTrayIcon>() else { return };
             tray.as_pin_ref().clicked.call(&());
@@ -75,10 +87,62 @@ define_class!(
 );
 
 impl MenuAction {
-    fn new(mtm: MainThreadMarker, self_weak: ItemWeak) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(MenuActionIvars { self_weak });
+    fn new(
+        mtm: MainThreadMarker,
+        self_weak: ItemWeak,
+        status_item: Retained<NSStatusItem>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(MenuActionIvars {
+            self_weak,
+            status_item,
+            menu: RefCell::new(None),
+        });
         unsafe { msg_send![super(this), init] }
     }
+
+    fn set_menu(&self, menu: Option<Retained<NSMenu>>) {
+        *self.ivars().menu.borrow_mut() = menu;
+    }
+
+    fn popup_menu(&self) {
+        // `performClick` can deliver the button action again; ignore that
+        // nested click so the menu is not opened twice.
+        if POPPING_MENU.with(|flag| flag.replace(true)) {
+            return;
+        }
+        let menu = self.ivars().menu.borrow().clone();
+        let Some(menu) = menu else {
+            POPPING_MENU.with(|flag| flag.set(false));
+            return;
+        };
+        let status_item = &self.ivars().status_item;
+        let Some(button) = status_item.button(self.mtm()) else {
+            POPPING_MENU.with(|flag| flag.set(false));
+            return;
+        };
+        // Attach only while the menu is open so AppKit positions it under
+        // the status item, then detach again so the next left click still
+        // reaches `tray_clicked`.
+        status_item.setMenu(Some(&menu));
+        unsafe { button.performClick(None) };
+        status_item.setMenu(None);
+        POPPING_MENU.with(|flag| flag.set(false));
+    }
+}
+
+thread_local! {
+    static POPPING_MENU: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+fn wants_context_menu() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
+        return false;
+    };
+    let kind = event.r#type();
+    kind == NSEventType::RightMouseUp
+        || kind == NSEventType::RightMouseDown
+        || event.modifierFlags().contains(NSEventModifierFlags::Control)
 }
 
 fn activate_entry(self_weak: &ItemWeak, entry_index: usize) {
@@ -207,7 +271,7 @@ impl PlatformTray {
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
 
-        let action_target = MenuAction::new(mtm, self_weak.clone());
+        let action_target = MenuAction::new(mtm, self_weak.clone(), status_item.clone());
 
         if let Some(button) = status_item.button(mtm) {
             button.setImage(Some(&image));
@@ -218,18 +282,15 @@ impl PlatformTray {
             // simply leaves no label, which is the natural default.
             let title = NSString::from_str(params.title);
             button.setTitle(&title);
-            // Route clicks back to slint's `clicked` callback. NSStatusItem
-            // only fires the button's action when no menu is attached;
-            // `rebuild_menu` toggles `setMenu` on/off based on whether the
-            // slint menu has entries, so a tray with no Menu (or one whose
-            // `if cond : Menu` is currently false) routes clicks here, while
-            // a tray with menu entries gets the standard auto-popup behavior.
-            // NSButton's default `sendActionOn` mask is `LeftMouseUp`, so the
-            // callback never fires on a right- or middle-click.
+            // Leave the menu detached so a click reaches `tray_clicked`.
+            // Left click fires slint's `clicked`; right click and
+            // Control-click pop the menu. The default mask is LeftMouseUp
+            // only, so right-up is added here.
             unsafe {
                 button.setTarget(Some(action_target.as_ref()));
                 button.setAction(Some(sel!(tray_clicked:)));
             }
+            button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
         }
 
         let observer = AppearanceObserver::new(mtm, self_weak);
@@ -252,15 +313,16 @@ impl PlatformTray {
     ) {
         entries_out.clear();
         let ns_menu = build_menu(menu, &self.action_target, self.mtm, entries_out);
-        // Detach the menu when there are no entries so AppKit forwards clicks
-        // to the button's action (which fires slint's `clicked`). An
-        // `if cond : Menu { ... }` whose condition is false reports zero
-        // entries here; on the next flip we re-attach a populated NSMenu.
+        // Keep the menu off the status item so a left click reaches
+        // `tray_clicked` (slint's `clicked`). Right click pops this menu
+        // from there. An `if cond : Menu { ... }` whose condition is false
+        // reports zero entries here.
         if entries_out.is_empty() {
-            self.status_item.setMenu(None);
+            self.action_target.set_menu(None);
         } else {
-            self.status_item.setMenu(Some(&ns_menu));
+            self.action_target.set_menu(Some(ns_menu));
         }
+        self.status_item.setMenu(None);
     }
 
     pub fn set_visible(&self, visible: bool) {

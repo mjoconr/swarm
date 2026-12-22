@@ -1,7 +1,9 @@
 //! Keep Swarm running when the window is closed, on a Mac and on
 //! Windows: the node stays online, a menu-bar or tray icon stays, and
-//! quitting asks first. Linux still quits when the window is closed.
-//! The phone apps never come here.
+//! quitting asks first. On a Mac, closing the window also hides the
+//! Dock icon (`NSApplicationActivationPolicyAccessory`); showing the
+//! window brings it back (`Regular`). Linux still quits when the
+//! window is closed. The phone apps never come here.
 
 use crate::{AppWindow, SwarmTray};
 use slint::{CloseRequestResponse, ComponentHandle};
@@ -16,6 +18,11 @@ pub fn stays() -> bool {
 
 /// Logout, shutdown, SIGTERM or SIGINT: quit at once, with no dialog.
 static FORCED: AtomicBool = AtomicBool::new(false);
+
+/// Quit was asked while the window was hidden: Keep running puts it
+/// back that way, so a cancelled Quit from the menu bar does not leave
+/// the window (and, on a Mac, the Dock icon) stuck open.
+static HIDDEN_BEFORE_QUIT: AtomicBool = AtomicBool::new(false);
 
 pub fn force_quit() {
     FORCED.store(true, Ordering::Relaxed);
@@ -78,6 +85,9 @@ pub struct Session {
     pub confirm: bool,
     pub quit: bool,
     pub forced: bool,
+    /// On a Mac, the Dock icon is showing: the window is open.
+    pub dock: bool,
+    hidden_before_quit: bool,
 }
 
 #[cfg(test)]
@@ -90,6 +100,7 @@ impl Session {
             CloseAction::Hide => {
                 self.hidden = true;
                 self.confirm = false;
+                self.dock = false;
             }
             CloseAction::Quit => self.quit = true,
         }
@@ -101,8 +112,10 @@ impl Session {
         }
         match quit_action_for(self.stays, self.forced) {
             QuitAction::Ask => {
+                self.hidden_before_quit = self.hidden;
                 self.hidden = false;
                 self.confirm = true;
+                self.dock = true;
             }
             QuitAction::QuitNow => self.quit = true,
         }
@@ -110,12 +123,18 @@ impl Session {
 
     pub fn keep_running(&mut self) {
         self.confirm = false;
+        if self.hidden_before_quit {
+            self.hidden = true;
+            self.dock = false;
+            self.hidden_before_quit = false;
+        }
     }
 
     pub fn confirm_quit(&mut self) {
         if self.confirm || self.forced || !self.stays {
             self.confirm = false;
             self.quit = true;
+            self.hidden_before_quit = false;
         }
     }
 
@@ -128,6 +147,8 @@ impl Session {
     pub fn open(&mut self) {
         if !self.quit {
             self.hidden = false;
+            self.dock = true;
+            self.hidden_before_quit = false;
         }
     }
 }
@@ -164,11 +185,16 @@ pub fn install(ui: &AppWindow) -> Option<SwarmTray> {
         }
     });
 
-    ui.global::<crate::App>().on_keep_running({
+    ui.global::<crate::App>().on_keep_running(|| {
+        keep_running();
+    });
+    ui.global::<crate::App>().on_hide_window({
         let weak = ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.global::<crate::App>().set_quit_confirm_shown(false);
+            if close_action() == CloseAction::Hide {
+                if let Some(ui) = weak.upgrade() {
+                    hide_window(&ui);
+                }
             }
         }
     });
@@ -207,6 +233,7 @@ pub fn asked_to_quit() {
         QuitAction::Ask => {
             WINDOW.with(|slot| {
                 if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+                    HIDDEN_BEFORE_QUIT.store(!ui.window().is_visible(), Ordering::Relaxed);
                     show_window(&ui);
                     ui.global::<crate::App>().set_quit_confirm_shown(true);
                 } else {
@@ -232,15 +259,33 @@ fn quit_now() {
     let _ = slint::quit_event_loop();
 }
 
+fn keep_running() {
+    WINDOW.with(|slot| {
+        if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+            ui.global::<crate::App>().set_quit_confirm_shown(false);
+            if HIDDEN_BEFORE_QUIT.swap(false, Ordering::Relaxed) {
+                hide_window(&ui);
+            }
+        }
+    });
+}
+
 fn hide_window(ui: &AppWindow) {
     ui.global::<crate::App>().set_quit_confirm_shown(false);
     let _ = ui.hide();
     crate::IN_USE.store(false, Ordering::Relaxed);
+    // Hide the window first, then drop the Dock icon: Accessory with a
+    // still-visible window would leave the window up and the Dock empty.
+    #[cfg(target_os = "macos")]
+    macos::set_dock_visible(false);
 }
 
-/// Show the window and bring it to the front: Open Swarm, a Dock click,
-/// a ringing call, a screen-share or a remote-help request.
+/// Show the window and bring it to the front: Open Swarm, a left click
+/// on the Mac menu bar icon, a Dock click, a ringing call, a
+/// screen-share or a remote-help request.
 pub fn show_window(ui: &AppWindow) {
+    #[cfg(target_os = "macos")]
+    macos::set_dock_visible(true);
     let _ = ui.show();
     bring_to_front(ui.window());
 }
@@ -249,6 +294,8 @@ pub fn surface(window: &slint::Window) {
     if !stays() {
         return;
     }
+    #[cfg(target_os = "macos")]
+    macos::set_dock_visible(true);
     let _ = window.show();
     bring_to_front(window);
 }
@@ -262,11 +309,15 @@ pub fn surface_if_needed(window: &slint::Window, ring: bool, screen: bool, contr
     if !window.is_visible() {
         surface(window);
     } else {
+        #[cfg(target_os = "macos")]
+        macos::set_dock_visible(true);
         bring_to_front(window);
     }
 }
 
 fn bring_to_front(window: &slint::Window) {
+    #[cfg(target_os = "macos")]
+    macos::set_dock_visible(true);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use slint::winit_030::WinitWindowAccessor;
@@ -325,7 +376,7 @@ mod macos {
     use objc2::rc::Retained;
     use objc2::runtime::NSObject;
     use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{NSApplication, NSWorkspace};
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWorkspace};
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
 
     static WATCHING: AtomicBool = AtomicBool::new(false);
@@ -334,6 +385,18 @@ mod macos {
         let Some(mtm) = MainThreadMarker::new() else { return };
         #[allow(deprecated)]
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    }
+
+    /// Regular shows the Dock icon; Accessory hides it while Swarm stays
+    /// in the menu bar. Called on the main thread with the rest of the UI.
+    pub fn set_dock_visible(visible: bool) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let policy = if visible {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        let _ = NSApplication::sharedApplication(mtm).setActivationPolicy(policy);
     }
 
     pub fn listen() {
@@ -513,16 +576,32 @@ mod tests {
     fn close_hides_quit_asks_keep_running_dismisses_and_quit_swarm_ends_it() {
         let mut s = Session { stays: true, ..Default::default() };
         s.close_clicked();
-        assert!(s.hidden && !s.quit && !s.confirm, "close hides");
+        assert!(s.hidden && !s.quit && !s.confirm && !s.dock, "close hides");
         s.open();
-        assert!(!s.hidden, "Open Swarm shows it again");
+        assert!(!s.hidden && s.dock, "Open Swarm shows it again");
         s.quit_asked();
-        assert!(s.confirm && !s.quit && !s.hidden, "Quit asks, and shows the window");
+        assert!(s.confirm && !s.quit && !s.hidden && s.dock, "Quit asks, and shows the window");
         s.keep_running();
-        assert!(!s.confirm && !s.quit, "Keep running leaves Swarm going");
+        assert!(!s.confirm && !s.quit && !s.hidden, "Keep running leaves Swarm going");
         s.quit_asked();
         s.confirm_quit();
         assert!(s.quit && !s.confirm, "Quit Swarm ends it");
+    }
+
+    #[test]
+    fn quit_from_the_menu_bar_while_hidden_asks_and_keep_running_hides_again() {
+        let mut s = Session { stays: true, dock: true, ..Default::default() };
+        s.close_clicked();
+        assert!(s.hidden && !s.dock, "close hides the window and the Dock icon");
+        s.quit_asked();
+        assert!(s.confirm && !s.hidden && s.dock, "Quit shows the window so the dialog can be used");
+        s.keep_running();
+        assert!(!s.confirm && !s.quit && s.hidden && !s.dock, "Keep running hides it again");
+        s.open();
+        s.close_clicked();
+        s.quit_asked();
+        s.confirm_quit();
+        assert!(s.quit && !s.confirm, "Quit Swarm still ends it");
     }
 
     #[test]
