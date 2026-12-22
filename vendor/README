@@ -22,7 +22,11 @@ changes:
   its menu attached, so a left click fires SystemTrayIcon.clicked (Swarm
   opens the window) and a right click or Control-click pops the menu
   (Open Swarm, Quit Swarm). Windows already did left-click vs right-click
-  this way.
+  this way. Hiding the item is not done with setVisible(false): on
+  macOS 26 that writes NSStatusItem VisibleCC Item-0 = 0 to the app's
+  defaults and the next launch keeps the menu bar icon hidden. Showing
+  clears that persisted hide and sets the item visible; teardown removes
+  the item.
 Tests: desktop's a_chat_line_with_a_link_dragged_over_is_copied and
 on_the_phone_a_link_opens_and_its_line_still_copies.
 

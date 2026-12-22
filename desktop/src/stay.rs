@@ -16,6 +16,24 @@ pub fn stays() -> bool {
     cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
+/// On a Mac, quitting must not hide the status item. `setVisible(false)`
+/// is persisted by AppKit as `NSStatusItem VisibleCC Item-0 = 0`, and
+/// the next launch keeps the menu bar icon hidden. Dropping the tray
+/// removes the item instead.
+pub fn hide_tray_on_quit() -> bool {
+    hide_tray_on_quit_for(cfg!(target_os = "macos"))
+}
+
+pub fn hide_tray_on_quit_for(macos: bool) -> bool {
+    !macos
+}
+
+/// AppKit visibility defaults that a previous Swarm left hidden.
+#[cfg(test)]
+pub fn hidden_status_item_defaults_key(key: &str, value_is_false: bool) -> bool {
+    value_is_false && key.starts_with("NSStatusItem Visible")
+}
+
 /// Logout, shutdown, SIGTERM or SIGINT: quit at once, with no dialog.
 static FORCED: AtomicBool = AtomicBool::new(false);
 
@@ -253,7 +271,12 @@ fn quit_now() {
     });
     TRAY.with(|slot| {
         if let Some(tray) = slot.borrow_mut().take() {
-            let _ = tray.hide();
+            if hide_tray_on_quit() {
+                let _ = tray.hide();
+            }
+            // On a Mac, drop the tray so PlatformTray::Drop removes the
+            // status item. hide() would call setVisible(false), which
+            // macOS 26 persists and then hides the icon on the next launch.
         }
     });
     let _ = slint::quit_event_loop();
@@ -624,5 +647,19 @@ mod tests {
         s = Session { stays: false, ..Default::default() };
         s.quit_asked();
         assert!(s.quit && !s.confirm);
+    }
+
+    #[test]
+    fn macos_quit_removes_the_status_item_instead_of_hiding_it() {
+        assert!(!hide_tray_on_quit_for(true), "hiding persists VisibleCC = 0 on macOS 26");
+        assert!(hide_tray_on_quit_for(false), "Windows still hides the tray icon on quit");
+    }
+
+    #[test]
+    fn persisted_hidden_status_item_defaults_are_recognised() {
+        assert!(hidden_status_item_defaults_key("NSStatusItem VisibleCC Item-0", true));
+        assert!(hidden_status_item_defaults_key("NSStatusItem Visible Item-0", true));
+        assert!(!hidden_status_item_defaults_key("NSStatusItem VisibleCC Item-0", false));
+        assert!(!hidden_status_item_defaults_key("NSStatusItem Preferred Position Item-0", true));
     }
 }

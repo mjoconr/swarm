@@ -472,6 +472,7 @@ features = [
     "NSData",
     "NSDictionary",
     "NSKeyValueObserving",
+    "NSUserDefaults",
     "NSString",
     "NSGeometry",
     "NSObjCRuntime",
