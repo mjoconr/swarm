@@ -459,6 +459,7 @@ features = [
     "NSMenuItem",
     "NSApplication",
     "NSAppearance",
+    "NSEvent",
     "objc2-core-foundation",
 ]
 default-features = false
@@ -471,6 +472,7 @@ features = [
     "NSData",
     "NSDictionary",
     "NSKeyValueObserving",
+    "NSUserDefaults",
     "NSString",
     "NSGeometry",
     "NSObjCRuntime",

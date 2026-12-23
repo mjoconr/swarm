@@ -15,6 +15,8 @@ use crate::item_tree::ItemWeak;
 use crate::items::{ColorScheme, MenuEntry};
 use crate::menus::MenuVTable;
 
+use alloc::string::ToString;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use objc2::rc::Retained;
@@ -24,15 +26,48 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObject,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSSize, NSString, ns_string,
+    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSSize, NSString, NSUserDefaults,
+    ns_string,
 };
 
 // Mirror the other backends' depth cap to protect against accidental infinite menu trees.
 const MAX_DEPTH: usize = 15;
+
+/// AppKit stores a status item's visibility under keys such as
+/// `NSStatusItem VisibleCC Item-0` (macOS 26) or `NSStatusItem Visible Item-0`.
+/// `setVisible(false)` writes `0` there, and the next launch honours that
+/// and keeps the menu bar icon hidden.
+fn is_hidden_status_item_visibility(key: &str, value_is_false: bool) -> bool {
+    value_is_false && key.starts_with("NSStatusItem Visible")
+}
+
+fn forget_hidden_status_item_defaults() {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let dict = defaults.dictionaryRepresentation();
+    let mut hidden = std::vec::Vec::new();
+    for key in dict.keys() {
+        let name = key.to_string();
+        let value_is_false = defaults.objectForKey(&key).is_some() && !defaults.boolForKey(&key);
+        if is_hidden_status_item_visibility(&name, value_is_false) {
+            hidden.push(key);
+        }
+    }
+    for key in hidden {
+        defaults.removeObjectForKey(&key);
+    }
+}
+
+fn show_status_item(status_item: &NSStatusItem) {
+    // Clear a persisted hide first: v4.0.15 wrote `VisibleCC Item-0 = 0`
+    // on quit, and a later launch otherwise starts with the icon gone.
+    forget_hidden_status_item_defaults();
+    status_item.setVisible(true);
+}
 
 // ---------------------------------------------------------------------------
 // MenuAction: the ObjC target object attached to every NSMenuItem. The menu
@@ -42,6 +77,9 @@ const MAX_DEPTH: usize = 15;
 
 struct MenuActionIvars {
     self_weak: ItemWeak,
+    status_item: Retained<NSStatusItem>,
+    menu: RefCell<Option<Retained<NSMenu>>>,
+    popping: Cell<bool>,
 }
 
 define_class!(
@@ -61,12 +99,20 @@ define_class!(
             activate_entry(&self.ivars().self_weak, entry_index);
         }
 
-        // Wired as the status-bar button's action. Fires only when AppKit
-        // hasn't auto-popped a menu — i.e. when no `NSMenu` is attached
-        // (which `rebuild_menu` toggles based on whether the slint menu
-        // currently has any entries).
+        // Wired as the status-bar button's action. The menu is not left
+        // attached, so AppKit delivers clicks here: a left click fires
+        // slint's `clicked`, and a right click (or Control-click) pops
+        // the menu.
         #[unsafe(method(tray_clicked:))]
         fn tray_clicked(&self, _sender: *const objc2::runtime::AnyObject) {
+            if self.ivars().popping.get() {
+                return;
+            }
+            let has_menu = self.ivars().menu.borrow().is_some();
+            if wants_context_menu() && has_menu {
+                self.popup_menu();
+                return;
+            }
             let Some(item_rc) = self.ivars().self_weak.upgrade() else { return };
             let Some(tray) = item_rc.downcast::<super::SystemTrayIcon>() else { return };
             tray.as_pin_ref().clicked.call(&());
@@ -75,10 +121,59 @@ define_class!(
 );
 
 impl MenuAction {
-    fn new(mtm: MainThreadMarker, self_weak: ItemWeak) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(MenuActionIvars { self_weak });
+    fn new(
+        mtm: MainThreadMarker,
+        self_weak: ItemWeak,
+        status_item: Retained<NSStatusItem>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(MenuActionIvars {
+            self_weak,
+            status_item,
+            menu: RefCell::new(None),
+            popping: Cell::new(false),
+        });
         unsafe { msg_send![super(this), init] }
     }
+
+    fn set_menu(&self, menu: Option<Retained<NSMenu>>) {
+        *self.ivars().menu.borrow_mut() = menu;
+    }
+
+    fn popup_menu(&self) {
+        // `performClick` can deliver the button action again; ignore that
+        // nested click so the menu is not opened twice.
+        if self.ivars().popping.replace(true) {
+            return;
+        }
+        let menu = self.ivars().menu.borrow().clone();
+        let Some(menu) = menu else {
+            self.ivars().popping.set(false);
+            return;
+        };
+        let status_item = &self.ivars().status_item;
+        let Some(button) = status_item.button(self.mtm()) else {
+            self.ivars().popping.set(false);
+            return;
+        };
+        // Attach only while the menu is open so AppKit positions it under
+        // the status item, then detach again so the next left click still
+        // reaches `tray_clicked`.
+        status_item.setMenu(Some(&menu));
+        unsafe { button.performClick(None) };
+        status_item.setMenu(None);
+        self.ivars().popping.set(false);
+    }
+}
+
+fn wants_context_menu() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
+        return false;
+    };
+    let kind = event.r#type();
+    kind == NSEventType::RightMouseUp
+        || kind == NSEventType::RightMouseDown
+        || event.modifierFlags().contains(NSEventModifierFlags::Control)
 }
 
 fn activate_entry(self_weak: &ItemWeak, entry_index: usize) {
@@ -204,10 +299,14 @@ impl PlatformTray {
 
         let image = image_to_nsimage(params.icon)?;
 
+        // Drop a persisted hide before AppKit creates the item, otherwise
+        // macOS 26 starts it hidden from `NSStatusItem VisibleCC Item-0`.
+        forget_hidden_status_item_defaults();
+
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
 
-        let action_target = MenuAction::new(mtm, self_weak.clone());
+        let action_target = MenuAction::new(mtm, self_weak.clone(), status_item.clone());
 
         if let Some(button) = status_item.button(mtm) {
             button.setImage(Some(&image));
@@ -218,18 +317,15 @@ impl PlatformTray {
             // simply leaves no label, which is the natural default.
             let title = NSString::from_str(params.title);
             button.setTitle(&title);
-            // Route clicks back to slint's `clicked` callback. NSStatusItem
-            // only fires the button's action when no menu is attached;
-            // `rebuild_menu` toggles `setMenu` on/off based on whether the
-            // slint menu has entries, so a tray with no Menu (or one whose
-            // `if cond : Menu` is currently false) routes clicks here, while
-            // a tray with menu entries gets the standard auto-popup behavior.
-            // NSButton's default `sendActionOn` mask is `LeftMouseUp`, so the
-            // callback never fires on a right- or middle-click.
+            // Leave the menu detached so a click reaches `tray_clicked`.
+            // Left click fires slint's `clicked`; right click and
+            // Control-click pop the menu. The default mask is LeftMouseUp
+            // only, so right-up is added here.
             unsafe {
                 button.setTarget(Some(action_target.as_ref()));
                 button.setAction(Some(sel!(tray_clicked:)));
             }
+            button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
         }
 
         let observer = AppearanceObserver::new(mtm, self_weak);
@@ -242,6 +338,8 @@ impl PlatformTray {
             );
         }
 
+        show_status_item(&status_item);
+
         Ok(Self { status_item, action_target, appearance_observer: observer, mtm })
     }
 
@@ -252,21 +350,26 @@ impl PlatformTray {
     ) {
         entries_out.clear();
         let ns_menu = build_menu(menu, &self.action_target, self.mtm, entries_out);
-        // Detach the menu when there are no entries so AppKit forwards clicks
-        // to the button's action (which fires slint's `clicked`). An
-        // `if cond : Menu { ... }` whose condition is false reports zero
-        // entries here; on the next flip we re-attach a populated NSMenu.
+        // Keep the menu off the status item so a left click reaches
+        // `tray_clicked` (slint's `clicked`). Right click pops this menu
+        // from there. An `if cond : Menu { ... }` whose condition is false
+        // reports zero entries here.
         if entries_out.is_empty() {
-            self.status_item.setMenu(None);
+            self.action_target.set_menu(None);
         } else {
-            self.status_item.setMenu(Some(&ns_menu));
+            self.action_target.set_menu(Some(ns_menu));
         }
+        self.status_item.setMenu(None);
     }
 
     pub fn set_visible(&self, visible: bool) {
-        // NSStatusItem has a real visibility toggle since macOS 10.12, so unlike
-        // the SNI/ksni backend we don't need to deregister and respawn.
-        self.status_item.setVisible(visible);
+        if visible {
+            show_status_item(&self.status_item);
+        }
+        // Do not call setVisible(false). On macOS 26 that writes
+        // `NSStatusItem VisibleCC Item-0 = 0` to NSUserDefaults, and the
+        // next launch keeps the menu bar icon hidden. Teardown removes
+        // the item in Drop instead.
     }
 
     pub fn set_icon(&self, icon: &Image) {
@@ -301,8 +404,23 @@ impl Drop for PlatformTray {
                 ns_string!("button.effectiveAppearance"),
             );
         }
+        // Remove the item rather than hiding it: hiding persists
+        // `NSStatusItem VisibleCC Item-0 = 0` on macOS 26.
         let status_bar = NSStatusBar::systemStatusBar();
         status_bar.removeStatusItem(&self.status_item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hidden_status_item_visibility;
+
+    #[test]
+    fn hidden_status_item_defaults_are_recognised() {
+        assert!(is_hidden_status_item_visibility("NSStatusItem VisibleCC Item-0", true));
+        assert!(is_hidden_status_item_visibility("NSStatusItem Visible Item-0", true));
+        assert!(!is_hidden_status_item_visibility("NSStatusItem VisibleCC Item-0", false));
+        assert!(!is_hidden_status_item_visibility("NSStatusItem Preferred Position Item-0", true));
     }
 }
 
