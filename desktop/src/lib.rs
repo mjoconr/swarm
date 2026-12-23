@@ -129,9 +129,10 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Opens the window and runs until Swarm is quit. On a Mac and on
 /// Windows, closing the window hides it and the tray icon stays, so
-/// calls and messages still arrive. On a Mac the Dock icon hides too,
-/// until the window is opened again. `cover` is the default cover rate
-/// (`swarm --cover`).
+/// calls and messages still arrive. A left click on that icon hides
+/// the window if it is open, and shows it otherwise. On a Mac the Dock
+/// icon hides too, until the window is opened again. `cover` is the
+/// default cover rate (`swarm --cover`).
 pub fn run(cover: Option<u64>) -> anyhow::Result<()> {
     control_bar::ON_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
     let ui = AppWindow::new()?;
