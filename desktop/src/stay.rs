@@ -2,8 +2,10 @@
 //! Windows: the node stays online, a menu-bar or tray icon stays, and
 //! quitting asks first. On a Mac, closing the window also hides the
 //! Dock icon (`NSApplicationActivationPolicyAccessory`); showing the
-//! window brings it back (`Regular`). Linux still quits when the
-//! window is closed. The phone apps never come here.
+//! window brings it back (`Regular`). A left click on the menu bar or
+//! tray icon hides the window if it is open, and shows it otherwise.
+//! Linux still quits when the window is closed. The phone apps never
+//! come here.
 
 use crate::{AppWindow, SwarmTray};
 use slint::{CloseRequestResponse, ComponentHandle};
@@ -92,6 +94,33 @@ pub fn quit_action_for(stays: bool, forced: bool) -> QuitAction {
     }
 }
 
+/// What a left click on the menu bar or tray icon does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayClick {
+    /// Hide the window, the same as the close button.
+    Hide,
+    /// Show the window and bring it to the front.
+    Show,
+}
+
+/// A left click hides an open window, and shows it when it is hidden
+/// or minimised. `open_when_activated` is the Mac's: clicking the menu
+/// bar icon can activate Swarm first, which shows a hidden window
+/// before the click arrives. The click then uses whether the window
+/// was open at that activation, so a click still toggles.
+pub fn tray_click_action(window_open: bool, open_when_activated: Option<bool>) -> TrayClick {
+    if open_when_activated.unwrap_or(window_open) {
+        TrayClick::Hide
+    } else {
+        TrayClick::Show
+    }
+}
+
+/// The window is on screen and not minimised.
+pub fn window_is_open(visible: bool, minimized: bool) -> bool {
+    visible && !minimized
+}
+
 /// The hide / confirm / quit moves, for the tests: close hides, Quit
 /// asks, Keep running puts the dialog away, Quit Swarm ends it, and a
 /// forced quit never asks.
@@ -169,6 +198,19 @@ impl Session {
             self.hidden_before_quit = false;
         }
     }
+
+    /// Left click on the menu bar or tray icon: hide if the window is
+    /// open, otherwise show it. Open Swarm in the menu still always
+    /// opens.
+    pub fn tray_clicked(&mut self) {
+        if self.quit {
+            return;
+        }
+        match tray_click_action(!self.hidden, None) {
+            TrayClick::Hide => self.close_clicked(),
+            TrayClick::Show => self.open(),
+        }
+    }
 }
 
 thread_local! {
@@ -223,9 +265,17 @@ pub fn install(ui: &AppWindow) -> Option<SwarmTray> {
     match SwarmTray::new() {
         Ok(tray) => {
             let weak = ui.as_weak();
-            tray.on_open(move || {
+            tray.on_open({
+                let weak = weak.clone();
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        show_window(&ui);
+                    }
+                }
+            });
+            tray.on_toggle(move || {
                 if let Some(ui) = weak.upgrade() {
-                    show_window(&ui);
+                    toggle_window(&ui);
                 }
             });
             tray.on_quit(|| asked_to_quit());
@@ -303,9 +353,23 @@ fn hide_window(ui: &AppWindow) {
     macos::set_dock_visible(false);
 }
 
+/// Left click on the menu bar or tray icon: hide the window if it is
+/// open, otherwise show it. Open Swarm in the menu still always shows.
+fn toggle_window(ui: &AppWindow) {
+    let open = window_is_open(ui.window().is_visible(), ui.window().is_minimized());
+    #[cfg(target_os = "macos")]
+    let open_when_activated = macos::take_activate_open();
+    #[cfg(not(target_os = "macos"))]
+    let open_when_activated = None;
+    match tray_click_action(open, open_when_activated) {
+        TrayClick::Hide => hide_window(ui),
+        TrayClick::Show => show_window(ui),
+    }
+}
+
 /// Show the window and bring it to the front: Open Swarm, a left click
-/// on the Mac menu bar icon, a Dock click, a ringing call, a
-/// screen-share or a remote-help request.
+/// on the Mac menu bar icon when the window is hidden, a Dock click, a
+/// ringing call, a screen-share or a remote-help request.
 pub fn show_window(ui: &AppWindow) {
     #[cfg(target_os = "macos")]
     macos::set_dock_visible(true);
@@ -455,9 +519,29 @@ mod macos {
         static REOPEN: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) };
     }
 
+    thread_local! {
+        /// Whether the window was open when Swarm last became active,
+        /// so a menu bar click that follows can still toggle.
+        static ACTIVATE_OPEN: RefCell<Option<(std::time::Instant, bool)>> = const { RefCell::new(None) };
+    }
+
+    const ACTIVATE_CLICK: std::time::Duration = std::time::Duration::from_millis(750);
+
+    fn note_activate_open(open: bool) {
+        ACTIVATE_OPEN.with(|slot| *slot.borrow_mut() = Some((std::time::Instant::now(), open)));
+    }
+
+    pub fn take_activate_open() -> Option<bool> {
+        ACTIVATE_OPEN.with(|slot| {
+            let taken = slot.borrow_mut().take()?;
+            (taken.0.elapsed() <= ACTIVATE_CLICK).then_some(taken.1)
+        })
+    }
+
     fn reopen_if_hidden() {
         REOPEN.with(|slot| {
             if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+                note_activate_open(window_is_open(ui.window().is_visible(), ui.window().is_minimized()));
                 if !ui.window().is_visible() {
                     show_window(&ui);
                 }
@@ -661,5 +745,35 @@ mod tests {
         assert!(hidden_status_item_defaults_key("NSStatusItem Visible Item-0", true));
         assert!(!hidden_status_item_defaults_key("NSStatusItem VisibleCC Item-0", false));
         assert!(!hidden_status_item_defaults_key("NSStatusItem Preferred Position Item-0", true));
+    }
+
+    #[test]
+    fn tray_left_click_hides_an_open_window_and_shows_a_hidden_or_minimised_one() {
+        assert!(window_is_open(true, false));
+        assert!(!window_is_open(true, true), "minimised counts as closed");
+        assert!(!window_is_open(false, false));
+        assert_eq!(tray_click_action(true, None), TrayClick::Hide);
+        assert_eq!(tray_click_action(false, None), TrayClick::Show);
+        assert_eq!(
+            tray_click_action(true, Some(false)),
+            TrayClick::Show,
+            "Mac activate may show a hidden window before the click arrives"
+        );
+        assert_eq!(tray_click_action(true, Some(true)), TrayClick::Hide);
+    }
+
+    #[test]
+    fn tray_left_click_toggles_the_window_and_open_swarm_always_shows_it() {
+        let mut s = Session { stays: true, dock: true, ..Default::default() };
+        s.tray_clicked();
+        assert!(s.hidden && !s.dock, "left click hides an open window");
+        s.tray_clicked();
+        assert!(!s.hidden && s.dock, "left click shows it again");
+        s.tray_clicked();
+        s.open();
+        assert!(!s.hidden && s.dock, "Open Swarm still brings the window back");
+        s.quit_asked();
+        s.keep_running();
+        assert!(!s.confirm && !s.quit && !s.hidden, "Keep running still leaves Swarm going");
     }
 }

@@ -4,14 +4,15 @@ export { PhoneWindow } from "phone.slint";
 export { App, Look, Row, ChatLine, Member, CallMember, PostItem, TransferItem, Hint, Detail, Roles, Pane, Panes, Setting, Answer, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, KeyCommand, HelpRow, HelpBlock, HelpKind } from "parts.slint";
 
 // The menu bar (a Mac) and the notification area (Windows). Open Swarm
-// brings the window back; Quit Swarm asks first. A left click opens the
-// window; a right click opens this menu.
+// brings the window back; Quit Swarm asks first. A left click shows the
+// window, or hides it if it is already open; a right click opens this menu.
 export component SwarmTray inherits SystemTrayIcon {
     icon: @image-url("../../assets/icon/linux/64.png");
     tooltip: "Swarm";
     callback open();
+    callback toggle();
     callback quit();
-    clicked => { root.open(); }
+    clicked => { root.toggle(); }
     Menu {
         MenuItem {
             title: "Open Swarm";
