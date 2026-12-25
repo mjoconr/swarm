@@ -33,9 +33,11 @@ opt-level = 3
 strip = "symbols"
 
 # Slint's Android backend with its keyboard input fixed, Slint's styled
-# text passing on what isn't a link, and QUIC's probes kept coming while a
-# link's gone (see vendor/README).
+# text passing on what isn't a link, QUIC's probes kept coming while a
+# link's gone, and AccessKit's Mac adapter leaving AppKit's Touch Bar
+# observers in place when a window is dropped (see vendor/README).
 [patch.crates-io]
 i-slint-core = { path = "vendor/i-slint-core" }
 i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-activity" }
 quinn-proto = { path = "vendor/quinn-proto" }
+accesskit_macos = { path = "vendor/accesskit_macos" }

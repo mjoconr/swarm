@@ -405,13 +405,30 @@ pub fn show_startup_splash() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Put the splash away and keep the window. Dropping a Slint window on
+/// a Mac tears down AccessKit's subclass of the content view while
+/// AppKit's Touch Bar finder still has KVO observers on it; the next
+/// display cycle then crashes in `_NSTouchBarFinderObservation`. The
+/// main window is kept the same way when it is closed.
 pub fn hide_startup_splash() {
     cancel_hide_timer();
     SPLASH.with(|slot| {
-        if let Some(splash) = slot.borrow_mut().take() {
+        if let Some(splash) = slot.borrow().as_ref() {
             let _ = splash.hide();
         }
     });
+}
+
+/// The splash window is still held, shown or hidden.
+#[cfg(any(test, feature = "ui-tests"))]
+pub fn splash_window_held() -> bool {
+    SPLASH.with(|slot| slot.borrow().is_some())
+}
+
+/// The splash is on screen.
+#[cfg(any(test, feature = "ui-tests"))]
+pub fn splash_window_visible() -> bool {
+    SPLASH.with(|slot| slot.borrow().as_ref().is_some_and(|splash| splash.window().is_visible()))
 }
 
 /// A snapshot reached the window: first-time setup and unlocking keep
@@ -1150,5 +1167,21 @@ mod tests {
         assert_eq!(splash_hold(start, start), SPLASH_LEAST);
         assert_eq!(splash_hold(start, start + SPLASH_LEAST), SPLASH_READY);
         assert_eq!(splash_hold(start, start + Duration::from_secs(5)), SPLASH_READY);
+    }
+
+    /// AccessKit 0.26.3 reset the view's class on every drop. After
+    /// AppKit's Touch Bar finder has observed the view, that crashes
+    /// the next display cycle. The vendored adapter resets only while
+    /// the class is still AccessKit's.
+    #[test]
+    fn accesskit_drop_leaves_kvo_observers_in_place() {
+        let src = include_str!("../../vendor/accesskit_macos/src/subclass.rs");
+        let drop = src.split("impl Drop for SubclassingAdapter").nth(1).expect("SubclassingAdapter::drop");
+        assert!(drop.contains("is_our_subclass"), "drop must see whether KVO has subclassed the view");
+        assert!(drop.contains("runtime_class"), "drop must read the real class, not KVO's hidden one");
+        assert!(
+            !drop.contains("unsafe { object_setClass(view as *mut _, (prev_class as *const AnyClass).cast()) };"),
+            "drop must not always reset the view's class"
+        );
     }
 }
