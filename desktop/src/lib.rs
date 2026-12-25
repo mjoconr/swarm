@@ -131,14 +131,18 @@ use tokio::sync::{mpsc, oneshot};
 /// Windows, closing the window hides it and the tray icon stays, so
 /// calls and messages still arrive. A left click on that icon hides
 /// the window if it is open, and shows it otherwise. On a Mac the Dock
-/// icon hides too, until the window is opened again. `cover` is the
-/// default cover rate (`swarm --cover`).
+/// icon hides too, until the window is opened again. A launch or
+/// restart shows a short splash first; if Swarm can open by itself it
+/// then drops back to the menu bar or tray. `cover` is the default
+/// cover rate (`swarm --cover`).
 pub fn run(cover: Option<u64>) -> anyhow::Result<()> {
     control_bar::ON_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
     let ui = AppWindow::new()?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     wheel_sizes_text(&ui);
     let tray = stay::install(&ui);
+    stay::begin_startup(&ui, tray.is_some());
+    stay::show_startup_splash()?;
     run_in(ui, cover, true)?;
     drop(tray);
     Ok(())
@@ -464,11 +468,19 @@ where
     ui.run()?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        ui.show()?;
-        stay::after_shown_window(ui.window());
+        if stay::holding_for_startup() {
+            // Splash is already up; the main window stays closed until
+            // starting finishes or someone asks for it.
+        } else if !ui.window().is_visible() {
+            ui.show()?;
+            stay::after_shown_window(ui.window());
+        } else {
+            stay::after_shown_window(ui.window());
+        }
         // A visible tray keeps this going after the window is hidden.
         slint::run_event_loop()?;
         let _ = ui.hide();
+        stay::hide_startup_splash();
     }
 
     let (done_tx, done_rx) = oneshot::channel();
