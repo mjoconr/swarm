@@ -3,6 +3,7 @@
 //! written as explicit gaps: links, the ringtone, notifications, and
 //! CallKit. Call audio is a VoiceProcessingIO unit and video is
 //! VideoToolbox, both in `swarm-app`. The camera is AVFoundation.
+//! Screen sharing is ReplayKit.
 //!
 //! On any other system the binary only says how to build the real one.
 

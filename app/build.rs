@@ -51,9 +51,10 @@ fn main() {
             sdk,
             &["-target", &clang_target],
             "swarm_ios",
-            &["camera_ios", "clipboard_ios", "audio_ios", "video_ios"],
-            &["AVFoundation", "AVFAudio", "Accelerate", "AudioToolbox", "CoreAudio", "CoreMedia", "CoreVideo", "Foundation", "UIKit", "VideoToolbox"],
+            &["camera_ios", "clipboard_ios", "audio_ios", "video_ios", "screen_ios"],
+            &["AVFoundation", "AVFAudio", "Accelerate", "AudioToolbox", "CoreAudio", "CoreMedia", "CoreVideo", "Foundation", "ImageIO", "ReplayKit", "UIKit", "VideoToolbox"],
         );
+        build_ios_screen_support(sdk, &clang_target);
     }
 }
 
@@ -72,6 +73,43 @@ fn ios_clang_target(rust_target: &str) -> (&'static str, String) {
     };
     let clang = if simulator { format!("{arch}-apple-ios16.0-simulator") } else { format!("{arch}-apple-ios16.0") };
     (if simulator { "iphonesimulator" } else { "iphoneos" }, clang)
+}
+
+/// ReplayKit frame conversion and App Group names live in `ios/`, shared
+/// with the Broadcast Upload Extension. Compile them into the app too.
+fn build_ios_screen_support(sdk: &str, clang_target: &str) {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let mut objects = Vec::new();
+    for name in ["screen_frame", "screen_ipc"] {
+        let source = format!("../ios/{name}.m");
+        println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rerun-if-changed=../ios/{name}.h");
+        let object = out.join(format!("{name}.o"));
+        let status = Command::new("xcrun")
+            .args(["--sdk", sdk, "clang"])
+            .args(["-target", clang_target, "-fobjc-arc", "-fblocks", "-O2", "-Werror=unguarded-availability", "-I", "../ios", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .expect("starting Apple clang");
+        assert!(status.success(), "compiling {source} failed");
+        objects.push(object);
+    }
+    println!("cargo:rerun-if-changed=../ios/screen_ipc.h");
+    println!("cargo:rerun-if-changed=../ios/screen_frame.h");
+    let status = Command::new("xcrun")
+        .args(["--sdk", sdk, "libtool", "-static", "-o"])
+        .arg(out.join("libswarm_ios_screen.a"))
+        .args(&objects)
+        .status()
+        .expect("starting Apple libtool");
+    assert!(status.success(), "archiving the iOS screen support code failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=swarm_ios_screen");
 }
 
 fn build_apple(sdk: &str, target_args: &[&str], library: &str, sources: &[&str], frameworks: &[&str]) {

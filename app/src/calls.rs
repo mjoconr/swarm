@@ -2148,9 +2148,9 @@ impl Calls {
                     }
                     None => {}
                 }
-                if video.screen.as_ref().and_then(Screen::ended).is_some() {
+                if let Some(why) = video.screen.as_ref().and_then(Screen::ended) {
                     video.stop_sharing();
-                    return Some(Note::info("your desktop stopped sharing your screen"));
+                    return Some(Note::info(why));
                 }
             }
         }
@@ -2334,7 +2334,11 @@ impl Calls {
                 Ok(true) => shared_now = true,
                 Ok(false) => {
                     active.pending_allow = Some(key);
-                    return Some(Note::info(format!("your desktop is asking which screen to share with {name} — it remembers the choice next time")));
+                    return Some(Note::info(if cfg!(target_os = "ios") {
+                        format!("tap Start Broadcast to share this iPhone's screen with {name}")
+                    } else {
+                        format!("your desktop is asking which screen to share with {name} — it remembers the choice next time")
+                    }));
                 }
                 Err(why) => {
                     active.control.refuse_because(key, &format!("their screen couldn't be shared: {why}"));
@@ -2406,7 +2410,11 @@ impl Calls {
         }
         Some(match video.share_screen() {
             Ok(true) => sharing_note(&active.peer_name),
-            Ok(false) => Note::info("choose what to share in your desktop's dialog..."),
+            Ok(false) => Note::info(if cfg!(target_os = "ios") {
+                "tap Start Broadcast to share this iPhone's screen..."
+            } else {
+                "choose what to share in your desktop's dialog..."
+            }),
             Err(why) => Note::error(format!("couldn't share your screen: {why}")),
         })
     }

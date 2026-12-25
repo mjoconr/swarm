@@ -69,6 +69,27 @@ works while the app is open.
    the bundle id. The target's entitlements file is `Swarm.entitlements`,
    which is what lets the phone keep a remembered passphrase.
 
+   Screen sharing of the whole phone needs two more things, once, on a
+   paid team:
+
+   1. Select the **SwarmBroadcast** target. Signing & Capabilities:
+      automatic signing, the same team, bundle id
+      `net.pineview.swarm.Broadcast`.
+   2. On **Swarm** and on **SwarmBroadcast**, add the App Groups
+      capability if Xcode has not already, and tick
+      `group.net.pineview.swarm`. That id is `group.` plus the app's
+      bundle id. If you change `SWARM_IOS_BUNDLE_ID`, change the group
+      and the extension id (`<bundle id>.Broadcast`) to match.
+   3. If Xcode asks to register the App Group or the extra App ID,
+      allow it. A free personal team cannot create App Groups. On that
+      team, remove the App Groups capability from both targets. Share
+      screen then shares only Swarm's own screen, and only while Swarm
+      is open.
+
+   After installing, tap Share screen, then Start Broadcast. iOS shows
+   a red status bar while the phone is sharing. Stop from Swarm, or
+   tap that bar or Control Centre.
+
 6. Connect the iPhone with a cable. Unlock it and tap Trust. On the
    phone, open Settings, Privacy & Security, Developer Mode, turn it
    on, and let the phone restart.
