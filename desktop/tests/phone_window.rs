@@ -1,6 +1,6 @@
 //! The phone's window (the Android app's), at a phone's size: the
 //! passphrase typed straight away, a chat tapped open full screen and
-//! Back closing it, the tabs along the top, and a setting's help tapped (its
+//! Back closing it, the tabs along the bottom, and a setting's help tapped (its
 //! own process: Slint takes one platform per process).
 
 use i_slint_backend_testing::ElementRoot;
@@ -180,9 +180,9 @@ fn the_phone_window_takes_one_thing_at_a_time() {
         views.borrow()
     );
 
-    let mut y = 4.0;
-    while views.borrow().is_empty() && y < 120.0 {
-        tap(&ui, &window, 412.0 * 0.5 / 4.0, y);
+    let mut y = 860.0;
+    while views.borrow().is_empty() && y < 915.0 {
+        tap(&ui, &window, 412.0 * 0.5 / 5.0, y);
         y += 4.0;
     }
     assert_eq!(*views.borrow(), [Pane::Peers], "Contacts tapped");
@@ -206,10 +206,14 @@ fn the_phone_window_takes_one_thing_at_a_time() {
     assert!(ui.get_open(), "someone tapped open in Chats");
     app.set_view(Pane::Peer);
     draw(&window);
+    press(&ui, slint::platform::Key::Back);
+    assert!(!ui.get_open(), "Back returns to the list");
+    app.set_view(Pane::Mine);
+    draw(&window);
     let tab = |ui: &PhoneWindow, pane: Pane, x: f32| {
         views.borrow_mut().clear();
-        let mut y = 48.0;
-        while views.borrow().is_empty() && y < 160.0 {
+        let mut y = 860.0;
+        while views.borrow().is_empty() && y < 915.0 {
             tap(ui, &window, x, y);
             y += 4.0;
         }
@@ -218,7 +222,7 @@ fn the_phone_window_takes_one_thing_at_a_time() {
         draw(&window);
     };
     tab(&ui, Pane::Peers, 412.0 * 0.5 / 5.0 + 8.0);
-    assert!(ui.get_open(), "still open in Contacts");
+    assert!(!ui.get_open(), "the list, not a chat");
     tab(&ui, Pane::Settings, 412.0 * 3.5 / 5.0);
     assert!(!ui.get_open(), "nothing open in Settings");
     views.borrow_mut().clear();

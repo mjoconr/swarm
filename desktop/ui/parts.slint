@@ -387,7 +387,7 @@ export component Panel inherits Rectangle {
 
     Rectangle {
         y: half; height: parent.height - half - below;
-        border-width: 1px; border-radius: 4px; border-color: root.frame-colour;
+        border-width: 1px; border-radius: Look.phone ? 12px : 4px; border-color: root.frame-colour;
         background: root.fill;
         drop-shadow-blur: root.raised ? 16px : 0px;
         drop-shadow-color: #00000050;
@@ -1106,8 +1106,11 @@ export component Chat inherits Rectangle {
     }
     Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
     if lines.length == 0 && empty != "": Text {
-        y: parent.height - self.height - 6px; width: parent.width;
+        y: Look.phone ? (parent.height - self.height) / 2 : parent.height - self.height - 6px;
+        x: Look.phone ? 24px : 0px;
+        width: Look.phone ? parent.width - 48px : parent.width;
         text: root.empty; color: Dim.text; horizontal-alignment: center;
+        wrap: word-wrap; font-size: Look.phone ? 15px : 14px;
     }
     init => { to-bottom(); }
     pure function text-colour(kind: LineKind) -> brush {
@@ -1157,7 +1160,7 @@ export component TypingBox inherits Panel {
     inner: 8px;
     vertical-stretch: 0;
     keys := FocusScope {
-        min-height: min(root.lines-high, max(edit.preferred-height, 20px));
+        min-height: min(root.lines-high, max(edit.preferred-height, Look.phone ? 32px : 20px));
         max-height: self.min-height;
         capture-key-pressed(event) => {
             if (event.text == Key.Return && !event.modifiers.shift && root.enter-sends) {
