@@ -41,6 +41,7 @@ pub mod manual;
 pub mod meter;
 pub mod audio_devices;
 pub mod mac_keys;
+pub mod mac_mouse;
 pub mod names;
 pub mod notes;
 pub mod notify;

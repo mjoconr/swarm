@@ -4,47 +4,23 @@
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 
-static CGPoint point_on_main(double x, double y) {
-    CGRect bounds = CGDisplayBounds(CGMainDisplayID());
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x > 1) x = 1;
-    if (y > 1) y = 1;
-    return CGPointMake(bounds.origin.x + x * bounds.size.width, bounds.origin.y + y * bounds.size.height);
-}
-
-static int post_at(CGPoint point, int button, int down, int dragging) {
-    CGEventType type = kCGEventMouseMoved;
-    CGMouseButton which = kCGMouseButtonLeft;
-    if (dragging && button < 0) {
-        type = kCGEventLeftMouseDragged;
-    } else if (button == 2) {
-        which = kCGMouseButtonRight;
-        type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
-    } else if (button == 1) {
-        which = kCGMouseButtonCenter;
-        type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
-    } else if (button == 0) {
-        type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
-    } else if (dragging) {
-        type = button == 2 ? kCGEventRightMouseDragged : kCGEventLeftMouseDragged;
+int swarm_macos_post_mouse_at(double x, double y, uint32_t kind, uint32_t button, int64_t click) {
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventRef event = CGEventCreateMouseEvent(source, (CGEventType)kind, CGPointMake(x, y), (CGMouseButton)button);
+    if (source) {
+        CFRelease(source);
     }
-    CGEventRef event = CGEventCreateMouseEvent(NULL, type, point, which);
     if (!event) {
         return -1;
+    }
+    if (click > 0) {
+        CGEventSetIntegerValueField(event, kCGMouseEventClickState, click);
     }
     CGEventPost(kCGHIDEventTap, event);
     CFRelease(event);
     return 0;
-}
-
-int swarm_macos_post_mouse_at(double x, double y, int button, int down, int dragging) {
-    return post_at(CGPointMake(x, y), button, down, dragging);
-}
-
-int swarm_macos_post_mouse(double x, double y, int button, int down, int dragging) {
-    return post_at(point_on_main(x, y), button, down, dragging);
 }
 
 int swarm_macos_post_wheel(int dx, int dy) {

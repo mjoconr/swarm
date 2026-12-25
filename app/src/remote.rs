@@ -1004,6 +1004,27 @@ mod tests {
         assert_eq!(sent, vec![p(65535, 65535)]);
     }
 
+    /// A drag held across many pointer moves: the button stays down
+    /// until the watcher lets go. Nothing in between releases it.
+    #[test]
+    fn a_held_drag_keeps_the_button_down_across_pointer_moves() {
+        let (mut lab, _) = lab(true);
+        lab.rc.on_signal(ANN, "Ann", ctl(Control::Ask), SCREEN);
+        lab.rc.allow(ANN, true);
+        lab.sent();
+        lab.input(ANN, Input::Button { button: 0, down: true });
+        for i in 0..20 {
+            let at = (i * 3000) as u16;
+            lab.input(ANN, Input::Pointer { x: at, y: at });
+        }
+        let during = lab.done();
+        assert_eq!(during.first().map(String::as_str), Some("button 0 true"));
+        assert!(during.iter().skip(1).all(|line| line.starts_with("pointer ")), "{during:?}");
+        assert!(!during.iter().any(|line| line == "button 0 false"), "the drag was let go while the button was still held");
+        lab.input(ANN, Input::Button { button: 0, down: false });
+        assert_eq!(lab.done(), vec!["button 0 false"]);
+    }
+
     #[test]
     fn a_point_on_the_picture_is_the_same_point_on_the_screen_bars_taken_off() {
         let near = |(x, y): (f64, f64), (ex, ey): (f64, f64)| (x - ex).abs() < 0.001 && (y - ey).abs() < 0.001;

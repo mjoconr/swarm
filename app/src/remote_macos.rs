@@ -6,14 +6,18 @@
 //! how to allow it. Your own mouse isn't told apart from what's posted
 //! (as on Wayland), so it doesn't pause them; Take back control and End
 //! still do.
+//!
+//! A move while a button is held is posted as that button dragged (see
+//! `mac_mouse`), so a window drag keeps going until the button is let go.
 
+use crate::mac_mouse::Held;
 use crate::remote::Injector;
 use anyhow::{bail, Result};
 use std::ffi::CString;
 use swarm_core::remote::{BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 
 pub struct MacInjector {
-    buttons: Vec<u8>,
+    held: Held,
     point: (f64, f64),
 }
 
@@ -22,30 +26,26 @@ impl MacInjector {
         if !crate::privacy::accessibility() {
             bail!("{}", crate::privacy::CONTROL_DENIED);
         }
-        Ok(MacInjector { buttons: Vec::new(), point: (0.5, 0.5) })
+        Ok(MacInjector { held: Held::default(), point: (0.5, 0.5) })
+    }
+
+    fn post_mouse(&self, kind: u32, which: u32, click: i64) -> Result<()> {
+        let (x, y) = self.point;
+        let (ax, ay) = crate::screens::pointer(x, y);
+        posted(unsafe { swarm_macos_post_mouse_at(ax as f64, ay as f64, kind, which, click) })
     }
 }
 
 impl Injector for MacInjector {
     fn pointer(&mut self, x: f64, y: f64) -> Result<()> {
         self.point = (x, y);
-        let dragging = !self.buttons.is_empty();
-        let button = self.buttons.last().copied().map(mouse_button).unwrap_or(-1);
-        let (ax, ay) = crate::screens::pointer(x, y);
-        posted(unsafe { swarm_macos_post_mouse_at(ax as f64, ay as f64, button, 0, i32::from(dragging)) })
+        let (kind, which, click) = self.held.pointer();
+        self.post_mouse(kind, which, click)
     }
 
     fn button(&mut self, button: u8, down: bool) -> Result<()> {
-        if down {
-            if !self.buttons.contains(&button) {
-                self.buttons.push(button);
-            }
-        } else {
-            self.buttons.retain(|held| *held != button);
-        }
-        let (x, y) = self.point;
-        let (ax, ay) = crate::screens::pointer(x, y);
-        posted(unsafe { swarm_macos_post_mouse_at(ax as f64, ay as f64, mouse_button(button), i32::from(down), 0) })
+        let (kind, which, click) = self.held.button(mouse_button(button), down);
+        self.post_mouse(kind, which, click)
     }
 
     fn wheel(&mut self, dx: i32, dy: i32) -> Result<()> {
@@ -69,7 +69,7 @@ impl Injector for MacInjector {
     }
 }
 
-fn mouse_button(button: u8) -> i32 {
+fn mouse_button(button: u8) -> u8 {
     match button {
         BUTTON_RIGHT => 2,
         BUTTON_MIDDLE => 1,
@@ -83,8 +83,7 @@ fn posted(status: i32) -> Result<()> {
 }
 
 extern "C" {
-    fn swarm_macos_post_mouse(x: f64, y: f64, button: i32, down: i32, dragging: i32) -> i32;
-    fn swarm_macos_post_mouse_at(x: f64, y: f64, button: i32, down: i32, dragging: i32) -> i32;
+    fn swarm_macos_post_mouse_at(x: f64, y: f64, kind: u32, button: u32, click: i64) -> i32;
     fn swarm_macos_post_wheel(dx: i32, dy: i32) -> i32;
     fn swarm_macos_post_key(keycode: u16, down: i32) -> i32;
     fn swarm_macos_post_text(utf8: *const i8) -> i32;
