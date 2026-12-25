@@ -94,7 +94,7 @@ Forgotten it? Underneath, type your 12 recovery words and choose a new passphras
 If Lock when left is turned on (see [[General]]), Swarm locks again after a time with nobody using it. It keeps running underneath, so messages and calls still arrive. Leave that at never on a computer that should open by itself: Remember is the login, and Lock when left asks again on top of it.
 
 ## User interface overview
-- Along the top: the tabs Contacts, Chats, Transfers, Settings and Help, and the call while you are in one.
+- Along the top: the tabs Contacts, Chats, Transfers, Settings and Help, and the call while you are in one. On the phone those tabs sit along the bottom, and a chat opens over the list.
 - On the left: the list, under three headings:
   - **YOU** – yourself: your name, status, picture and posts.
   - **CONTACTS** – anyone asking to be added first, then your contacts, then people you follow.
@@ -195,7 +195,7 @@ Switching between their Chat and their Posts shows the posts they have made. Whe
 
 Typing /me and something after it, in any chat, says what you are doing: "/me waves" shows as "Owen waves", in a colour of its own.
 
-- On the phone, a tab's list fills the screen and what you tap opens over it. Moving between Contacts, Chats and Transfers keeps it open: someone's details, then their chat, then their files.
+- On the phone, a tab's list fills the screen and what you tap opens over it. The tabs sit along the bottom. Back returns to the list.
 If you use Swarm on several devices, every message you send from one of them appears in the chat on the others too. A device that was off while you chatted gets the conversation when it next comes on, and puts it in the order it was said, by when each message was sent, so their messages and yours are interleaved as they were. (A message arriving as it's sent goes at the bottom, whatever the two clocks say, so a reply never shows above what it answers.)
 
 In the window, the chat is selected with the mouse as in a text editor. Press on a message and drag, over as many lines as you like: what's selected runs from the character you pressed on to the one you let go on, and only the messages' text is highlighted. A double click selects a word (drag on to select more, a word at a time), a triple click a whole message, and Shift and a click carries the selection on to there. Ctrl+C, or a right-click and Copy, copies it: the messages alone, one to a line. Press on a time or name instead and drag, and whole lines are selected; copied, they come with the day's heading and each line's time and name, one to a line: "--- Tuesday 24 November 2026 ---", then "21:03 Harrison: evening", and so on. Dragging past the top or bottom of the chat scrolls it. A click anywhere in the chat, or Esc, lets go of the selection. With nothing selected, right-clicking a line offers Copy (its text alone, a link and all) and Copy with time and name.

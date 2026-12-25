@@ -1,20 +1,26 @@
 import { Button, CheckBox, LineEdit, ListView, Palette } from "std-widgets.slint";
 import { CodeRead, Roles, Dim, Tip, Look, Page, Panel, FieldLine, AddressSetter, ContactDetails, ChoiceLine, Answering, Picker, Labelled, CallButton, WhyButton, DevicePanel, DeviceCodeCard, CallStage, Avatar, RingAvatar, NoPicture, ContactCode, CodeScanner, LevelBar, Chat, TypingBox, PostList, App, FirstRunCard, LockedCard, UnlockCard, WordsCard, SettingsPage, YouEditor, BlockedKeys, TransferList, Asks, Pane, Panes, Setting, Answer, NearbyList, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, Typing, HelpList, HelpPage, HelpPicture, QrBig, FileColumns } from "parts.slint";
 
-// A tab: lit and underlined while it's the view.
+// A tab on the bottom bar: lit while it's the view.
 component NavTab inherits Rectangle {
     in property <string> text;
     in property <bool> active;
     callback clicked();
     horizontal-stretch: 1;
+    min-height: 49px;
+    accessible-role: button;
+    accessible-label: root.text;
     Text {
         width: parent.width; height: parent.height;
         text: root.text; horizontal-alignment: center; vertical-alignment: center;
-        font-size: 13px; overflow: elide;
+        font-size: 12px; overflow: elide;
         color: root.active ? Palette.accent-background : Dim.text;
-        font-weight: root.active ? 700 : 400;
+        font-weight: root.active ? 700 : 500;
     }
-    if root.active: Rectangle { y: parent.height - 3px; height: 3px; x: 12px; width: parent.width - 24px; background: Palette.accent-background; }
+    if root.active: Rectangle {
+        y: 6px; height: 3px; width: 18px; x: (parent.width - self.width) / 2;
+        border-radius: 1.5px; background: Palette.accent-background;
+    }
     TouchArea { clicked => { root.clicked(); } }
 }
 
@@ -25,10 +31,117 @@ component BarButton inherits Rectangle {
     in property <string> why;
     callback clicked();
     width: max(44px, label.preferred-width + 20px);
-    border-radius: 4px;
+    min-height: 44px;
+    border-radius: 10px;
+    accessible-role: button;
+    accessible-label: root.text;
     background: touch.pressed ? Palette.foreground.transparentize(88%) : transparent;
-    label := Text { width: parent.width; height: parent.height; text: root.text; horizontal-alignment: center; vertical-alignment: center; font-size: 17px; color: root.why == "" ? Palette.foreground : Dim.text; }
+    label := Text { width: parent.width; height: parent.height; text: root.text; horizontal-alignment: center; vertical-alignment: center; font-size: 22px; color: root.why == "" ? Palette.accent-background : Dim.text; }
     touch := TouchArea { clicked => { if (root.why == "") { root.clicked(); } else { Tip.show(root.why, root.absolute-position.x, root.absolute-position.y, root.height); } } }
+}
+
+// A rounded action on a contact's chat: Call, Video, and the rest.
+component ActionPill inherits Rectangle {
+    in property <string> text;
+    in property <string> why;
+    in property <bool> primary;
+    callback clicked();
+    horizontal-stretch: 1;
+    height: 44px;
+    border-radius: 12px;
+    accessible-role: button;
+    accessible-label: root.text;
+    background: root.why != "" ? Palette.foreground.transparentize(94%)
+        : root.primary ? (touch.pressed ? Palette.accent-background.darker(15%) : Palette.accent-background)
+        : (touch.pressed ? Palette.foreground.transparentize(82%) : Palette.foreground.transparentize(90%));
+    Text {
+        width: parent.width; height: parent.height;
+        text: root.text; horizontal-alignment: center; vertical-alignment: center;
+        font-size: 14px; overflow: elide; font-weight: 600;
+        color: root.why != "" ? Dim.text : root.primary ? Palette.accent-foreground : Palette.foreground;
+    }
+    touch := TouchArea { clicked => { if (root.why == "") { root.clicked(); } else { Tip.show(root.why, root.absolute-position.x, root.absolute-position.y, root.height); } } }
+}
+
+// Chat | Posts, as an iOS segmented control.
+component SegmentedTabs inherits Rectangle {
+    in property <int> current;
+    in property <bool> marked;
+    callback chosen(int);
+    height: 44px;
+    HorizontalLayout {
+        padding-left: 16px; padding-right: 16px; padding-top: 4px; padding-bottom: 4px;
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 10px;
+            background: Palette.foreground.transparentize(90%);
+            HorizontalLayout {
+                padding: 3px; spacing: 3px;
+                for t[i] in ["Chat", "Posts"]: Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 8px;
+                    background: i == root.current ? Palette.background : transparent;
+                    accessible-role: button;
+                    accessible-label: t;
+                    Text {
+                        width: parent.width; height: parent.height;
+                        horizontal-alignment: center; vertical-alignment: center;
+                        text: t + (i == 1 && root.marked ? " •" : "");
+                        color: i == root.current ? Palette.foreground : Dim.text;
+                        font-weight: i == root.current ? 700 : 500;
+                        font-size: 14px;
+                    }
+                    TouchArea { clicked => { root.chosen(i); } }
+                }
+            }
+        }
+    }
+}
+
+// File, Paste, Send: a finger's size, rounded, beside the message field.
+component ComposerChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: max(44px, label.preferred-width + 22px);
+    height: 44px;
+    border-radius: 12px;
+    accessible-role: button;
+    accessible-label: root.text;
+    background: root.primary ? (touch.pressed ? Palette.accent-background.darker(15%) : Palette.accent-background)
+        : (touch.pressed ? Palette.foreground.transparentize(82%) : Palette.foreground.transparentize(90%));
+    opacity: !root.enabled ? 40% : 100%;
+    label := Text {
+        width: parent.width; height: parent.height;
+        text: root.text; horizontal-alignment: center; vertical-alignment: center;
+        font-size: 15px; font-weight: 600;
+        color: root.primary ? Palette.accent-foreground : Palette.foreground;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A status or error, as a banner above the composer or the tab bar.
+component StatusBanner inherits Rectangle {
+    in property <string> text;
+    in property <NoteKind> kind;
+    VerticalLayout {
+        padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px;
+        Rectangle {
+            border-radius: 12px;
+            background: Roles.status(root.kind).transparentize(86%);
+            VerticalLayout {
+                padding: 10px;
+                Text {
+                    text: root.text; color: Roles.status(root.kind); font-size: 13px;
+                    horizontal-alignment: center; wrap: word-wrap;
+                }
+            }
+        }
+    }
 }
 
 export component PhoneWindow inherits Window {
@@ -118,6 +231,11 @@ export component PhoneWindow inherits Window {
     out property <string> tip: Tip.text;
     property <bool> outside: Panes.outside(view);
     property <bool> chats: Panes.chats(view);
+    // Drilled into a chat, details, or a form: the list's tabs step aside
+    // and Back returns to the list.
+    property <bool> drilled: open || peer-form != 0;
+    property <bool> composing: open && ((view == Pane.peer && App.peer.tab == 0 && App.peer.state != PeerState.removed) || view == Pane.channel);
+    property <string> list-title: chats ? "Chats" : view == Pane.peers || view == Pane.channels ? "Contacts" : view == Pane.transfers ? "Transfers" : view == Pane.settings ? "Settings" : view == Pane.help ? "Help" : "Swarm";
 
     property <bool> keyboard-up: self.virtual-keyboard-size.height > 0;
     property <length> top-inset: self.safe-area-insets.top;
@@ -235,13 +353,22 @@ export component PhoneWindow inherits Window {
                 if view == Pane.words: WordsCard { }
             }
 
-            if !outside && (open || peer-form != 0): Rectangle {
+            if !outside && !drilled: Rectangle {
                 height: 52px;
+                Text {
+                    x: 16px; width: parent.width - 32px; height: parent.height;
+                    text: root.list-title; font-size: 28px; font-weight: 700;
+                    vertical-alignment: center; overflow: elide; color: Palette.foreground;
+                }
+            }
+
+            if !outside && drilled: Rectangle {
+                height: 56px;
                 HorizontalLayout {
-                    padding-left: 6px; padding-right: 8px; spacing: 6px;
-                    if open || peer-form != 0: BarButton { text: "‹"; clicked => { back(); } }
+                    padding-left: 4px; padding-right: 10px; spacing: 4px;
+                    BarButton { text: "‹"; clicked => { back(); } }
                     if open && view == Pane.peer && peer-form == 0 && App.peer.pictured: RingAvatar {
-                        width: 40px; y: (parent.height - self.height) / 2;
+                        width: 36px; y: (parent.height - self.height) / 2;
                         source: App.peer-avatar; pictured: true;
                         ring: App.peer.state == PeerState.online ? 1 : App.peer.state == PeerState.not-added || App.peer.state == PeerState.removed ? 2 : 0;
                     }
@@ -265,76 +392,40 @@ export component PhoneWindow inherits Window {
                         if open && view == Pane.peer && App.peer.says != "": Text { text: "“" + App.peer.says + "”"; font-size: 12px; font-italic: true; color: Dim.text; overflow: elide; }
                         if open && view == Pane.channel: Text { text: App.channel.detail; font-size: 12px; color: Dim.text; overflow: elide; }
                     }
-                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); } }
-                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
-                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
-                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
-                    if !root.narrow && open && view == Pane.peer && App.call.text == "": BarButton { text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
-                    if open && view == Pane.channel: BarButton { text: "Call"; clicked => { App.place-call(false); } }
-                    if open && view == Pane.channel && App.call.text == "": BarButton { text: "Video"; clicked => { App.place-call(true); } }
-                    if open && view == Pane.channel: BarButton { text: "Add"; clicked => { picking = 2; } }
-                    if open && view == Pane.peer && App.call.add-to-call != "": BarButton { text: "Add to call"; why: App.call.call-why; clicked => { App.place-call(false); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": ActionPill { horizontal-stretch: 0; width: 72px; text: "Call"; primary: true; why: App.call.call-why; clicked => { App.place-call(false); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": ActionPill { horizontal-stretch: 0; width: 76px; text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": ActionPill { horizontal-stretch: 0; width: 108px; text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": ActionPill { horizontal-stretch: 0; width: 112px; text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
+                    if !root.narrow && open && view == Pane.peer && App.call.text == "": ActionPill { horizontal-stretch: 0; width: 100px; text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
+                    if open && view == Pane.channel: ActionPill { horizontal-stretch: 0; width: 68px; text: "Call"; primary: true; clicked => { App.place-call(false); } }
+                    if open && view == Pane.channel && App.call.text == "": ActionPill { horizontal-stretch: 0; width: 72px; text: "Video"; clicked => { App.place-call(true); } }
+                    if open && view == Pane.channel: ActionPill { horizontal-stretch: 0; width: 64px; text: "Add"; clicked => { picking = 2; } }
+                    if open && view == Pane.peer && App.call.add-to-call != "": ActionPill { horizontal-stretch: 0; width: 108px; text: "Add to call"; why: App.call.call-why; clicked => { App.place-call(false); } }
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; background: Dim.rule; }
             }
 
             if root.narrow && !outside && open && view == Pane.peer && peer-form == 0 && App.call.text == "": Rectangle {
-                height: 96px;
+                height: 108px;
                 VerticalLayout {
-                    padding-left: 8px; padding-right: 8px; spacing: 2px;
+                    padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 8px;
                     HorizontalLayout {
-                        spacing: 4px;
-                        Rectangle {
-                            horizontal-stretch: 1; height: 44px;
-                            BarButton { width: parent.width; height: parent.height; text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); } }
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1; height: 44px;
-                            BarButton { width: parent.width; height: parent.height; text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1; height: 44px;
-                            BarButton { width: parent.width; height: parent.height; text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
-                        }
+                        spacing: 8px;
+                        ActionPill { text: "Call"; primary: true; why: App.call.call-why; clicked => { App.place-call(false); } }
+                        ActionPill { text: "Video"; why: App.call.video-why; clicked => { App.place-call(true); } }
+                        ActionPill { text: "Help them"; why: App.call.screen-why; clicked => { App.screen-help(); } }
                     }
                     HorizontalLayout {
-                        spacing: 4px;
-                        Rectangle {
-                            horizontal-stretch: 1; height: 44px;
-                            BarButton { width: parent.width; height: parent.height; text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1; height: 44px;
-                            BarButton { width: parent.width; height: parent.height; text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
-                        }
+                        spacing: 8px;
+                        ActionPill { text: "View screen"; why: App.call.screen-why; clicked => { App.screen-view(); } }
+                        ActionPill { text: "Share screen"; why: App.call.screen-why; clicked => { App.screen-share(); } }
                     }
                 }
             }
 
-            if !outside: Rectangle {
-                height: 44px;
-                HorizontalLayout {
-                    NavTab { text: "Contacts"; active: view == Pane.peers || view == Pane.channels; clicked => { go(Pane.peers); } }
-                    NavTab { text: "Chats"; active: chats; clicked => { go(Pane.mine); } }
-                    NavTab { text: "Transfers"; active: view == Pane.transfers; clicked => { go(Pane.transfers); } }
-                    NavTab { text: "Settings"; active: view == Pane.settings; clicked => { go(Pane.settings); } }
-                    NavTab { text: "Help"; active: view == Pane.help; clicked => { go(Pane.help); } }
-                }
-                Rectangle { y: parent.height - 1px; height: 1px; background: Dim.rule; }
-            }
-
-            if !outside && open && view == Pane.peer: HorizontalLayout {
-                padding-left: 12px; padding-right: 12px; spacing: 4px; height: 36px;
-                for t[i] in ["Chat", "Posts"]: Rectangle {
-                    horizontal-stretch: 1;
-                    Text {
-                        width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center;
-                        text: t + (i == 1 && App.peer.new-posts ? " •" : "");
-                        color: i == App.peer.tab ? Palette.accent-background : Dim.text; font-weight: i == App.peer.tab ? 700 : 400;
-                    }
-                    if i == App.peer.tab: Rectangle { y: parent.height - 2px; height: 2px; background: Palette.accent-background; }
-                    TouchArea { clicked => { App.set-tab(i); } }
-                }
+            if !outside && open && view == Pane.peer: SegmentedTabs {
+                current: App.peer.tab; marked: App.peer.new-posts;
+                chosen(i) => { App.set-tab(i); }
             }
 
             if !outside && call-shown && call-hidden: Rectangle {
@@ -426,26 +517,32 @@ export component PhoneWindow inherits Window {
                 }
 
                 if open && view == Pane.peer: VerticalLayout {
-                    padding: 6px; spacing: 6px;
+                    padding-left: 8px; padding-right: 8px; padding-top: 4px; spacing: 6px;
                     if App.peer.tab == 0: Chat {
                         vertical-stretch: 1;
-                        lines: App.lines; widest-name: App.chat.widest-name; show-times: App.chat.show-times; empty: App.chat.empty; key: App.chat.key; touch: true;
+                        lines: App.lines; widest-name: App.chat.widest-name; show-times: App.chat.show-times;
+                        empty: App.peer.name == "" ? "No messages yet. Type below to say hello." : "No messages yet. Type below to say hello to " + App.peer.name + ".";
+                        key: App.chat.key; touch: true;
                     }
                     if App.peer.state == PeerState.removed: HorizontalLayout {
-                        spacing: 6px;
+                        padding: 8px; spacing: 8px;
                         Text { text: App.peer.name + " has removed you."; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; color: Roles.status(NoteKind.warning); }
-                        Button { text: "OK"; primary: true; clicked => { App.remove-peer(); } }
+                        ComposerChip { text: "OK"; primary: true; clicked => { App.remove-peer(); } }
                     }
-                    if App.peer.tab == 0 && App.peer.state != PeerState.removed: HorizontalLayout {
-                        spacing: 6px;
-                        VerticalLayout { alignment: end; Button { text: "File"; clicked => { App.send-file(); } } }
-                        if Look.ios: VerticalLayout { alignment: end; Button { text: "Paste"; clicked => { composer.paste-clipboard(); } } }
-                        composer := TypingBox {
-                            horizontal-stretch: 1;
-                            placeholder: "Message " + App.peer.name; text <=> draft;
-                            send(t) => { App.send(t); } done-typing => { focus-keys(); }
+                    if App.peer.tab == 0 && App.peer.state != PeerState.removed: VerticalLayout {
+                        spacing: 0px;
+                        if App.top.status != "": StatusBanner { text: App.top.status; kind: App.top.status-kind; }
+                        HorizontalLayout {
+                            padding-left: 4px; padding-right: 4px; padding-top: 6px; padding-bottom: 8px; spacing: 8px;
+                            VerticalLayout { alignment: end; ComposerChip { text: "File"; clicked => { App.send-file(); } } }
+                            if Look.ios: VerticalLayout { alignment: end; ComposerChip { text: "Paste"; clicked => { composer.paste-clipboard(); } } }
+                            composer := TypingBox {
+                                horizontal-stretch: 1;
+                                placeholder: "Message"; text <=> draft;
+                                send(t) => { App.send(t); } done-typing => { focus-keys(); }
+                            }
+                            VerticalLayout { alignment: end; ComposerChip { text: "Send"; primary: true; enabled: draft != ""; clicked => { App.send(draft); draft = ""; } } }
                         }
-                        VerticalLayout { alignment: end; Button { text: "Send"; primary: true; enabled: draft != ""; clicked => { App.send(draft); draft = ""; } } }
                     }
                     if App.peer.tab == 1: VerticalLayout {
                         spacing: 8px; padding: 6px;
@@ -458,20 +555,23 @@ export component PhoneWindow inherits Window {
                 }
 
                 if open && view == Pane.channel: VerticalLayout {
-                    padding: 6px; spacing: 6px;
+                    padding-left: 8px; padding-right: 8px; padding-top: 4px; spacing: 6px;
                     Chat {
                         vertical-stretch: 1;
-                        lines: App.lines; widest-name: App.chat.widest-name; show-times: App.chat.show-times; empty: App.chat.empty; key: App.chat.key; touch: true;
+                        lines: App.lines; widest-name: App.chat.widest-name; show-times: App.chat.show-times;
+                        empty: App.channel.name == "" ? "No messages yet. Type below to say hello." : "No messages yet. Type below to say hello in " + App.channel.name + ".";
+                        key: App.chat.key; touch: true;
                     }
+                    if App.top.status != "": StatusBanner { text: App.top.status; kind: App.top.status-kind; }
                     HorizontalLayout {
-                        spacing: 6px;
-                        if Look.ios: VerticalLayout { alignment: end; Button { text: "Paste"; clicked => { group-composer.paste-clipboard(); } } }
+                        padding-left: 4px; padding-right: 4px; padding-top: 6px; padding-bottom: 8px; spacing: 8px;
+                        if Look.ios: VerticalLayout { alignment: end; ComposerChip { text: "Paste"; clicked => { group-composer.paste-clipboard(); } } }
                         group-composer := TypingBox {
                             horizontal-stretch: 1;
-                            placeholder: "Message " + App.channel.name; text <=> draft;
+                            placeholder: "Message"; text <=> draft;
                             send(t) => { App.send(t); } done-typing => { focus-keys(); }
                         }
-                        VerticalLayout { alignment: end; Button { text: "Send"; primary: true; enabled: draft != ""; clicked => { App.send(draft); draft = ""; } } }
+                        VerticalLayout { alignment: end; ComposerChip { text: "Send"; primary: true; enabled: draft != ""; clicked => { App.send(draft); draft = ""; } } }
                     }
                 }
 
@@ -617,13 +717,21 @@ export component PhoneWindow inherits Window {
                 }
             }
 
-            if !outside && App.top.status != "": Rectangle {
-                height: status-line.preferred-height + 10px;
+            if !outside && App.top.status != "" && !root.composing: StatusBanner {
+                text: App.top.status; kind: App.top.status-kind;
+            }
+
+            if !outside && !drilled && !keyboard-up: Rectangle {
+                height: 54px;
                 background: Palette.background;
-                status-line := Text {
-                    x: 8px; width: parent.width - 16px; height: parent.height;
-                    text: App.top.status; color: Roles.status(App.top.status-kind); font-size: 13px;
-                    horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+                Rectangle { y: 0; height: 1px; background: Dim.rule; }
+                HorizontalLayout {
+                    padding-top: 4px;
+                    NavTab { text: "Contacts"; active: view == Pane.peers || view == Pane.channels; clicked => { go(Pane.peers); } }
+                    NavTab { text: "Chats"; active: chats; clicked => { go(Pane.mine); } }
+                    NavTab { text: "Transfers"; active: view == Pane.transfers; clicked => { go(Pane.transfers); } }
+                    NavTab { text: "Settings"; active: view == Pane.settings; clicked => { go(Pane.settings); } }
+                    NavTab { text: "Help"; active: view == Pane.help; clicked => { go(Pane.help); } }
                 }
             }
         }
