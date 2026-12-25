@@ -17,6 +17,10 @@ use swarm_app::notify;
 mod offscreen;
 mod snapshot;
 mod stay;
+#[cfg(feature = "ui-tests")]
+pub use stay::{
+    begin_startup, hide_startup_splash, show_startup_splash, splash_window_held, splash_window_visible,
+};
 
 use controller::Action;
 use swarm_core::lock::Locked;

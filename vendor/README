@@ -30,6 +30,18 @@ changes:
 Tests: desktop's a_chat_line_with_a_link_dragged_over_is_copied and
 on_the_phone_a_link_opens_and_its_line_still_copies.
 
+accesskit_macos: AccessKit 0.26.3's Mac adapter, its licences in
+LICENSES/, with one change in src/subclass.rs (SubclassingAdapter::drop):
+when the adapter is dropped, the view's class is reset only while it is
+still AccessKit's own subclass. AppKit's Touch Bar finder observes the
+first responder with key-value observing, which subclasses the view
+again; resetting the class then leaves those observers dangling, and
+the next display cycle crashes in `_NSTouchBarFinderObservation`. The
+same fix is in accesskit_macos 0.27.2, which Slint 1.18.1 cannot take:
+its accesskit_winit 0.33 requires accesskit_macos 0.26. Tests: desktop's
+`accesskit_drop_leaves_kvo_observers_in_place` and
+`hiding_the_splash_keeps_the_window`.
+
 quinn-proto: quinn-proto 0.11.19, its licences in LICENSE-APACHE and
 LICENSE-MIT, with one setting added, TransportConfig::max_probe_interval
 (src/config/transport.rs, used in src/connection/mod.rs's

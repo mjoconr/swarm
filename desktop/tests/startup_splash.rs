@@ -42,3 +42,23 @@ fn splash_shows_swarm_starting_then_ready() {
     draw(&window);
     assert!(has_text(&ui, "Ready"), "ready before it goes to the menu bar");
 }
+
+/// Putting the splash away hides it and keeps the window, the same as
+/// closing the main window. Dropping it crashed Macs with a Touch Bar.
+#[test]
+fn hiding_the_splash_keeps_the_window() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen { window: window.clone() })).unwrap();
+    let ui = swarm_desktop::AppWindow::new().unwrap();
+    swarm_desktop::begin_startup(&ui, true);
+    swarm_desktop::show_startup_splash().unwrap();
+    assert!(swarm_desktop::splash_window_held(), "the splash is up");
+    assert!(swarm_desktop::splash_window_visible(), "and on screen");
+
+    swarm_desktop::hide_startup_splash();
+    assert!(swarm_desktop::splash_window_held(), "hiding keeps the window");
+    assert!(!swarm_desktop::splash_window_visible(), "and takes it off screen");
+
+    swarm_desktop::hide_startup_splash();
+    assert!(swarm_desktop::splash_window_held(), "hiding again still keeps it");
+}
