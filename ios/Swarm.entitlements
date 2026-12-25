@@ -16,5 +16,13 @@
 	<array>
 		<string>$(AppIdentifierPrefix)net.pineview.swarm</string>
 	</array>
+	<!-- Screen sharing writes pictures from the Broadcast Upload
+	     Extension into this group. The group id is group.<bundle id>.
+	     A personal/free team cannot use App Groups; without this, Swarm
+	     shares only its own screen while the app is open. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.net.pineview.swarm</string>
+	</array>
 </dict>
 </plist>

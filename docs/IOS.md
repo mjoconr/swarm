@@ -7,8 +7,10 @@ text chat while the app is open. Call audio, file picking,
 notifications and ringing are marked `TODO(ios)` and refuse with a
 sentence the window can show. The camera is AVFoundation: the back
 camera reads a QR code, and a call can use the front or the back.
-Nothing here keeps the process alive
-after iOS suspends it.
+Share screen uses ReplayKit. During a share, a silent audio session
+uses the existing audio background mode so pictures still go out after
+the person leaves Swarm. Otherwise nothing here keeps the process
+alive after iOS suspends it.
 
 Android is the model. `android/` is a thin wrapper around the same
 window and the same controller. `ios/` is that wrapper for UIKit.
@@ -171,9 +173,18 @@ what the other side sent, and Android's backend does not. Until then
 every other platform already falls back to. On a phone that codec is
 the expensive one; 720p is the practical size to expect from it.
 
-Screen sharing would be ReplayKit. `screen::open` returns the
-`TODO(ios)` error. Sharing a phone screen is a separate decision from
-the camera.
+Screen sharing is ReplayKit. Tapping Share screen prefers a Broadcast
+Upload Extension (`ios/Broadcast`), which captures the whole phone
+after the person taps Start Broadcast. The extension writes the newest
+RGB picture into the App Group `group.<bundle id>`; the app reads that
+file and feeds the same `Screen` pipeline as a desktop share. The
+extension stays under ReplayKit's memory limit by scaling to 1280 on
+the long side and keeping only one frame. If the extension or App
+Group is missing, ReplayKit captures Swarm itself while the app is
+open. Stopping in Swarm, or from the red status bar or Control Centre,
+ends the share. A personal/free team cannot use App Groups, so that
+install shares only Swarm's own screen. See
+[IOS-DEVICE.md](IOS-DEVICE.md) for the Xcode steps.
 
 ## Networking
 
@@ -355,7 +366,7 @@ real identity on a device build.
 | Call audio | The Android microphone bridge, in `AVAudioSession` terms: the session, then the Core Audio stream `cpal` can open, then interruptions. Opus and the echo canceller stay. |
 | Camera | AVFoundation, in `camera_ios`. Back camera for a QR code, front or back for a call. Permission denied is a plain sentence. |
 | VideoToolbox | A new file the size of `video_android.rs`, plus decode. OpenH264 remains the fallback and is what a call would use until then. |
-| Screen sharing | ReplayKit, if a phone should share its screen at all. |
+| Screen sharing | ReplayKit. Broadcast Upload Extension for the whole phone; in-app capture if the App Group is not available. |
 | Multicast on a device | The sockets are already shared. The work is Apple's entitlement, a profile that contains it, and a device test. |
 | Keep the keys out of iCloud backup | One Foundation call on the data folder. Small, and it belongs before a real identity is unlocked on a phone. |
 | Background calls and messages | Not a port of the Android service. One of the three choices above. The push choice adds CallKit, a token store, and an APNs sender on the always-on device, with the APNs key kept like the macOS signing secrets. |

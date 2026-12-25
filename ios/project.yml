@@ -6,15 +6,18 @@
 #
 # Signing is automatic, for team D4M4UVCKA6 and bundle id
 # net.pineview.swarm, so a phone install from Xcode can be signed.
-# CODE_SIGN_ENTITLEMENTS is Swarm.entitlements (Keychain). Multicast
-# stays off unless a signed tools/build-ios.sh build asks for it.
+# CODE_SIGN_ENTITLEMENTS is Swarm.entitlements (Keychain and the App
+# Group used for screen sharing). Multicast stays off unless a signed
+# tools/build-ios.sh build asks for it.
 # tools/build-ios.sh, which CI runs, stays unsigned unless
 # IOS_CODE_SIGN_IDENTITY is set. Keep deploymentTarget in step with
 # MIN_OS in tools/build-ios.sh and MinimumOSVersion in Info.plist.
 # Frameworks the Rust build links (app/build.rs): AVFoundation, AVFAudio,
 # Accelerate, AudioToolbox, CoreAudio, CoreMedia, CoreVideo, Foundation,
-# UIKit and VideoToolbox. This target does not link them again.
-# tools/build-ios.sh produces the executable.
+# ImageIO, ReplayKit, UIKit and VideoToolbox. This target does not link
+# them again. tools/build-ios.sh produces the executable.
+# SwarmBroadcast is the ReplayKit Broadcast Upload Extension. Its bundle
+# id is the app's with .Broadcast added. See docs/IOS-DEVICE.md.
 name: Swarm
 options:
   bundleIdPrefix: net.pineview
@@ -56,6 +59,10 @@ targets:
     sources:
       - path: ../assets/icon/ios/Assets.xcassets
         buildPhase: resources
+    dependencies:
+      - target: SwarmBroadcast
+        embed: true
+        codeSign: true
     postCompileScripts:
       - name: Build the Rust app
         script: |
@@ -67,3 +74,33 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           "$SRCROOT/../tools/build-ios.sh" --stamp-version
+  SwarmBroadcast:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Broadcast/SwarmBroadcastHandler.m
+      - path: screen_frame.m
+      - path: screen_ipc.m
+      - path: screen_frame.h
+        buildPhase: none
+      - path: screen_ipc.h
+        buildPhase: none
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.pineview.swarm.Broadcast
+        PRODUCT_NAME: SwarmBroadcast
+        INFOPLIST_FILE: Broadcast/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Broadcast/Broadcast.entitlements
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        HEADER_SEARCH_PATHS: "$(SRCROOT)"
+    dependencies:
+      - sdk: ReplayKit.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: Accelerate.framework
+      - sdk: ImageIO.framework
+      - sdk: Foundation.framework

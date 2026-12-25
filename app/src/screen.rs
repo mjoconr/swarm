@@ -2,8 +2,10 @@
 //! (`x11rb`, the whole of the primary monitor), Wayland through the
 //! desktop's portal and PipeWire (whichever monitor's chosen in its
 //! dialog — see `screen_wayland.rs`), GDI on Windows (the primary
-//! monitor) and ScreenCaptureKit on macOS (the primary monitor or the
-//! display chosen in the system picker), with
+//! monitor), ScreenCaptureKit on macOS (the primary monitor or the
+//! display chosen in the system picker), and ReplayKit on iPhone
+//! (the whole phone through a Broadcast Upload Extension, or Swarm
+//! itself when that extension is not installed), with
 //! the mouse pointer drawn in.
 //!
 //! Like the camera (see `camera`), a thread of its own takes pictures and
@@ -22,6 +24,9 @@ mod wayland;
 #[cfg(target_os = "macos")]
 #[path = "screen_macos.rs"]
 mod macos;
+#[cfg(target_os = "ios")]
+#[path = "screen_ios.rs"]
+mod ios;
 
 /// The portal asked for a screen to share (by the portal helper): see
 /// `screen_wayland.rs`.
@@ -187,8 +192,10 @@ impl Screen {
         }
         #[cfg(target_os = "ios")]
         {
-            // TODO(ios): ReplayKit, if sharing the phone's screen is in scope.
-            anyhow::bail!("TODO(ios): sharing the screen is not wired up yet")
+            if quiet {
+                return Screen::start(ios::IosScreen::open_without_prompt);
+            }
+            Screen::start(ios::IosScreen::open)
         }
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "ios")))]
         {

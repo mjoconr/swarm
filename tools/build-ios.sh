@@ -17,7 +17,8 @@
 # The app is unsigned unless IOS_CODE_SIGN_IDENTITY is set. When it is,
 # the team is APPLE_TEAM_ID, or D4M4UVCKA6 if that is empty. Signed
 # builds always embed Keychain entitlements (application-identifier and
-# keychain-access-groups for TEAM.net.pineview.swarm). The multicast
+# keychain-access-groups for TEAM.net.pineview.swarm) and the App Group
+# group.$BUNDLE_ID used by screen sharing. The multicast
 # entitlement is added only when SWARM_IOS_MULTICAST_ENTITLEMENT=1 as
 # well: a profile that does not carry the entitlement will not install
 # an app that claims it.
@@ -131,6 +132,10 @@ write_sign_entitlements() {
     echo '	<array>'
     echo "		<string>${app_id}</string>"
     echo '	</array>'
+    echo '	<key>com.apple.security.application-groups</key>'
+    echo '	<array>'
+    echo "		<string>group.${BUNDLE_ID}</string>"
+    echo '	</array>'
     if [[ ${SWARM_IOS_MULTICAST_ENTITLEMENT:-} == 1 ]]; then
       echo '	<key>com.apple.developer.networking.multicast</key>'
       echo '	<true/>'
@@ -140,6 +145,35 @@ write_sign_entitlements() {
   } > "$dest"
 }
 
+write_broadcast_entitlements() {
+  local dest=$1 team=$2
+  local prefix="${team}."
+  {
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    echo '<plist version="1.0">'
+    echo '<dict>'
+    echo '	<key>application-identifier</key>'
+    echo "	<string>${prefix}${BUNDLE_ID}.Broadcast</string>"
+    echo '	<key>com.apple.security.application-groups</key>'
+    echo '	<array>'
+    echo "		<string>group.${BUNDLE_ID}</string>"
+    echo '	</array>'
+    echo '</dict>'
+    echo '</plist>'
+  } > "$dest"
+}
+
+sign_broadcast() {
+  local appex=$1 identity=$2
+  local team=${APPLE_TEAM_ID:-${DEVELOPMENT_TEAM:-D4M4UVCKA6}}
+  local ents
+  ents=$(mktemp "${TMPDIR:-/tmp}/swarm-bcast-ents.XXXXXX")
+  write_broadcast_entitlements "$ents" "$team"
+  codesign --force --sign "$identity" --identifier "${BUNDLE_ID}.Broadcast" --entitlements "$ents" "$appex"
+  rm -f "$ents"
+}
+
 sign_target() {
   local target=$1 identity=$2
   local team=${APPLE_TEAM_ID:-${DEVELOPMENT_TEAM:-D4M4UVCKA6}}
@@ -147,6 +181,9 @@ sign_target() {
   ents=$(mktemp "${TMPDIR:-/tmp}/swarm-ents.XXXXXX")
   write_sign_entitlements "$ents" "$team"
   echo "signing for team $team" >&2
+  if [[ -d $target/PlugIns/SwarmBroadcast.appex ]]; then
+    sign_broadcast "$target/PlugIns/SwarmBroadcast.appex" "$identity"
+  fi
   codesign --force --sign "$identity" --identifier "$BUNDLE_ID" --entitlements "$ents" "$target"
   rm -f "$ents"
 }
@@ -176,6 +213,11 @@ if [[ $mode == stamp ]]; then
   build=$(ios_build_number)
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$plist"
+  appex_plist="${TARGET_BUILD_DIR}/${WRAPPER_NAME:-Swarm.app}/PlugIns/SwarmBroadcast.appex/Info.plist"
+  if [[ -f $appex_plist ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$appex_plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$appex_plist"
+  fi
   app="${CODESIGNING_FOLDER_PATH:-${TARGET_BUILD_DIR}/${WRAPPER_NAME:-}}"
   if [[ -n $app && -d $app ]]; then
     resign_if_signed "$app"
@@ -348,6 +390,52 @@ Path(os.environ["OUT"]).write_text(text)
   plutil -lint "$dest" >/dev/null
 }
 
+write_broadcast_plist() {
+  local dest=$1 version build
+  version=$(ios_version)
+  build=$(ios_build_number)
+  refuse_source_plist "$dest"
+  BUNDLE_ID="${BUNDLE_ID}.Broadcast" EXECUTABLE_NAME=SwarmBroadcast MARKETING_VERSION=$version \
+    CURRENT_PROJECT_VERSION=$build PRODUCT_NAME=SwarmBroadcast OUT=$dest python3 -c '
+import os
+from pathlib import Path
+text = Path("ios/Broadcast/Info.plist").read_text()
+repl = {
+    "$(PRODUCT_BUNDLE_IDENTIFIER)": os.environ["BUNDLE_ID"],
+    "$(EXECUTABLE_NAME)": os.environ["EXECUTABLE_NAME"],
+    "$(PRODUCT_NAME)": os.environ["PRODUCT_NAME"],
+    "$(MARKETING_VERSION)": os.environ["MARKETING_VERSION"],
+    "$(CURRENT_PROJECT_VERSION)": os.environ["CURRENT_PROJECT_VERSION"],
+}
+for key, value in repl.items():
+    text = text.replace(key, value)
+Path(os.environ["OUT"]).write_text(text)
+'
+  plutil -lint "$dest" >/dev/null
+}
+
+# The Broadcast Upload Extension is a second Mach-O in PlugIns. CI's
+# unsigned simulator app includes it so the bundle matches a phone build.
+build_broadcast() {
+  local sdk=$1 arch=$2 min_flag=$3 app=$4
+  local sdk_path clang appex
+  sdk_path=$(xcrun --sdk "$sdk" --show-sdk-path)
+  clang=$(xcrun --sdk "$sdk" --find clang)
+  appex=$app/PlugIns/SwarmBroadcast.appex
+  mkdir -p "$appex"
+  "$clang" -fobjc-arc -fblocks -fapplication-extension -O2 -arch "$arch" \
+    -isysroot "$sdk_path" "$min_flag" -I "$ROOT/ios" \
+    -e _NSExtensionMain \
+    "$ROOT/ios/Broadcast/SwarmBroadcastHandler.m" \
+    "$ROOT/ios/screen_frame.m" \
+    "$ROOT/ios/screen_ipc.m" \
+    -framework Foundation -framework ReplayKit -framework CoreMedia \
+    -framework CoreVideo -framework Accelerate -framework ImageIO \
+    -o "$appex/SwarmBroadcast"
+  chmod +x "$appex/SwarmBroadcast"
+  write_broadcast_plist "$appex/Info.plist"
+}
+
 sign_if_asked() {
   local target=$1
   if [[ -z ${IOS_CODE_SIGN_IDENTITY:-} ]]; then
@@ -435,5 +523,6 @@ mkdir -p "$app"
 cp "$bin" "$app/Swarm"
 chmod +x "$app/Swarm"
 write_plist "$app/Info.plist" Swarm
+build_broadcast "$sdk" arm64 "$min_flag" "$app"
 sign_if_asked "$app"
 echo "$app"
