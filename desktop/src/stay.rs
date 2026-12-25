@@ -4,13 +4,17 @@
 //! Dock icon (`NSApplicationActivationPolicyAccessory`); showing the
 //! window brings it back (`Regular`). A left click on the menu bar or
 //! tray icon hides the window if it is open, and shows it otherwise.
-//! Linux still quits when the window is closed. The phone apps never
-//! come here.
+//! A launch or restart shows a short splash first. If Swarm can open
+//! by itself, a Mac or Windows then drops back to the menu bar or
+//! tray with no primary window. First-time setup and unlocking keep
+//! the window. Linux still quits when the window is closed, and still
+//! opens that window after the splash. The phone apps never come here.
 
-use crate::{AppWindow, SwarmTray};
+use crate::{AppWindow, Pane, SplashWindow, SwarmTray};
 use slint::{CloseRequestResponse, ComponentHandle};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// The window's close button hides it, rather than quitting, on a Mac
 /// and on Windows.
@@ -216,6 +220,291 @@ impl Session {
 thread_local! {
     static WINDOW: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) };
     static TRAY: RefCell<Option<SwarmTray>> = const { RefCell::new(None) };
+    static SPLASH: RefCell<Option<SplashWindow>> = const { RefCell::new(None) };
+    static STARTUP: RefCell<Startup> = RefCell::new(Startup::idle());
+    static HIDE_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+}
+
+/// How long the splash stays after Swarm is ready, so Ready can be read.
+const SPLASH_READY: Duration = Duration::from_millis(900);
+/// The shortest the splash stays, even if starting was quicker.
+const SPLASH_LEAST: Duration = Duration::from_millis(1400);
+
+/// Where a launch is: splash, waiting for a person, ready to hide, or done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupPhase {
+    Idle,
+    Splash,
+    NeedsUser,
+    HidePending,
+    Done,
+}
+
+/// What the splash should do once the window has something to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterSplash {
+    /// Keep the splash, then hide to the menu bar or tray.
+    HideToTray,
+    /// Put the splash away and open the usual window.
+    OpenWindow,
+}
+
+/// First-time setup, unlocking, recovery words, a lock, or a start that
+/// failed: the person needs the window.
+pub fn startup_needs_user(view: Pane) -> bool {
+    matches!(view, Pane::FirstRun | Pane::Unlock | Pane::Words | Pane::Locked | Pane::Fatal)
+}
+
+/// After the splash, hide to the tray only on a Mac or Windows that has
+/// its icon, and only when nobody had to unlock or set Swarm up.
+pub fn after_splash(stays: bool, tray: bool, needs_user: bool) -> AfterSplash {
+    if needs_user || !stays || !tray {
+        AfterSplash::OpenWindow
+    } else {
+        AfterSplash::HideToTray
+    }
+}
+
+pub fn splash_hint(stays: bool, macos: bool) -> &'static str {
+    if !stays {
+        ""
+    } else if macos {
+        "Swarm will stay in the menu bar."
+    } else {
+        "Swarm will stay in the notification area."
+    }
+}
+
+/// How long to keep the splash after Swarm is ready.
+pub fn splash_hold(started: Instant, now: Instant) -> Duration {
+    let elapsed = now.saturating_duration_since(started);
+    SPLASH_READY.max(SPLASH_LEAST.saturating_sub(elapsed))
+}
+
+#[derive(Clone, Debug)]
+struct Startup {
+    phase: StartupPhase,
+    tray: bool,
+    started: Option<Instant>,
+}
+
+impl Startup {
+    const fn idle() -> Self {
+        Self { phase: StartupPhase::Idle, tray: false, started: None }
+    }
+}
+
+/// The hide / confirm / splash moves, for the tests.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupSession {
+    pub stays: bool,
+    pub tray: bool,
+    pub phase: StartupPhase,
+    pub splash: bool,
+    pub hidden: bool,
+    pub dock: bool,
+}
+
+#[cfg(test)]
+impl StartupSession {
+    pub fn launched(stays: bool, tray: bool) -> Self {
+        Self { stays, tray, phase: StartupPhase::Splash, splash: true, hidden: true, dock: true }
+    }
+
+    pub fn saw(&mut self, view: Pane) {
+        if self.phase != StartupPhase::Splash && self.phase != StartupPhase::HidePending {
+            return;
+        }
+        if startup_needs_user(view) {
+            self.phase = StartupPhase::NeedsUser;
+            self.splash = false;
+            self.hidden = false;
+            self.dock = true;
+            return;
+        }
+        match after_splash(self.stays, self.tray, false) {
+            AfterSplash::HideToTray => {
+                self.phase = StartupPhase::HidePending;
+            }
+            AfterSplash::OpenWindow => {
+                self.phase = StartupPhase::Done;
+                self.splash = false;
+                self.hidden = false;
+                self.dock = true;
+            }
+        }
+    }
+
+    pub fn splash_finished(&mut self) {
+        if self.phase == StartupPhase::HidePending {
+            self.phase = StartupPhase::Done;
+            self.splash = false;
+            self.hidden = true;
+            self.dock = false;
+        }
+    }
+
+    pub fn tray_clicked(&mut self) {
+        if self.phase == StartupPhase::Splash || self.phase == StartupPhase::HidePending {
+            self.phase = StartupPhase::Done;
+            self.splash = false;
+            self.hidden = false;
+            self.dock = true;
+            return;
+        }
+        if self.hidden {
+            self.hidden = false;
+            self.dock = true;
+        } else {
+            self.hidden = true;
+            self.dock = false;
+        }
+    }
+}
+
+/// A launch or restart: remember the window, and show the splash instead
+/// of the main window until starting has finished.
+pub fn begin_startup(ui: &AppWindow, tray: bool) {
+    WINDOW.with(|slot| *slot.borrow_mut() = Some(ui.as_weak()));
+    STARTUP.with(|slot| {
+        *slot.borrow_mut() = Startup { phase: StartupPhase::Splash, tray, started: Some(Instant::now()) };
+    });
+}
+
+pub fn holding_for_startup() -> bool {
+    STARTUP.with(|slot| slot.borrow().phase == StartupPhase::Splash || slot.borrow().phase == StartupPhase::HidePending)
+}
+
+pub fn show_startup_splash() -> anyhow::Result<()> {
+    if STARTUP.with(|slot| slot.borrow().phase) != StartupPhase::Splash {
+        return Ok(());
+    }
+    if SPLASH.with(|slot| slot.borrow().is_some()) {
+        return Ok(());
+    }
+    let splash = SplashWindow::new()?;
+    splash.set_status("Starting…".into());
+    splash.set_hint(splash_hint(stays(), cfg!(target_os = "macos")).into());
+    splash.window().on_close_requested({
+        move || match close_action() {
+            CloseAction::Hide => {
+                hide_splash_to_tray();
+                CloseRequestResponse::HideWindow
+            }
+            CloseAction::Quit => {
+                quit_now();
+                CloseRequestResponse::HideWindow
+            }
+        }
+    });
+    splash.show()?;
+    #[cfg(target_os = "macos")]
+    macos::set_dock_visible(true);
+    SPLASH.with(|slot| *slot.borrow_mut() = Some(splash));
+    Ok(())
+}
+
+pub fn hide_startup_splash() {
+    cancel_hide_timer();
+    SPLASH.with(|slot| {
+        if let Some(splash) = slot.borrow_mut().take() {
+            let _ = splash.hide();
+        }
+    });
+}
+
+/// A snapshot reached the window: first-time setup and unlocking keep
+/// it; a normal start hides to the tray on a Mac and on Windows.
+pub fn after_snapshot(window: &slint::Window, view: Pane) {
+    let phase = STARTUP.with(|slot| slot.borrow().phase);
+    if phase != StartupPhase::Splash && phase != StartupPhase::HidePending {
+        return;
+    }
+    if startup_needs_user(view) {
+        finish_startup_with_window();
+        return;
+    }
+    if phase == StartupPhase::HidePending {
+        return;
+    }
+    let (stays_now, tray) = STARTUP.with(|slot| (stays(), slot.borrow().tray));
+    match after_splash(stays_now, tray, false) {
+        AfterSplash::HideToTray => schedule_hide_after_splash(),
+        AfterSplash::OpenWindow => {
+            let _ = window;
+            finish_startup_with_window();
+        }
+    }
+}
+
+fn schedule_hide_after_splash() {
+    STARTUP.with(|slot| slot.borrow_mut().phase = StartupPhase::HidePending);
+    SPLASH.with(|slot| {
+        if let Some(splash) = slot.borrow().as_ref() {
+            splash.set_status("Ready".into());
+        }
+    });
+    let hold = STARTUP.with(|slot| {
+        slot.borrow().started.map(|started| splash_hold(started, Instant::now())).unwrap_or(SPLASH_READY)
+    });
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::SingleShot, hold, || {
+        hide_splash_to_tray();
+    });
+    HIDE_TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
+}
+
+fn hide_splash_to_tray() {
+    let phase = STARTUP.with(|slot| slot.borrow().phase);
+    if phase != StartupPhase::Splash && phase != StartupPhase::HidePending {
+        return;
+    }
+    cancel_hide_timer();
+    hide_startup_splash();
+    STARTUP.with(|slot| slot.borrow_mut().phase = StartupPhase::Done);
+    crate::IN_USE.store(false, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    macos::set_dock_visible(false);
+}
+
+fn finish_startup_with_window() {
+    let needs_user = WINDOW.with(|slot| {
+        slot.borrow().as_ref().and_then(|w| w.upgrade()).is_some_and(|ui| startup_needs_user(ui.global::<crate::App>().get_view()))
+    });
+    cancel_hide_timer();
+    STARTUP.with(|slot| {
+        slot.borrow_mut().phase = if needs_user { StartupPhase::NeedsUser } else { StartupPhase::Done };
+    });
+    WINDOW.with(|slot| {
+        if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+            show_window(&ui);
+            after_shown_window(ui.window());
+        }
+    });
+    // Show the main window first: on Linux, hiding the last window would
+    // end the event loop.
+    hide_startup_splash();
+}
+
+fn cancel_hide_timer() {
+    HIDE_TIMER.with(|slot| {
+        if let Some(timer) = slot.borrow_mut().take() {
+            timer.stop();
+        }
+    });
+}
+
+fn take_splash_for_window() -> bool {
+    let phase = STARTUP.with(|slot| slot.borrow().phase);
+    if phase == StartupPhase::Splash || phase == StartupPhase::HidePending {
+        cancel_hide_timer();
+        hide_startup_splash();
+        STARTUP.with(|slot| slot.borrow_mut().phase = StartupPhase::Done);
+        true
+    } else {
+        false
+    }
 }
 
 /// The tray, hide-on-close, and quit confirmation, on a Mac and on
@@ -301,7 +590,8 @@ pub fn asked_to_quit() {
         QuitAction::Ask => {
             WINDOW.with(|slot| {
                 if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
-                    HIDDEN_BEFORE_QUIT.store(!ui.window().is_visible(), Ordering::Relaxed);
+                    let hidden = !ui.window().is_visible();
+                    HIDDEN_BEFORE_QUIT.store(hidden, Ordering::Relaxed);
                     show_window(&ui);
                     ui.global::<crate::App>().set_quit_confirm_shown(true);
                 } else {
@@ -314,6 +604,7 @@ pub fn asked_to_quit() {
 
 fn quit_now() {
     force_quit();
+    hide_startup_splash();
     WINDOW.with(|slot| {
         if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
             ui.global::<crate::App>().set_quit_confirm_shown(false);
@@ -356,6 +647,11 @@ fn hide_window(ui: &AppWindow) {
 /// Left click on the menu bar or tray icon: hide the window if it is
 /// open, otherwise show it. Open Swarm in the menu still always shows.
 fn toggle_window(ui: &AppWindow) {
+    if holding_for_startup() {
+        show_window(ui);
+        after_shown_window(ui.window());
+        return;
+    }
     let open = window_is_open(ui.window().is_visible(), ui.window().is_minimized());
     #[cfg(target_os = "macos")]
     let open_when_activated = macos::take_activate_open();
@@ -375,6 +671,7 @@ pub fn show_window(ui: &AppWindow) {
     macos::set_dock_visible(true);
     let _ = ui.show();
     bring_to_front(ui.window());
+    take_splash_for_window();
 }
 
 pub fn surface(window: &slint::Window) {
@@ -385,6 +682,7 @@ pub fn surface(window: &slint::Window) {
     macos::set_dock_visible(true);
     let _ = window.show();
     bring_to_front(window);
+    take_splash_for_window();
 }
 
 /// A call ringing, someone asking to share a screen, or a remote-help
@@ -393,7 +691,7 @@ pub fn surface_if_needed(window: &slint::Window, ring: bool, screen: bool, contr
     if !stays() || !(ring || screen || control) {
         return;
     }
-    if !window.is_visible() {
+    if holding_for_startup() || !window.is_visible() {
         surface(window);
     } else {
         #[cfg(target_os = "macos")]
@@ -539,6 +837,12 @@ mod macos {
     }
 
     fn reopen_if_hidden() {
+        // Launching Swarm makes it active while the splash is up and the
+        // main window is still hidden. Opening the window then would skip
+        // the splash and leave it on screen.
+        if crate::stay::holding_for_startup() {
+            return;
+        }
         REOPEN.with(|slot| {
             if let Some(ui) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
                 note_activate_open(window_is_open(ui.window().is_visible(), ui.window().is_minimized()));
@@ -775,5 +1079,76 @@ mod tests {
         s.quit_asked();
         s.keep_running();
         assert!(!s.confirm && !s.quit && !s.hidden, "Keep running still leaves Swarm going");
+    }
+
+    #[test]
+    fn splash_then_hides_to_the_tray_when_swarm_opens_by_itself() {
+        assert_eq!(after_splash(true, true, false), AfterSplash::HideToTray);
+        assert_eq!(after_splash(true, true, true), AfterSplash::OpenWindow);
+        assert_eq!(after_splash(true, false, false), AfterSplash::OpenWindow, "no tray: keep the window");
+        assert_eq!(after_splash(false, false, false), AfterSplash::OpenWindow, "Linux opens the window");
+        assert!(startup_needs_user(Pane::Unlock));
+        assert!(startup_needs_user(Pane::FirstRun));
+        assert!(startup_needs_user(Pane::Words));
+        assert!(startup_needs_user(Pane::Locked));
+        assert!(startup_needs_user(Pane::Fatal));
+        assert!(!startup_needs_user(Pane::Mine));
+
+        let mut mac = StartupSession::launched(true, true);
+        mac.saw(Pane::Mine);
+        assert_eq!(mac.phase, StartupPhase::HidePending);
+        assert!(mac.splash && mac.hidden, "splash stays until Ready has been shown");
+        mac.splash_finished();
+        assert_eq!(mac.phase, StartupPhase::Done);
+        assert!(!mac.splash && mac.hidden && !mac.dock, "then no window, and on a Mac no Dock icon");
+        mac.tray_clicked();
+        assert!(!mac.hidden && mac.dock, "a click opens the window, and the Dock icon");
+    }
+
+    #[test]
+    fn splash_keeps_the_window_for_unlock_or_first_run() {
+        let mut unlock = StartupSession::launched(true, true);
+        unlock.saw(Pane::Unlock);
+        assert_eq!(unlock.phase, StartupPhase::NeedsUser);
+        assert!(!unlock.splash && !unlock.hidden && unlock.dock, "unlock keeps the window");
+        unlock.saw(Pane::Mine);
+        assert_eq!(unlock.phase, StartupPhase::NeedsUser, "after unlocking, the window stays");
+        assert!(!unlock.hidden);
+
+        let mut first = StartupSession::launched(true, true);
+        first.saw(Pane::FirstRun);
+        assert!(!first.hidden && !first.splash);
+        first.saw(Pane::Words);
+        assert_eq!(first.phase, StartupPhase::NeedsUser);
+    }
+
+    #[test]
+    fn tray_click_during_the_splash_opens_the_window() {
+        let mut s = StartupSession::launched(true, true);
+        s.tray_clicked();
+        assert_eq!(s.phase, StartupPhase::Done);
+        assert!(!s.splash && !s.hidden && s.dock, "click during splash opens Swarm");
+        s.tray_clicked();
+        assert!(s.hidden && !s.dock, "later clicks toggle as usual");
+    }
+
+    #[test]
+    fn linux_splash_then_opens_the_usual_window() {
+        let mut linux = StartupSession::launched(false, false);
+        linux.saw(Pane::Mine);
+        linux.splash_finished();
+        assert_eq!(linux.phase, StartupPhase::Done);
+        assert!(!linux.splash && !linux.hidden, "Linux keeps the window");
+        assert_eq!(splash_hint(false, false), "");
+        assert_eq!(splash_hint(true, true), "Swarm will stay in the menu bar.");
+        assert_eq!(splash_hint(true, false), "Swarm will stay in the notification area.");
+    }
+
+    #[test]
+    fn splash_stays_long_enough_to_read() {
+        let start = Instant::now();
+        assert_eq!(splash_hold(start, start), SPLASH_LEAST);
+        assert_eq!(splash_hold(start, start + SPLASH_LEAST), SPLASH_READY);
+        assert_eq!(splash_hold(start, start + Duration::from_secs(5)), SPLASH_READY);
     }
 }

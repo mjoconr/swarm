@@ -3,6 +3,57 @@ import { Row, ChatLine, Member, CallMember, CodeRead, PostItem, TransferItem, Hi
 export { PhoneWindow } from "phone.slint";
 export { App, Look, Row, ChatLine, Member, CallMember, PostItem, TransferItem, Hint, Detail, Roles, Pane, Panes, Setting, Answer, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, KeyCommand, HelpRow, HelpBlock, HelpKind } from "parts.slint";
 
+// Shown for a moment when Swarm starts, then put away. On a Mac and on
+// Windows a normal restart then stays in the menu bar or tray; Linux
+// opens the usual window afterwards. First-time setup and unlocking
+// skip this and keep the main window.
+export component SplashWindow inherits Window {
+    icon: @image-url("../../assets/icon/window.png");
+    title: "Swarm";
+    preferred-width: 380px;
+    preferred-height: 300px;
+    min-width: 320px;
+    min-height: 260px;
+    background: #2E3034;
+    in property <string> status: "Starting…";
+    in property <string> hint: "";
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 14px;
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../../assets/icon/linux/256.png");
+                width: 112px;
+                height: 112px;
+                image-fit: contain;
+            }
+        }
+        Text {
+            text: "Swarm";
+            color: #ffffff;
+            font-size: 28px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.status;
+            color: #FF7C00;
+            font-size: 16px;
+            horizontal-alignment: center;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: #c8c8c8;
+            font-size: 13px;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+    }
+}
+
 // The menu bar (a Mac) and the notification area (Windows). Open Swarm
 // brings the window back; Quit Swarm asks first. A left click shows the
 // window, or hides it if it is already open; a right click opens this menu.
