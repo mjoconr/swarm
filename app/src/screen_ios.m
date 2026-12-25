@@ -81,7 +81,7 @@ static UIWindow *key_window(void) {
             return windowScene.windows.firstObject;
         }
     }
-    return UIApplication.sharedApplication.windows.firstObject;
+    return nil;
 }
 
 static void on_main(void (^block)(void)) {

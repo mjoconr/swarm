@@ -81,15 +81,36 @@ static uint8_t *scale_rgb(const uint8_t *src, size_t width, size_t height, size_
         dh = 1;
     }
     uint8_t *dst = malloc(dw * dh * 3);
-    if (!dst) {
-        return NULL;
-    }
-    vImage_Buffer in = {(void *)src, height, width, width * 3};
-    vImage_Buffer out = {dst, dh, dw, dw * 3};
-    if (vImageScale_RGB888(&in, &out, NULL, kvImageNoFlags) != kvImageNoError) {
+    uint8_t *src_bgra = malloc(width * height * 4);
+    uint8_t *dst_bgra = malloc(dw * dh * 4);
+    if (!dst || !src_bgra || !dst_bgra) {
         free(dst);
+        free(src_bgra);
+        free(dst_bgra);
         return NULL;
     }
+    // vImage scales 32-bit pixels, not packed RGB.
+    for (size_t i = 0; i < width * height; i++) {
+        src_bgra[i * 4 + 0] = src[i * 3 + 2];
+        src_bgra[i * 4 + 1] = src[i * 3 + 1];
+        src_bgra[i * 4 + 2] = src[i * 3 + 0];
+        src_bgra[i * 4 + 3] = 255;
+    }
+    vImage_Buffer in = {src_bgra, height, width, width * 4};
+    vImage_Buffer out = {dst_bgra, dh, dw, dw * 4};
+    vImage_Error scaled = vImageScale_ARGB8888(&in, &out, NULL, kvImageNoFlags);
+    free(src_bgra);
+    if (scaled != kvImageNoError) {
+        free(dst);
+        free(dst_bgra);
+        return NULL;
+    }
+    for (size_t i = 0; i < dw * dh; i++) {
+        dst[i * 3 + 0] = dst_bgra[i * 4 + 2];
+        dst[i * 3 + 1] = dst_bgra[i * 4 + 1];
+        dst[i * 3 + 2] = dst_bgra[i * 4 + 0];
+    }
+    free(dst_bgra);
     *out_w = dw;
     *out_h = dh;
     return dst;
