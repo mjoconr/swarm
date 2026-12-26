@@ -188,6 +188,34 @@ fn is_ula(ip: Ipv6Addr) -> bool {
     ip.octets()[0] & 0xfe == 0xfc
 }
 
+/// Drop addresses that are this device itself. Dialling them never
+/// reaches a peer, and on a Mac with many interfaces those tries pile
+/// up as unanswered local and link-local handshakes.
+///
+/// Match IP and port, not IP alone: two Swarm nodes on one machine
+/// share `::1` / `127.0.0.1` and are told apart by port. An IPv6
+/// scope is ignored, since a kept link-local address has none.
+pub fn without_own(addrs: Vec<SocketAddr>, own: &[String]) -> Vec<SocketAddr> {
+    let mine: Vec<(IpAddr, u16)> = own
+        .iter()
+        .flat_map(|a| crate::peers::literal_addresses(a))
+        .map(|a| {
+            let a = crate::transport::canonical(a);
+            (a.ip(), a.port())
+        })
+        .collect();
+    if mine.is_empty() {
+        return addrs;
+    }
+    addrs
+        .into_iter()
+        .filter(|addr| {
+            let canon = crate::transport::canonical(*addr);
+            !mine.contains(&(canon.ip(), canon.port()))
+        })
+        .collect()
+}
+
 /// `addrs` in the order to dial them. One address on this network, then
 /// one global address, then the rest of each, then link-local. The first
 /// success is kept (`dial_any`), so the network you're on is taken when
@@ -306,5 +334,25 @@ mod tests {
         let addrs = dialable(&["fe80::1".into(), "2001:db8::1".into()], &[2, 5]);
         let shown: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
         assert_eq!(shown, vec!["[fe80::1%2]:1977", "[fe80::1%5]:1977", "[2001:db8::1]:1977"]);
+    }
+
+    #[test]
+    fn this_devices_own_addresses_are_not_dialled() {
+        let addrs = vec![
+            "192.168.1.5:1977".parse().unwrap(),
+            "192.168.1.9:1977".parse().unwrap(),
+            "[fe80::1%4]:1977".parse().unwrap(),
+        ];
+        let kept = without_own(addrs, &["192.168.1.5".into(), "fe80::1".into()]);
+        let shown: Vec<String> = kept.iter().map(|a| a.to_string()).collect();
+        assert_eq!(shown, vec!["192.168.1.9:1977"]);
+
+        let same_host = vec![
+            "[::1]:4001".parse().unwrap(),
+            "[::1]:4002".parse().unwrap(),
+        ];
+        let kept = without_own(same_host, &["[::1]:4001".into()]);
+        let shown: Vec<String> = kept.iter().map(|a| a.to_string()).collect();
+        assert_eq!(shown, vec!["[::1]:4002"]);
     }
 }

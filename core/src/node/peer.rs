@@ -628,6 +628,8 @@ impl PeerTask {
                 resolved.push(addr);
             }
         }
+        let own = self.ctx.my_addresses.borrow().clone();
+        let resolved = crate::addressbook::without_own(resolved, &own);
         let ordered = crate::addressbook::order_dials(resolved, self.last_good);
         if self.dials % ALL_LEARNED_EVERY == 1 { ordered } else { ordered.into_iter().take(LEARNED_EACH_TIME).collect() }
     }
@@ -648,6 +650,9 @@ impl PeerTask {
         let met: std::collections::HashSet<SocketAddr> = known.iter().flat_map(|d| crate::addressbook::dialable(&crate::addressbook::load(&dir, d), &scopes)).collect();
         let learned = crate::addressbook::dialable(&crate::addressbook::load(&dir, &peer.public_key), &scopes);
         let typed = crate::peers::resolve_address(&peer.address).await.unwrap_or_default();
+        let own = self.ctx.my_addresses.borrow().clone();
+        let learned = crate::addressbook::without_own(learned, &own);
+        let typed = crate::addressbook::without_own(typed, &own);
         let mut unmet: Vec<SocketAddr> = Vec::new();
         for addr in learned.into_iter().chain(typed) {
             if !met.contains(&addr) && !unmet.contains(&addr) {
