@@ -335,7 +335,10 @@ pub async fn watch_socket(endpoint: Endpoint, log: crate::node::Logger) {
         }
         if recovery.tx_stuck() {
             recovery.request();
-            log("QUIC socket is receiving but not sending: opening it again".into());
+            log(format!(
+                "QUIC socket is receiving but not sending: opening it again (no successful send for {} ms)",
+                recovery.silent_for_ms()
+            ));
         }
         if !recovery.due() {
             continue;

@@ -39,6 +39,25 @@
 //! seconds, the socket is treated as wedged and rebound, with the
 //! same wait as any other rebind so a dead path is not opened in a
 //! loop.
+//!
+//! A healthy idle link is different. A ping goes out, the peer's ACK
+//! comes back, and that ACK is not ack-eliciting, so nothing is sent
+//! in reply. The next ping is a heartbeat later (5 s). Treating "last
+//! receive is newer than last send, and the send is more than 3 s
+//! old" as a stall rebinds a socket that is merely waiting. Each
+//! rebind retires the live socket, and the relay then hears nothing
+//! until the path is up again. A stall is a receive burst that lasts
+//! `TX_STUCK_AFTER` with no successful send: retries keep arriving
+//! when transmit is wedged, and an idle ACK does not.
+//!
+//! `EHOSTUNREACH` is a path error, not a dead socket. The 4.0.20 Mac
+//! log shows that error to the relay itself while SSH to the same
+//! host still worked, and again on an IPv6 address a few hundred
+//! milliseconds before the Finder link came up. Eight of those in a
+//! row used to rebind. A path error means the kernel answered, so
+//! transmit is alive; the datagram is dropped and QUIC retries. On
+//! macOS the send is tried once more with no packet-info control
+//! message, in case a stale source address is what the stack refused.
 
 use std::future::Future;
 use std::io::{self, IoSliceMut};
@@ -60,9 +79,6 @@ const REBIND_MOST: Duration = Duration::from_secs(30);
 /// Wall-clock time this far ahead of the monotonic clock means the
 /// machine slept. Display sleep does not move the two clocks apart.
 const SLEPT_FOR: Duration = Duration::from_secs(5);
-/// Consecutive per-destination failures to a non-link-local address
-/// before the socket itself is treated as broken.
-const DEST_FAILURES_BEFORE_REBIND: u32 = 8;
 /// How long `SendPoller` waits while a rebind is pending.
 const STALL_WAIT: Duration = Duration::from_millis(200);
 /// How long a poller waits after `WouldBlock` / `ENOBUFS` before
@@ -77,6 +93,13 @@ const ENOBUFS_RETRIES: u32 = 3;
 const TX_STUCK_AFTER: Duration = Duration::from_secs(3);
 #[cfg(test)]
 const TX_STUCK_AFTER: Duration = Duration::from_millis(250);
+/// A gap this long between receives ends a burst. Idle heartbeats
+/// are 5 s apart, so one ACK does not keep a burst alive. A wedged
+/// transmit side keeps hearing QUIC retries well inside this gap.
+#[cfg(not(test))]
+const RECV_BURST_GAP: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const RECV_BURST_GAP: Duration = Duration::from_millis(80);
 
 /// Recovery flags that must move together. A stall without a pending
 /// rebind would refuse every send and never ask `watch_socket` to open
@@ -90,14 +113,14 @@ struct Flags {
     next_ms: u64,
     /// Failed rebinds in a row, for the wait.
     failures: u32,
-    /// Consecutive per-destination send failures to a routed address.
-    dest_failures: u32,
     /// Last millisecond a per-destination or link-local send failure was logged.
     last_dest_log_ms: u64,
     /// Last millisecond a datagram actually left the socket. 0: none yet.
     last_send_ok_ms: u64,
     /// Last millisecond a datagram arrived. 0: none yet.
     last_recv_ms: u64,
+    /// When the current receive burst started. 0: none yet.
+    recv_burst_start_ms: u64,
     /// A receive-without-send stall has already asked for a rebind.
     tx_stuck_asked: bool,
 }
@@ -133,10 +156,10 @@ impl Recovery {
                 stalled: false,
                 next_ms: 0,
                 failures: 0,
-                dest_failures: 0,
                 last_dest_log_ms: 0,
                 last_send_ok_ms: 0,
                 last_recv_ms: 0,
+                recv_burst_start_ms: 0,
                 tx_stuck_asked: false,
             }),
             origin: Instant::now(),
@@ -170,55 +193,65 @@ impl Recovery {
         flags.stalled = true;
     }
 
-    /// A send succeeded: the socket is still reaching someone.
+    /// A send succeeded, or the kernel answered a path error. Either
+    /// way the transmit side is alive.
     fn note_send_ok(&self) {
         let mut flags = self.flags();
-        flags.dest_failures = 0;
         flags.last_send_ok_ms = self.now_ms().max(1);
+        flags.recv_burst_start_ms = 0;
         flags.tx_stuck_asked = false;
     }
 
     /// A datagram arrived. Used with `tx_stuck` to notice a socket
     /// that still receives after transmits have stopped.
     pub fn note_recv(&self) {
-        self.flags().last_recv_ms = self.now_ms().max(1);
+        let mut flags = self.flags();
+        let now = self.now_ms().max(1);
+        let gap = RECV_BURST_GAP.as_millis() as u64;
+        if flags.last_recv_ms == 0 || now.saturating_sub(flags.last_recv_ms) > gap {
+            flags.recv_burst_start_ms = now;
+        }
+        flags.last_recv_ms = now;
     }
 
-    /// True once when receives have continued for `TX_STUCK_AFTER`
+    /// How long since a datagram last left the socket. Logged when a
+    /// receive-without-send stall asks for a rebind.
+    pub fn silent_for_ms(&self) -> u64 {
+        let flags = self.flags();
+        let now = self.now_ms();
+        if flags.last_send_ok_ms == 0 {
+            now
+        } else {
+            now.saturating_sub(flags.last_send_ok_ms)
+        }
+    }
+
+    /// True once when a receive burst has lasted `TX_STUCK_AFTER`
     /// without a successful send. Asking twice before the rebind
-    /// would just log again. A receive that has already gone quiet
-    /// is idle, not a wedged transmit side.
+    /// would just log again. One ACK after a send, then quiet, is
+    /// idle traffic: the burst ends when receives pause.
     pub fn tx_stuck(&self) -> bool {
         let mut flags = self.flags();
-        if flags.tx_stuck_asked || flags.last_recv_ms == 0 {
+        if flags.tx_stuck_asked || flags.recv_burst_start_ms == 0 || flags.last_recv_ms == 0 {
             return false;
         }
         if flags.last_send_ok_ms >= flags.last_recv_ms {
             return false;
         }
-        let now = self.now_ms();
-        let stuck_after = TX_STUCK_AFTER.as_millis() as u64;
-        if now.saturating_sub(flags.last_recv_ms) > stuck_after {
+        if flags.last_send_ok_ms > flags.recv_burst_start_ms {
             return false;
         }
-        let since_send = if flags.last_send_ok_ms == 0 {
-            now
-        } else {
-            now.saturating_sub(flags.last_send_ok_ms)
-        };
-        if since_send < stuck_after {
+        let now = self.now_ms();
+        let stuck_after = TX_STUCK_AFTER.as_millis() as u64;
+        let burst_gap = RECV_BURST_GAP.as_millis() as u64;
+        if now.saturating_sub(flags.last_recv_ms) > burst_gap {
+            return false;
+        }
+        if now.saturating_sub(flags.recv_burst_start_ms) < stuck_after {
             return false;
         }
         flags.tx_stuck_asked = true;
         true
-    }
-
-    /// A per-destination failure to a routed address. True once enough
-    /// of them have happened in a row that the socket itself is suspect.
-    fn note_dest_failure(&self) -> bool {
-        let mut flags = self.flags();
-        flags.dest_failures = flags.dest_failures.saturating_add(1);
-        flags.dest_failures >= DEST_FAILURES_BEFORE_REBIND
     }
 
     /// Whether a per-destination or link-local failure should be written
@@ -263,9 +296,9 @@ impl Recovery {
         flags.want = false;
         flags.stalled = false;
         flags.failures = 0;
-        flags.dest_failures = 0;
         flags.last_send_ok_ms = self.now_ms().max(1);
         flags.last_recv_ms = 0;
+        flags.recv_burst_start_ms = 0;
         flags.tx_stuck_asked = false;
         flags.next_ms = self.now_ms() + REBIND_FIRST.as_millis() as u64;
     }
@@ -480,10 +513,9 @@ fn send_failure_recovers(dest: SocketAddr, error: &io::Error, recovery: &Recover
         return false;
     }
     if per_destination_error(error) {
-        if recovery.note_dest_failure() {
-            tracing::warn!(%dest, error = %error, "repeated QUIC sends failed; rebinding the socket");
-            return true;
-        }
+        // A path error is not a dead socket. The 4.0.20 Mac reported
+        // `EHOSTUNREACH` to the relay while that host was reachable,
+        // and eight of those used to rebind.
         if recovery.should_log_dest_failure() {
             tracing::warn!(%dest, error = %error, "QUIC send to one destination failed");
         }
@@ -639,8 +671,10 @@ impl AsyncUdpSocket for SeenSocket {
                     // would stop that connection's sends for good.
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                // Drop this datagram. QUIC will retransmit; other peers
-                // keep sending on the same socket.
+                // The kernel answered, so transmit is alive. Drop this
+                // datagram. QUIC will retransmit; other peers keep
+                // sending on the same socket.
+                self.recovery.note_send_ok();
                 Ok(())
             }
         }
@@ -807,7 +841,10 @@ impl SendPoller {
 fn retry_plain(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EINVAL) | Some(libc::EADDRNOTAVAIL)
+        Some(libc::EINVAL)
+            | Some(libc::EADDRNOTAVAIL)
+            | Some(libc::EHOSTUNREACH)
+            | Some(libc::EHOSTDOWN)
     )
 }
 
@@ -1042,6 +1079,33 @@ mod tests {
 
         assert!(!send_failure_recovers(routed, &host_unreach, &recovery));
         assert!(!recovery.stalled());
+
+        for _ in 0..16 {
+            assert!(
+                !send_failure_recovers(routed, &host_unreach, &recovery),
+                "repeated EHOSTUNREACH is a path error, not a dead socket"
+            );
+        }
+        assert!(!recovery.stalled());
+        assert!(!recovery.due());
+    }
+
+    /// The kernel answered, so a path error is not the 4.0.19 freeze.
+    #[test]
+    fn a_path_error_counts_as_transmit_alive() {
+        let recovery = Recovery::new();
+        recovery.note_recv();
+        recovery.note_send_ok();
+        let until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(50);
+        while Instant::now() < until {
+            recovery.note_recv();
+            recovery.note_send_ok();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !recovery.tx_stuck(),
+            "a kernel-answered send must not look like a wedged transmit side"
+        );
     }
 
     #[test]
@@ -1400,6 +1464,108 @@ mod tests {
         assert!(
             !recovery.tx_stuck(),
             "an idle socket after one receive must not rebind"
+        );
+        assert!(!recovery.due());
+    }
+
+    /// A healthy idle link sends a ping, hears the peer's ACK, and then
+    /// goes quiet until the next heartbeat. The ACK is not ack-eliciting,
+    /// so nothing is sent in reply. Three seconds later that ACK is still
+    /// "recent" to a detector that only compares last send with last
+    /// receive, and a 5 s heartbeat has not gone out yet. That is ordinary
+    /// idle traffic, not the 4.0.19 freeze.
+    #[test]
+    fn an_ack_after_a_send_is_not_a_transmit_stall() {
+        let recovery = Recovery::new();
+        recovery.note_send_ok();
+        let sent = Instant::now();
+        std::thread::sleep(Duration::from_millis(10));
+        recovery.note_recv();
+        // Stay inside the window where the ACK is still recent and the
+        // send is already older than TX_STUCK_AFTER.
+        while sent.elapsed() < TX_STUCK_AFTER + Duration::from_millis(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            sent.elapsed() < TX_STUCK_AFTER + Duration::from_millis(40),
+            "the ACK must still count as a recent receive"
+        );
+        assert!(
+            !recovery.tx_stuck(),
+            "one ACK after a send must not look like a wedged transmit side"
+        );
+        assert!(!recovery.due());
+    }
+
+    /// Receives that pause for longer than a burst gap are separate
+    /// idle packets, not a wedged transmit side.
+    #[test]
+    fn receives_separated_by_an_idle_gap_are_not_a_stall() {
+        let recovery = Recovery::new();
+        recovery.note_send_ok();
+        let until = Instant::now() + TX_STUCK_AFTER + RECV_BURST_GAP + Duration::from_millis(40);
+        while Instant::now() < until {
+            recovery.note_recv();
+            std::thread::sleep(RECV_BURST_GAP + Duration::from_millis(20));
+        }
+        assert!(
+            !recovery.tx_stuck(),
+            "sparse receives after a send must not rebind"
+        );
+        assert!(!recovery.due());
+    }
+
+    /// Soak the idle pattern a Mac actually runs: send, hear an ACK,
+    /// wait past the stall timeout, repeat. A healthy socket must
+    /// never ask to be opened again. Then stop sending and keep
+    /// receiving, which is the 4.0.19 freeze, and recovery must fire.
+    #[test]
+    fn idle_acks_never_rebind_and_a_later_freeze_still_does() {
+        let recovery = Recovery::new();
+        let soak_until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < soak_until {
+            recovery.note_send_ok();
+            std::thread::sleep(Duration::from_millis(10));
+            recovery.note_recv();
+            std::thread::sleep(TX_STUCK_AFTER + Duration::from_millis(30));
+            assert!(!recovery.tx_stuck(), "idle ACK traffic asked for a rebind");
+            assert!(!recovery.due());
+        }
+
+        let freeze_until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(50);
+        while Instant::now() < freeze_until {
+            recovery.note_recv();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            recovery.tx_stuck(),
+            "receives that keep coming with no send must still rebind"
+        );
+        recovery.request();
+        assert!(recovery.due());
+    }
+
+    /// A path refusal is answered by the kernel, so transmit is alive
+    /// even if nothing reachable was sent to.
+    #[tokio::test]
+    async fn a_refused_path_send_does_not_look_like_a_transmit_stall() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("[::]:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
+        let dest: SocketAddr = "[fe80::1]:9".parse().unwrap();
+        let _ = seen.try_send(&transmit_to(dest, b"probe"));
+        assert!(!recovery.stalled());
+        assert!(!recovery.due());
+
+        let until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(50);
+        while Instant::now() < until {
+            recovery.note_recv();
+            let _ = seen.try_send(&transmit_to(dest, b"probe"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !recovery.tx_stuck(),
+            "a path error the kernel answered must not rebind"
         );
         assert!(!recovery.due());
     }
