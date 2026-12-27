@@ -58,12 +58,26 @@
 //! transmit is alive; the datagram is dropped and QUIC retries. On
 //! macOS the send is tried once more with no packet-info control
 //! message, in case a stale source address is what the stack refused.
+//!
+//! The PR #39 soak still had gaps of 4–17 s, and 80–90 s while the
+//! Finder link was down, with no completed send at all. A path error
+//! that returns would have refreshed that clock. `sendmsg` on macOS
+//! can sit in the kernel after a neighbour miss, and a call from the
+//! endpoint's receive path then stops receives being processed, so
+//! the receive-burst detector never fires. Sends therefore run on
+//! their own thread. `try_send` waits only a short time; if the
+//! kernel still has the datagram, Quinn is told to try again, and a
+//! send that stays in the kernel for `TX_STUCK_AFTER` rebinds the
+//! socket. A link-local source address is not used toward a routed
+//! peer: the relay then sees the Mac at `fe80::`, and that path
+//! does not carry the reply.
 
 use std::future::Future;
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
@@ -85,6 +99,12 @@ const STALL_WAIT: Duration = Duration::from_millis(200);
 /// probing the socket again. Edge-triggered writability may never
 /// wake the waiter, so this bound is what keeps TX from wedging.
 const WRITE_RETRY: Duration = Duration::from_millis(20);
+/// How long `try_send` waits for the send thread. A kernel call that
+/// lasts longer is left running; Quinn is told to try again, and a
+/// call that lasts `TX_STUCK_AFTER` rebinds the socket.
+const SEND_WAIT: Duration = Duration::from_millis(100);
+/// Destinations remembered for the rebind log.
+const RECENT_DESTS: usize = 6;
 /// Immediate `sendmsg` retries when the stack reports `ENOBUFS`.
 const ENOBUFS_RETRIES: u32 = 3;
 /// Receiving this long with no successful send means the transmit
@@ -123,6 +143,21 @@ struct Flags {
     recv_burst_start_ms: u64,
     /// A receive-without-send stall has already asked for a rebind.
     tx_stuck_asked: bool,
+    /// Send attempts since the last completed send.
+    attempts_since_ok: u32,
+    /// Completed sends the kernel refused since the last success.
+    failed_since_ok: u32,
+    /// `WouldBlock` / `ENOBUFS` since the last completed send.
+    blocked_since_ok: u32,
+    /// Recent destinations, oldest first.
+    recent_dests: [Option<SocketAddr>; RECENT_DESTS],
+    recent_len: usize,
+    /// When the send now in the kernel started. 0: none.
+    in_flight_since_ms: u64,
+    in_flight_dest: Option<SocketAddr>,
+    in_flight_src: Option<IpAddr>,
+    /// A stuck kernel send has already asked for a rebind.
+    send_stuck_asked: bool,
 }
 
 /// Shared by the socket and the task that rebinds it.
@@ -161,6 +196,15 @@ impl Recovery {
                 last_recv_ms: 0,
                 recv_burst_start_ms: 0,
                 tx_stuck_asked: false,
+                attempts_since_ok: 0,
+                failed_since_ok: 0,
+                blocked_since_ok: 0,
+                recent_dests: [None; RECENT_DESTS],
+                recent_len: 0,
+                in_flight_since_ms: 0,
+                in_flight_dest: None,
+                in_flight_src: None,
+                send_stuck_asked: false,
             }),
             origin: Instant::now(),
             last_wall: Mutex::new(SystemTime::now()),
@@ -200,6 +244,103 @@ impl Recovery {
         flags.last_send_ok_ms = self.now_ms().max(1);
         flags.recv_burst_start_ms = 0;
         flags.tx_stuck_asked = false;
+        flags.attempts_since_ok = 0;
+        flags.failed_since_ok = 0;
+        flags.blocked_since_ok = 0;
+        flags.recent_len = 0;
+        flags.recent_dests = [None; RECENT_DESTS];
+        flags.send_stuck_asked = false;
+    }
+
+    fn note_send_attempt(&self, dest: SocketAddr, _src_ip: Option<IpAddr>) {
+        let mut flags = self.flags();
+        flags.attempts_since_ok = flags.attempts_since_ok.saturating_add(1);
+        if flags.recent_len < RECENT_DESTS {
+            let slot = flags.recent_len;
+            flags.recent_dests[slot] = Some(dest);
+            flags.recent_len += 1;
+        } else {
+            flags.recent_dests.rotate_left(1);
+            flags.recent_dests[RECENT_DESTS - 1] = Some(dest);
+        }
+    }
+
+    fn note_send_in_kernel(&self, dest: SocketAddr, src_ip: Option<IpAddr>) {
+        let mut flags = self.flags();
+        flags.in_flight_since_ms = self.now_ms().max(1);
+        flags.in_flight_dest = Some(dest);
+        flags.in_flight_src = src_ip;
+    }
+
+    fn note_send_finished(&self) {
+        let mut flags = self.flags();
+        flags.in_flight_since_ms = 0;
+        flags.in_flight_dest = None;
+        flags.in_flight_src = None;
+    }
+
+    fn note_send_refused(&self) {
+        let mut flags = self.flags();
+        flags.failed_since_ok = flags.failed_since_ok.saturating_add(1);
+    }
+
+    fn note_send_would_block(&self) {
+        let mut flags = self.flags();
+        flags.blocked_since_ok = flags.blocked_since_ok.saturating_add(1);
+    }
+
+    /// True once when a `sendmsg` has been in the kernel for
+    /// `TX_STUCK_AFTER`. That call can stop the receive path, so this
+    /// does not wait for a receive burst.
+    pub fn send_stuck(&self) -> bool {
+        let mut flags = self.flags();
+        if flags.send_stuck_asked || flags.in_flight_since_ms == 0 {
+            return false;
+        }
+        let now = self.now_ms();
+        if now.saturating_sub(flags.in_flight_since_ms) < TX_STUCK_AFTER.as_millis() as u64 {
+            return false;
+        }
+        flags.send_stuck_asked = true;
+        true
+    }
+
+    /// Counts and destinations since the last completed send, for the
+    /// rebind log.
+    pub fn send_report(&self) -> String {
+        let flags = self.flags();
+        let now = self.now_ms();
+        let mut dests = String::new();
+        for dest in flags.recent_dests.iter().flatten() {
+            if !dests.is_empty() {
+                dests.push(' ');
+            }
+            dests.push_str(&dest.to_string());
+        }
+        if dests.is_empty() {
+            dests.push_str("none");
+        }
+        let in_flight = if flags.in_flight_since_ms == 0 {
+            "none".to_string()
+        } else {
+            format!(
+                "{} src={:?} for {} ms",
+                flags
+                    .in_flight_dest
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                flags.in_flight_src,
+                now.saturating_sub(flags.in_flight_since_ms)
+            )
+        };
+        format!(
+            "attempts={} failed={} blocked={} dests={} in_flight={}",
+            flags.attempts_since_ok,
+            flags.failed_since_ok,
+            flags.blocked_since_ok,
+            dests,
+            in_flight
+        )
     }
 
     /// A datagram arrived. Used with `tx_stuck` to notice a socket
@@ -300,6 +441,15 @@ impl Recovery {
         flags.last_recv_ms = 0;
         flags.recv_burst_start_ms = 0;
         flags.tx_stuck_asked = false;
+        flags.attempts_since_ok = 0;
+        flags.failed_since_ok = 0;
+        flags.blocked_since_ok = 0;
+        flags.recent_len = 0;
+        flags.recent_dests = [None; RECENT_DESTS];
+        flags.in_flight_since_ms = 0;
+        flags.in_flight_dest = None;
+        flags.in_flight_src = None;
+        flags.send_stuck_asked = false;
         flags.next_ms = self.now_ms() + REBIND_FIRST.as_millis() as u64;
     }
 
@@ -346,28 +496,42 @@ impl Recovery {
     }
 }
 
-/// A Tokio UDP socket whose sends report the system's error.
-pub struct SeenSocket {
+/// One datagram for the send thread. The contents are copied because
+/// Quinn reuses its transmit buffer as soon as `try_send` returns.
+struct SendJob {
+    dest: SocketAddr,
+    ecn: Option<quinn::udp::EcnCodepoint>,
+    contents: Vec<u8>,
+    segment_size: Option<usize>,
+    src_ip: Option<IpAddr>,
+    reply: SyncSender<io::Result<()>>,
+}
+
+/// State the send thread shares with the socket. Receives stay on the
+/// Tokio runtime; only `sendmsg` runs here, so a kernel call that sits
+/// cannot pin a runtime worker.
+struct SendShared {
     io: Mutex<Option<Arc<tokio::net::UdpSocket>>>,
     state: UdpSocketState,
     recovery: Arc<Recovery>,
     local: SocketAddr,
     retired: AtomicBool,
-    recv_waker: Mutex<Option<Waker>>,
-    /// Wakes pollers after `retire`. Transmit readiness itself does not
-    /// wait on Tokio's writable edge: that edge may never arrive again
-    /// after `WouldBlock` on a datagram socket.
-    write_ready: Arc<Notify>,
-    /// A send returned `WouldBlock` or `ENOBUFS`. Pollers retry after
-    /// `WRITE_RETRY` rather than waiting for a reactor wakeup.
     send_blocked: AtomicBool,
+    write_ready: Arc<Notify>,
+}
+
+/// A Tokio UDP socket whose sends report the system's error.
+pub struct SeenSocket {
+    shared: Arc<SendShared>,
+    recv_waker: Mutex<Option<Waker>>,
+    send_tx: Mutex<Option<SyncSender<SendJob>>>,
 }
 
 impl std::fmt::Debug for SeenSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SeenSocket")
-            .field("local", &self.local)
-            .field("retired", &self.retired.load(Ordering::Relaxed))
+            .field("local", &self.shared.local)
+            .field("retired", &self.shared.retired.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -378,15 +542,25 @@ impl SeenSocket {
         let local = socket.local_addr()?;
         let state = UdpSocketState::new((&socket).into())?;
         let io = tokio::net::UdpSocket::from_std(socket)?;
-        Ok(Self {
+        let shared = Arc::new(SendShared {
             io: Mutex::new(Some(Arc::new(io))),
             state,
             recovery,
             local,
             retired: AtomicBool::new(false),
-            recv_waker: Mutex::new(None),
-            write_ready: Arc::new(Notify::new()),
             send_blocked: AtomicBool::new(false),
+            write_ready: Arc::new(Notify::new()),
+        });
+        let (tx, rx) = mpsc::sync_channel(32);
+        let thread_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("swarm-quic-send".into())
+            .spawn(move || send_loop(rx, thread_shared))
+            .map_err(|e| io::Error::other(format!("QUIC send thread: {e}")))?;
+        Ok(Self {
+            shared,
+            recv_waker: Mutex::new(None),
+            send_tx: Mutex::new(Some(tx)),
         })
     }
 
@@ -396,7 +570,9 @@ impl SeenSocket {
     /// this while the socket is still the endpoint's current one would
     /// kill the endpoint: only `prev_socket` errors are ignored.
     pub fn retire(&self) {
-        self.retired.store(true, Ordering::Release);
+        if self.shared.retired.swap(true, Ordering::AcqRel) {
+            return;
+        }
         // Wake first, then close: `poll_recv` stores the waker and then
         // locks `io`, so taking those locks the other way round could
         // deadlock.
@@ -408,23 +584,38 @@ impl SeenSocket {
         {
             waker.wake();
         }
-        self.write_ready.notify_waiters();
+        self.shared.write_ready.notify_waiters();
+        self.send_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         // Close the fd now so the kernel delivers `*:port` packets to
         // the replacement, even before Quinn drops `prev_socket`.
         // `shutdown` unblocks a `sendmsg` that is still in the kernel
-        // on another thread; dropping the last handle then closes.
-        if let Some(sock) = self.io.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // on the send thread; dropping the last handle then closes.
+        if let Some(sock) = self
+            .shared
+            .io
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             shutdown_socket(&sock);
         }
-        tracing::warn!(local = %self.local, "retired the previous QUIC socket");
+        self.shared.recovery.note_send_finished();
+        tracing::warn!(local = %self.shared.local, "retired the previous QUIC socket");
     }
 
     fn socket(&self) -> Option<Arc<tokio::net::UdpSocket>> {
-        self.io.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.shared
+            .io
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn retired(&self) -> bool {
-        self.retired.load(Ordering::Acquire)
+        self.shared.retired.load(Ordering::Acquire)
     }
 
     fn retired_error() -> io::Error {
@@ -432,39 +623,11 @@ impl SeenSocket {
     }
 
     fn send_blocked(&self) -> bool {
-        self.send_blocked.load(Ordering::Acquire)
+        self.shared.send_blocked.load(Ordering::Acquire)
     }
 
     fn note_send_blocked(&self) {
-        self.send_blocked.store(true, Ordering::Release);
-    }
-
-    fn note_send_unblocked(&self) {
-        self.send_blocked.store(false, Ordering::Release);
-    }
-
-    /// One non-blocking `sendmsg`. Tokio's cached writable bit is not
-    /// consulted: after `WouldBlock` that bit can stay clear while the
-    /// datagram socket is still writable.
-    fn send_now(&self, sock: &tokio::net::UdpSocket, transmit: &Transmit) -> io::Result<()> {
-        ensure_nonblocking(sock);
-        let mut attempt = 0;
-        loop {
-            match self.state.try_send(sock.into(), transmit) {
-                Ok(()) => return Ok(()),
-                Err(error) if is_enobufs(&error) && attempt < ENOBUFS_RETRIES => {
-                    attempt += 1;
-                }
-                Err(error) if is_enobufs(&error) => {
-                    // Treat a persistent `ENOBUFS` as back-pressure.
-                    // Mapping it through `try_io` would clear Tokio's
-                    // writable bit and, on macOS, wait forever for a
-                    // `kqueue` edge that `ENOBUFS` does not produce.
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.shared.send_blocked.store(true, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -488,11 +651,9 @@ impl SeenSocket {
 
     #[cfg(test)]
     async fn wait_tokio_writable_for_test(&self) {
-        std::future::poll_fn(|cx| {
-            match self.socket() {
-                Some(sock) => sock.poll_send_ready(cx),
-                None => Poll::Ready(Ok(())),
-            }
+        std::future::poll_fn(|cx| match self.socket() {
+            Some(sock) => sock.poll_send_ready(cx),
+            None => Poll::Ready(Ok(())),
         })
         .await
         .expect("tokio reports the socket writable");
@@ -504,9 +665,9 @@ impl SeenSocket {
 /// (`EHOSTUNREACH`, a filter's `EPERM`, and the rest) must not: one
 /// unreachable or filtered peer would otherwise stop every other send.
 fn send_failure_recovers(dest: SocketAddr, error: &io::Error, recovery: &Recovery) -> bool {
-    if ipv6_link_local(dest) {
+    if link_local_dest(dest) {
         // Warn so `SWARM_LOG` records Little Snitch / CFIL refusals to
-        // `fe80::` peers. Debug never left the process.
+        // `fe80::` and `169.254/16` peers. Debug never left the process.
         if recovery.should_log_dest_failure() {
             tracing::warn!(%dest, error = %error, "QUIC send to a link-local address failed");
         }
@@ -525,11 +686,8 @@ fn send_failure_recovers(dest: SocketAddr, error: &io::Error, recovery: &Recover
     true
 }
 
-fn ipv6_link_local(dest: SocketAddr) -> bool {
-    match dest {
-        SocketAddr::V6(v6) => v6.ip().is_unicast_link_local(),
-        SocketAddr::V4(_) => false,
-    }
+fn link_local_dest(dest: SocketAddr) -> bool {
+    is_link_local_ip(canonical_ip(dest.ip()))
 }
 
 fn per_destination_error(error: &io::Error) -> bool {
@@ -630,53 +788,70 @@ impl AsyncUdpSocket for SeenSocket {
         if self.retired() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if self.recovery.stalled() {
+        if self.shared.recovery.stalled() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let sent = {
-            let Some(sock) = self.socket() else {
-                return Err(io::ErrorKind::WouldBlock.into());
-            };
-            self.send_now(&sock, transmit)
+        let dest = transmit.destination;
+        let src_ip = usable_src_ip(dest, transmit.src_ip);
+        self.shared.recovery.note_send_attempt(dest, src_ip);
+        if skip_kernel_send(dest) {
+            // A link-local destination with no interface cannot be
+            // routed. Calling `sendmsg` has sat in the kernel on
+            // macOS; drop the datagram here instead.
+            self.shared.recovery.note_send_refused();
+            let error = io::Error::from_raw_os_error({
+                #[cfg(unix)]
+                {
+                    libc::EHOSTUNREACH
+                }
+                #[cfg(not(unix))]
+                {
+                    10065
+                }
+            });
+            let _ = send_failure_recovers(dest, &error, &self.shared.recovery);
+            self.shared.recovery.note_send_ok();
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let job = SendJob {
+            dest,
+            ecn: transmit.ecn,
+            contents: transmit.contents.to_vec(),
+            segment_size: transmit.segment_size,
+            src_ip,
+            reply: reply_tx,
         };
-        match sent {
-            Ok(()) => {
-                self.note_send_unblocked();
-                self.recovery.note_send_ok();
-                Ok(())
+        let queued = {
+            let tx = self.send_tx.lock().unwrap_or_else(|e| e.into_inner());
+            match tx.as_ref() {
+                Some(tx) => tx.try_send(job).is_ok(),
+                None => false,
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+        };
+        if !queued {
+            self.shared.recovery.note_send_would_block();
+            self.note_send_blocked();
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        match reply_rx.recv_timeout(SEND_WAIT) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                // The kernel still has the datagram. Leave the send
+                // thread to finish it; Quinn retries, and a call that
+                // lasts `TX_STUCK_AFTER` rebinds the socket.
+                if self.shared.recovery.should_log_dest_failure() {
+                    tracing::warn!(
+                        dest = %dest,
+                        src_ip = ?src_ip,
+                        "QUIC send still in the kernel"
+                    );
+                }
+                self.shared.recovery.note_send_would_block();
                 self.note_send_blocked();
-                Err(e)
-            }
-            Err(_) if self.retired() => {
-                // `retire` shut this fd down while the send was in
-                // flight. Recovery belongs to the replacement socket;
-                // a failure here must not stall it.
                 Err(io::ErrorKind::WouldBlock.into())
             }
-            Err(e) => {
-                #[cfg(target_os = "macos")]
-                if retry_plain(&e) {
-                    let plain = self.socket().map(|sock| send_plain(&sock, transmit));
-                    if matches!(plain, Some(Ok(()))) {
-                        self.note_send_unblocked();
-                        self.recovery.note_send_ok();
-                        return Ok(());
-                    }
-                }
-                if send_failure_recovers(transmit.destination, &e, &self.recovery) {
-                    self.recovery.note_send_failure();
-                    // WouldBlock keeps Quinn's driver alive. A hard error
-                    // would stop that connection's sends for good.
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                // The kernel answered, so transmit is alive. Drop this
-                // datagram. QUIC will retransmit; other peers keep
-                // sending on the same socket.
-                self.recovery.note_send_ok();
-                Ok(())
-            }
+            Err(RecvTimeoutError::Disconnected) => Err(io::ErrorKind::WouldBlock.into()),
         }
     }
 
@@ -703,11 +878,11 @@ impl AsyncUdpSocket for SeenSocket {
                 Poll::Ready(Ok(())) => {}
             }
             let recvd = sock.try_io(tokio::io::Interest::READABLE, || {
-                self.state.recv((&*sock).into(), bufs, meta)
+                self.shared.state.recv((&*sock).into(), bufs, meta)
             });
             if let Ok(res) = recvd {
                 if res > 0 {
-                    self.recovery.note_recv();
+                    self.shared.recovery.note_recv();
                 }
                 return Poll::Ready(Ok(res));
             }
@@ -715,19 +890,160 @@ impl AsyncUdpSocket for SeenSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.local)
+        Ok(self.shared.local)
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.state.max_gso_segments()
+        self.shared.state.max_gso_segments()
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.state.gro_segments()
+        self.shared.state.gro_segments()
     }
 
     fn may_fragment(&self) -> bool {
-        self.state.may_fragment()
+        self.shared.state.may_fragment()
+    }
+}
+
+impl Drop for SeenSocket {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+fn send_loop(rx: Receiver<SendJob>, shared: Arc<SendShared>) {
+    while let Ok(job) = rx.recv() {
+        shared.recovery.note_send_in_kernel(job.dest, job.src_ip);
+        let result = send_job(&shared, &job);
+        shared.recovery.note_send_finished();
+        let _ = job.reply.send(result);
+        shared.write_ready.notify_waiters();
+    }
+}
+
+fn send_job(shared: &SendShared, job: &SendJob) -> io::Result<()> {
+    let transmit = Transmit {
+        destination: job.dest,
+        ecn: job.ecn,
+        contents: &job.contents,
+        segment_size: job.segment_size,
+        src_ip: job.src_ip,
+    };
+    let sent = {
+        let sock = shared.io.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(sock) = sock else {
+            return Err(io::ErrorKind::WouldBlock.into());
+        };
+        send_now(shared, &sock, &transmit)
+    };
+    finish_send(shared, &transmit, sent)
+}
+
+/// One non-blocking `sendmsg`. Tokio's cached writable bit is not
+/// consulted: after `WouldBlock` that bit can stay clear while the
+/// datagram socket is still writable.
+fn send_now(
+    shared: &SendShared,
+    sock: &tokio::net::UdpSocket,
+    transmit: &Transmit,
+) -> io::Result<()> {
+    ensure_nonblocking(sock);
+    let mut attempt = 0;
+    loop {
+        match shared.state.try_send(sock.into(), transmit) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_enobufs(&error) && attempt < ENOBUFS_RETRIES => {
+                attempt += 1;
+            }
+            Err(error) if is_enobufs(&error) => {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn finish_send(shared: &SendShared, transmit: &Transmit, sent: io::Result<()>) -> io::Result<()> {
+    match sent {
+        Ok(()) => {
+            shared.send_blocked.store(false, Ordering::Release);
+            shared.recovery.note_send_ok();
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            shared.recovery.note_send_would_block();
+            shared.send_blocked.store(true, Ordering::Release);
+            Err(e)
+        }
+        Err(_) if shared.retired.load(Ordering::Acquire) => Err(io::ErrorKind::WouldBlock.into()),
+        Err(e) => {
+            #[cfg(target_os = "macos")]
+            if retry_plain(&e) {
+                let sock = shared
+                    .io
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone();
+                let plain = sock.map(|sock| send_plain(&sock, transmit));
+                if matches!(plain, Some(Ok(()))) {
+                    shared.send_blocked.store(false, Ordering::Release);
+                    shared.recovery.note_send_ok();
+                    return Ok(());
+                }
+            }
+            shared.recovery.note_send_refused();
+            if send_failure_recovers(transmit.destination, &e, &shared.recovery) {
+                shared.recovery.note_send_failure();
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            shared.recovery.note_send_ok();
+            Ok(())
+        }
+    }
+}
+
+/// A source address Quinn took from the arriving packet. A link-local
+/// source toward a routed peer leaves with `fe80::`, which the relay
+/// cannot answer. An address of the wrong family is the same kind of
+/// mistake on a dual-stack socket.
+fn usable_src_ip(dest: SocketAddr, src_ip: Option<IpAddr>) -> Option<IpAddr> {
+    let src = src_ip?;
+    if src.is_unspecified() || src.is_multicast() {
+        return None;
+    }
+    let dest_ip = canonical_ip(dest.ip());
+    let src_ip = canonical_ip(src);
+    if src_ip.is_ipv4() != dest_ip.is_ipv4() {
+        return None;
+    }
+    if is_link_local_ip(src_ip) && !is_link_local_ip(dest_ip) {
+        return None;
+    }
+    Some(src)
+}
+
+fn skip_kernel_send(dest: SocketAddr) -> bool {
+    match dest {
+        SocketAddr::V6(v6) => v6.ip().is_unicast_link_local() && v6.scope_id() == 0,
+        SocketAddr::V4(_) => false,
+    }
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+fn is_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
     }
 }
 
@@ -754,7 +1070,7 @@ impl UdpPoller for SendPoller {
         if self.socket.retired() {
             return self.pending_until_rebind(cx);
         }
-        if !self.socket.recovery.stalled() {
+        if !self.socket.shared.recovery.stalled() {
             self.waiting = None;
         } else {
             // Keep the deadline from the first stalled poll. Resetting it
@@ -774,7 +1090,7 @@ impl UdpPoller for SendPoller {
                 return Poll::Pending;
             }
             self.waiting = None;
-            if self.socket.recovery.stalled() {
+            if self.socket.shared.recovery.stalled() {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -794,7 +1110,9 @@ impl SendPoller {
     fn pending_until_rebind(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         self.waiting = None;
         if self.write_wait.is_none() {
-            self.write_wait = Some(Box::pin(self.socket.write_ready.clone().notified_owned()));
+            self.write_wait = Some(Box::pin(
+                self.socket.shared.write_ready.clone().notified_owned(),
+            ));
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
@@ -920,7 +1238,10 @@ mod tests {
         let recovery = Recovery::new();
         recovery.note_send_failure();
         let (want, stalled) = recovery.snapshot();
-        assert!(want && stalled, "a refused send stalls and asks for a rebind together");
+        assert!(
+            want && stalled,
+            "a refused send stalls and asks for a rebind together"
+        );
         assert!(recovery.due(), "the first failure is tried at once");
     }
 
@@ -1311,7 +1632,10 @@ mod tests {
         let error = io::Error::from_raw_os_error(10055);
         #[cfg(not(any(unix, windows)))]
         let error = io::Error::other("ENOBUFS");
-        assert!(is_enobufs(&error), "ENOBUFS must be recognised as back-pressure");
+        assert!(
+            is_enobufs(&error),
+            "ENOBUFS must be recognised as back-pressure"
+        );
         assert!(
             !per_destination_error(&error),
             "ENOBUFS is socket back-pressure, not a per-destination refusal"
@@ -1669,5 +1993,131 @@ mod tests {
             "a retired socket's send failure stalled recovery"
         );
         assert!(!recovery.due());
+    }
+
+    /// A link-local source toward a routed peer is what made the relay
+    /// see the Mac at `fe80::`. That source is dropped; a matching
+    /// link-local pair is kept.
+    #[test]
+    fn a_link_local_source_is_not_used_toward_a_routed_peer() {
+        let relay: SocketAddr = "[2404:1fc0:1104:3000::10]:1977".parse().unwrap();
+        let link_local: IpAddr = "fe80::1".parse().unwrap();
+        let global: IpAddr = "2404:1fc0:1104:3000:34a4:dbed:d98e:4964".parse().unwrap();
+        assert_eq!(usable_src_ip(relay, Some(link_local)), None);
+        assert_eq!(usable_src_ip(relay, Some(global)), Some(global));
+        let lan: SocketAddr = "[fe80::2%4]:1977".parse().unwrap();
+        assert_eq!(usable_src_ip(lan, Some(link_local)), Some(link_local));
+        let mapped: SocketAddr = "[::ffff:203.33.246.10]:1977".parse().unwrap();
+        let v4: IpAddr = "203.33.246.99".parse().unwrap();
+        assert_eq!(usable_src_ip(mapped, Some(v4)), Some(v4));
+        assert_eq!(usable_src_ip(mapped, Some(global)), None);
+    }
+
+    /// A kernel send that has not returned is a stuck transmit side,
+    /// even if nothing has been received.
+    #[test]
+    fn a_send_that_stays_in_the_kernel_asks_for_a_rebind() {
+        let recovery = Recovery::new();
+        let dest: SocketAddr = "203.0.113.9:1977".parse().unwrap();
+        recovery.note_send_attempt(dest, None);
+        recovery.note_send_in_kernel(dest, None);
+        assert!(
+            !recovery.send_stuck(),
+            "a send that just started is not stuck"
+        );
+        std::thread::sleep(TX_STUCK_AFTER + Duration::from_millis(20));
+        assert!(
+            recovery.send_stuck(),
+            "a send still in the kernel must rebind"
+        );
+        assert!(!recovery.send_stuck(), "the stuck send is reported once");
+        let report = recovery.send_report();
+        assert!(report.contains("attempts=1"), "{report}");
+        assert!(report.contains("203.0.113.9:1977"), "{report}");
+        recovery.note_send_finished();
+        recovery.note_send_ok();
+        assert!(!recovery.send_stuck());
+    }
+
+    /// `fe80::` with no interface cannot be routed. The datagram is
+    /// dropped without calling the kernel, and the next peer still sends.
+    #[tokio::test]
+    async fn a_link_local_send_with_no_interface_does_not_enter_the_kernel() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("[::]:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
+        let dest: SocketAddr = "[fe80::1]:9".parse().unwrap();
+        let started = Instant::now();
+        seen.try_send(&transmit_to(dest, b"probe"))
+            .expect("an unscoped link-local send is dropped, not fatal");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "an unscoped link-local send must not wait on the kernel"
+        );
+        assert!(!recovery.stalled());
+        assert!(!recovery.due());
+        let other: SocketAddr = "[::1]:9".parse().unwrap();
+        seen.try_send(&transmit_to(other, b"still-sending"))
+            .expect("sends to other peers continue");
+    }
+
+    /// An unscoped link-local drop must not hide a send that is still
+    /// in the kernel. The stuck-send detector reads that in-flight mark.
+    #[tokio::test]
+    async fn a_skipped_link_local_send_does_not_clear_a_kernel_send() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("[::]:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
+        let stuck: SocketAddr = "203.0.113.9:1977".parse().unwrap();
+        recovery.note_send_in_kernel(stuck, None);
+        let dest: SocketAddr = "[fe80::1]:9".parse().unwrap();
+        seen.try_send(&transmit_to(dest, b"probe"))
+            .expect("an unscoped link-local send is dropped, not fatal");
+        let report = recovery.send_report();
+        assert!(
+            report.contains("203.0.113.9:1977"),
+            "skipped probe cleared the in-flight send: {report}"
+        );
+        recovery.note_send_finished();
+    }
+
+    /// `169.254/16` is link-local too: a failure there must not rebind.
+    #[test]
+    fn an_ipv4_link_local_failure_does_not_stall_the_socket() {
+        let recovery = Recovery::new();
+        let dest: SocketAddr = "169.254.24.27:1977".parse().unwrap();
+        #[cfg(unix)]
+        let host_down = io::Error::from_raw_os_error(libc::EHOSTDOWN);
+        #[cfg(not(unix))]
+        let host_down = io::Error::from(io::ErrorKind::HostUnreachable);
+        assert!(
+            !send_failure_recovers(dest, &host_down, &recovery),
+            "169.254/16 must not rebind"
+        );
+        assert!(!recovery.stalled());
+        assert!(!recovery.due());
+    }
+
+    /// The rebind log names how many sends were tried and refused, and
+    /// which destinations those were.
+    #[test]
+    fn a_rebind_report_counts_sends_since_the_last_success() {
+        let recovery = Recovery::new();
+        let first: SocketAddr = "169.254.24.27:1977".parse().unwrap();
+        let second: SocketAddr = "203.33.246.93:1977".parse().unwrap();
+        recovery.note_send_attempt(first, None);
+        recovery.note_send_refused();
+        recovery.note_send_attempt(second, None);
+        recovery.note_send_would_block();
+        let report = recovery.send_report();
+        assert!(report.contains("attempts=2"), "{report}");
+        assert!(report.contains("failed=1"), "{report}");
+        assert!(report.contains("blocked=1"), "{report}");
+        assert!(report.contains("169.254.24.27:1977"), "{report}");
+        assert!(report.contains("203.33.246.93:1977"), "{report}");
+        recovery.note_send_ok();
+        let cleared = recovery.send_report();
+        assert!(cleared.contains("attempts=0"), "{cleared}");
+        assert!(cleared.contains("dests=none"), "{cleared}");
     }
 }
