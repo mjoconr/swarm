@@ -25,6 +25,20 @@
 //! straight to the non-blocking socket, and a blocked poller retries
 //! after a short wait instead of sleeping until a writable edge that
 //! may never come.
+//!
+//! The socket mutex is held only long enough to clone the handle.
+//! `sendmsg` on macOS can sit for a long time after a link-local
+//! `EHOSTUNREACH` / `EHOSTDOWN`, and holding the mutex across that
+//! call stalls every other send and the receive path with it. One
+//! unreachable destination must not stop transmits to anyone else.
+//!
+//! A hard send error is not the only way transmit dies. The 4.0.19
+//! freeze kept receiving on `*:1977` while `bytes_out` stopped and
+//! `SWARM_LOG` went quiet: no refused send, so nothing asked for a
+//! rebind. If datagrams keep arriving and none leave for a few
+//! seconds, the socket is treated as wedged and rebound, with the
+//! same wait as any other rebind so a dead path is not opened in a
+//! loop.
 
 use std::future::Future;
 use std::io::{self, IoSliceMut};
@@ -57,6 +71,12 @@ const STALL_WAIT: Duration = Duration::from_millis(200);
 const WRITE_RETRY: Duration = Duration::from_millis(20);
 /// Immediate `sendmsg` retries when the stack reports `ENOBUFS`.
 const ENOBUFS_RETRIES: u32 = 3;
+/// Receiving this long with no successful send means the transmit
+/// side is wedged, even if nothing returned a hard error.
+#[cfg(not(test))]
+const TX_STUCK_AFTER: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const TX_STUCK_AFTER: Duration = Duration::from_millis(250);
 
 /// Recovery flags that must move together. A stall without a pending
 /// rebind would refuse every send and never ask `watch_socket` to open
@@ -74,6 +94,12 @@ struct Flags {
     dest_failures: u32,
     /// Last millisecond a per-destination or link-local send failure was logged.
     last_dest_log_ms: u64,
+    /// Last millisecond a datagram actually left the socket. 0: none yet.
+    last_send_ok_ms: u64,
+    /// Last millisecond a datagram arrived. 0: none yet.
+    last_recv_ms: u64,
+    /// A receive-without-send stall has already asked for a rebind.
+    tx_stuck_asked: bool,
 }
 
 /// Shared by the socket and the task that rebinds it.
@@ -109,6 +135,9 @@ impl Recovery {
                 failures: 0,
                 dest_failures: 0,
                 last_dest_log_ms: 0,
+                last_send_ok_ms: 0,
+                last_recv_ms: 0,
+                tx_stuck_asked: false,
             }),
             origin: Instant::now(),
             last_wall: Mutex::new(SystemTime::now()),
@@ -143,7 +172,45 @@ impl Recovery {
 
     /// A send succeeded: the socket is still reaching someone.
     fn note_send_ok(&self) {
-        self.flags().dest_failures = 0;
+        let mut flags = self.flags();
+        flags.dest_failures = 0;
+        flags.last_send_ok_ms = self.now_ms().max(1);
+        flags.tx_stuck_asked = false;
+    }
+
+    /// A datagram arrived. Used with `tx_stuck` to notice a socket
+    /// that still receives after transmits have stopped.
+    pub fn note_recv(&self) {
+        self.flags().last_recv_ms = self.now_ms().max(1);
+    }
+
+    /// True once when receives have continued for `TX_STUCK_AFTER`
+    /// without a successful send. Asking twice before the rebind
+    /// would just log again. A receive that has already gone quiet
+    /// is idle, not a wedged transmit side.
+    pub fn tx_stuck(&self) -> bool {
+        let mut flags = self.flags();
+        if flags.tx_stuck_asked || flags.last_recv_ms == 0 {
+            return false;
+        }
+        if flags.last_send_ok_ms >= flags.last_recv_ms {
+            return false;
+        }
+        let now = self.now_ms();
+        let stuck_after = TX_STUCK_AFTER.as_millis() as u64;
+        if now.saturating_sub(flags.last_recv_ms) > stuck_after {
+            return false;
+        }
+        let since_send = if flags.last_send_ok_ms == 0 {
+            now
+        } else {
+            now.saturating_sub(flags.last_send_ok_ms)
+        };
+        if since_send < stuck_after {
+            return false;
+        }
+        flags.tx_stuck_asked = true;
+        true
     }
 
     /// A per-destination failure to a routed address. True once enough
@@ -197,6 +264,9 @@ impl Recovery {
         flags.stalled = false;
         flags.failures = 0;
         flags.dest_failures = 0;
+        flags.last_send_ok_ms = self.now_ms().max(1);
+        flags.last_recv_ms = 0;
+        flags.tx_stuck_asked = false;
         flags.next_ms = self.now_ms() + REBIND_FIRST.as_millis() as u64;
     }
 
@@ -245,7 +315,7 @@ impl Recovery {
 
 /// A Tokio UDP socket whose sends report the system's error.
 pub struct SeenSocket {
-    io: Mutex<Option<tokio::net::UdpSocket>>,
+    io: Mutex<Option<Arc<tokio::net::UdpSocket>>>,
     state: UdpSocketState,
     recovery: Arc<Recovery>,
     local: SocketAddr,
@@ -276,7 +346,7 @@ impl SeenSocket {
         let state = UdpSocketState::new((&socket).into())?;
         let io = tokio::net::UdpSocket::from_std(socket)?;
         Ok(Self {
-            io: Mutex::new(Some(io)),
+            io: Mutex::new(Some(Arc::new(io))),
             state,
             recovery,
             local,
@@ -308,8 +378,16 @@ impl SeenSocket {
         self.write_ready.notify_waiters();
         // Close the fd now so the kernel delivers `*:port` packets to
         // the replacement, even before Quinn drops `prev_socket`.
-        let _ = self.io.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // `shutdown` unblocks a `sendmsg` that is still in the kernel
+        // on another thread; dropping the last handle then closes.
+        if let Some(sock) = self.io.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            shutdown_socket(&sock);
+        }
         tracing::warn!(local = %self.local, "retired the previous QUIC socket");
+    }
+
+    fn socket(&self) -> Option<Arc<tokio::net::UdpSocket>> {
+        self.io.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn retired(&self) -> bool {
@@ -336,6 +414,7 @@ impl SeenSocket {
     /// consulted: after `WouldBlock` that bit can stay clear while the
     /// datagram socket is still writable.
     fn send_now(&self, sock: &tokio::net::UdpSocket, transmit: &Transmit) -> io::Result<()> {
+        ensure_nonblocking(sock);
         let mut attempt = 0;
         loop {
             match self.state.try_send(sock.into(), transmit) {
@@ -357,8 +436,7 @@ impl SeenSocket {
 
     #[cfg(test)]
     fn clear_tokio_write_ready_for_test(&self) {
-        let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sock) = io.as_ref() {
+        if let Some(sock) = self.socket() {
             let _ = sock.try_io(tokio::io::Interest::WRITABLE, || {
                 Err::<(), _>(io::ErrorKind::WouldBlock.into())
             });
@@ -367,8 +445,7 @@ impl SeenSocket {
 
     #[cfg(test)]
     fn tokio_write_ready_for_test(&self) -> bool {
-        let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-        match io.as_ref() {
+        match self.socket() {
             Some(sock) => sock
                 .try_io(tokio::io::Interest::WRITABLE, || Ok(()))
                 .is_ok(),
@@ -379,8 +456,7 @@ impl SeenSocket {
     #[cfg(test)]
     async fn wait_tokio_writable_for_test(&self) {
         std::future::poll_fn(|cx| {
-            let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-            match io.as_ref() {
+            match self.socket() {
                 Some(sock) => sock.poll_send_ready(cx),
                 None => Poll::Ready(Ok(())),
             }
@@ -464,6 +540,34 @@ fn dest_errno(_code: i32) -> bool {
     false
 }
 
+fn ensure_nonblocking(sock: &tokio::net::UdpSocket) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = sock.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 && flags & libc::O_NONBLOCK == 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock;
+    }
+}
+
+fn shutdown_socket(sock: &tokio::net::UdpSocket) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock;
+    }
+}
+
 fn is_enobufs(error: &io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -498,11 +602,10 @@ impl AsyncUdpSocket for SeenSocket {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let sent = {
-            let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(sock) = io.as_ref() else {
+            let Some(sock) = self.socket() else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
-            self.send_now(sock, transmit)
+            self.send_now(&sock, transmit)
         };
         match sent {
             Ok(()) => {
@@ -514,13 +617,16 @@ impl AsyncUdpSocket for SeenSocket {
                 self.note_send_blocked();
                 Err(e)
             }
+            Err(_) if self.retired() => {
+                // `retire` shut this fd down while the send was in
+                // flight. Recovery belongs to the replacement socket;
+                // a failure here must not stall it.
+                Err(io::ErrorKind::WouldBlock.into())
+            }
             Err(e) => {
                 #[cfg(target_os = "macos")]
                 if retry_plain(&e) {
-                    let plain = {
-                        let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-                        io.as_ref().map(|sock| send_plain(sock, transmit))
-                    };
+                    let plain = self.socket().map(|sock| send_plain(&sock, transmit));
                     if matches!(plain, Some(Ok(()))) {
                         self.note_send_unblocked();
                         self.recovery.note_send_ok();
@@ -554,28 +660,21 @@ impl AsyncUdpSocket for SeenSocket {
             if self.retired() {
                 return Poll::Ready(Err(Self::retired_error()));
             }
-            let ready = {
-                let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-                match io.as_ref() {
-                    Some(sock) => sock.poll_recv_ready(cx),
-                    None => return Poll::Ready(Err(Self::retired_error())),
-                }
+            let Some(sock) = self.socket() else {
+                return Poll::Ready(Err(Self::retired_error()));
             };
-            match ready {
+            match sock.poll_recv_ready(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {}
             }
-            let recvd = {
-                let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-                match io.as_ref() {
-                    Some(sock) => sock.try_io(tokio::io::Interest::READABLE, || {
-                        self.state.recv(sock.into(), bufs, meta)
-                    }),
-                    None => return Poll::Ready(Err(Self::retired_error())),
-                }
-            };
+            let recvd = sock.try_io(tokio::io::Interest::READABLE, || {
+                self.state.recv((&*sock).into(), bufs, meta)
+            });
             if let Ok(res) = recvd {
+                if res > 0 {
+                    self.recovery.note_recv();
+                }
                 return Poll::Ready(Ok(res));
             }
         }
@@ -1247,5 +1346,162 @@ mod tests {
             !seen.send_blocked(),
             "a successful send clears the blocked flag"
         );
+    }
+
+    /// The 4.0.19 freeze: receives continued, transmits stopped, and
+    /// no send error asked for a rebind. Recovery has to notice that
+    /// on its own.
+    #[test]
+    fn receiving_without_sending_asks_for_a_rebind() {
+        let recovery = Recovery::new();
+        assert!(!recovery.tx_stuck(), "an idle socket is not stuck");
+        recovery.note_recv();
+        assert!(!recovery.tx_stuck(), "one receive is not yet a stall");
+        let until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(50);
+        while Instant::now() < until {
+            recovery.note_recv();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            recovery.tx_stuck(),
+            "receives with no successful send must ask for a rebind"
+        );
+        recovery.request();
+        assert!(recovery.due(), "the stall asks for a rebind");
+        assert!(
+            !recovery.tx_stuck(),
+            "the stall is reported once until a rebind or a send"
+        );
+    }
+
+    #[test]
+    fn a_successful_send_after_a_receive_is_not_a_stall() {
+        let recovery = Recovery::new();
+        recovery.note_recv();
+        recovery.note_send_ok();
+        let until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(50);
+        while Instant::now() < until {
+            recovery.note_recv();
+            recovery.note_send_ok();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !recovery.tx_stuck(),
+            "a send after the receive means transmit is alive"
+        );
+        assert!(!recovery.due());
+    }
+
+    #[test]
+    fn a_receive_that_has_gone_quiet_is_not_a_transmit_stall() {
+        let recovery = Recovery::new();
+        recovery.note_recv();
+        std::thread::sleep(TX_STUCK_AFTER + Duration::from_millis(50));
+        assert!(
+            !recovery.tx_stuck(),
+            "an idle socket after one receive must not rebind"
+        );
+        assert!(!recovery.due());
+    }
+
+    /// A link-local refusal drops that datagram and leaves the socket
+    /// usable. The next send to a reachable peer still goes out.
+    #[tokio::test]
+    async fn a_refused_link_local_send_does_not_stop_the_next_peer() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("[::]:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
+        let dest: SocketAddr = "[fe80::1]:9".parse().unwrap();
+        let _ = seen.try_send(&transmit_to(dest, b"probe"));
+        assert!(!recovery.stalled());
+
+        let receiver = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let other = receiver.local_addr().unwrap();
+        seen.try_send(&transmit_to(other, b"still-sending"))
+            .expect("sends to other peers continue");
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut buf))
+            .await
+            .expect("the reachable peer received nothing")
+            .expect("recv");
+        assert_eq!(&buf[..n], b"still-sending");
+        recovery.note_recv();
+        assert!(
+            !recovery.tx_stuck(),
+            "a successful send after the probe is not a transmit stall"
+        );
+    }
+
+    /// Two peers share the socket. A send to one must not wait for a
+    /// send to the other: the handle is cloned and the mutex is not
+    /// held across `sendmsg`.
+    #[tokio::test]
+    async fn concurrent_sends_to_two_peers_both_leave() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("127.0.0.1:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
+        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest_a = first.local_addr().unwrap();
+        let dest_b = second.local_addr().unwrap();
+        let send_a = {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                seen.try_send(&transmit_to(dest_a, b"peer-a"))
+                    .expect("send to first peer");
+            })
+        };
+        let send_b = {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                seen.try_send(&transmit_to(dest_b, b"peer-b"))
+                    .expect("send to second peer");
+            })
+        };
+        send_a.join().expect("first sender");
+        send_b.join().expect("second sender");
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(1), first.recv(&mut buf))
+            .await
+            .expect("first peer timed out")
+            .expect("recv");
+        assert_eq!(&buf[..n], b"peer-a");
+        let n = tokio::time::timeout(Duration::from_secs(1), second.recv(&mut buf))
+            .await
+            .expect("second peer timed out")
+            .expect("recv");
+        assert_eq!(&buf[..n], b"peer-b");
+        assert!(!recovery.stalled());
+    }
+
+    /// A send still in `sendmsg` when the socket is retired fails on
+    /// the shut-down fd. That failure belongs to the old socket, not
+    /// to recovery for the replacement.
+    #[tokio::test]
+    async fn a_send_that_fails_after_retire_does_not_stall_recovery() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("127.0.0.1:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let sender = {
+            let seen = seen.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let dest: SocketAddr = "127.0.0.1:9".parse().unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = seen.try_send(&transmit_to(dest, b"in-flight"));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        seen.retire();
+        std::thread::sleep(Duration::from_millis(20));
+        stop.store(true, Ordering::Relaxed);
+        sender.join().expect("sender");
+        assert!(
+            !recovery.stalled(),
+            "a retired socket's send failure stalled recovery"
+        );
+        assert!(!recovery.due());
     }
 }

@@ -333,6 +333,10 @@ pub async fn watch_socket(endpoint: Endpoint, log: crate::node::Logger) {
             recovery.request();
             log("the computer woke: opening the QUIC socket again".into());
         }
+        if recovery.tx_stuck() {
+            recovery.request();
+            log("QUIC socket is receiving but not sending: opening it again".into());
+        }
         if !recovery.due() {
             continue;
         }

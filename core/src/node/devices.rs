@@ -688,6 +688,8 @@ async fn dial_list(ctx: &Ctx, device: &[u8; 32], learned: Vec<std::net::SocketAd
         }
     }
     let all = ctx.answered.locked().leaving_out(device, all);
+    let own = ctx.my_addresses.borrow().clone();
+    let all = crate::addressbook::without_own(all, &own);
     // A LAN address first, then one global, so two devices on the same
     // network meet there instead of on a global address that answers
     // first only because it was listed first.

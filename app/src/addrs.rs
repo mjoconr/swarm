@@ -416,7 +416,7 @@ fn look_up_links() -> Option<Vec<u32>> {
     let mut at = list;
     while !at.is_null() {
         let entry = unsafe { &*at };
-        if is_neighbour_link(entry.ifa_flags) {
+        if is_neighbour_link(entry.ifa_flags) && !is_apple_p2p_link(entry.ifa_name) {
             let index = unsafe { libc::if_nametoindex(entry.ifa_name) };
             if index != 0 && !found.contains(&index) {
                 found.push(index);
@@ -438,6 +438,18 @@ fn look_up_links() -> Option<Vec<u32>> {
 fn is_neighbour_link(flags: u32) -> bool {
     let has = |flag: libc::c_int| flags & flag as u32 != 0;
     has(libc::IFF_UP) && has(libc::IFF_RUNNING) && has(libc::IFF_MULTICAST) && !has(libc::IFF_LOOPBACK) && !has(libc::IFF_POINTOPOINT)
+}
+
+/// Apple Wireless Direct Link (`awdl0`) and the low-latency WLAN
+/// (`llw0`) carry a link-local address, but a LAN peer is not on
+/// them. Trying a peer's `fe80::` there only produces `EHOSTUNREACH`.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+fn is_apple_p2p_link(name: *const libc::c_char) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+    bytes.starts_with(b"awdl") || bytes.starts_with(b"llw")
 }
 
 /// Where peers can reach this device, for them to keep (see
@@ -619,6 +631,16 @@ mod tests {
         assert!(!super::is_neighbour_link(flags(&[IFF_NOARP, IFF_UP, IFF_RUNNING])), "ipsec");
         assert!(!super::is_neighbour_link(flags(&[IFF_LOOPBACK, IFF_UP, IFF_RUNNING])), "lo");
         assert!(!super::is_neighbour_link(flags(&[IFF_BROADCAST, IFF_MULTICAST])), "wlan1, down");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn apple_peer_to_peer_wifi_is_not_a_link_local_dial_scope() {
+        let name = |s: &str| std::ffi::CString::new(s).unwrap();
+        assert!(super::is_apple_p2p_link(name("awdl0").as_ptr()));
+        assert!(super::is_apple_p2p_link(name("llw0").as_ptr()));
+        assert!(!super::is_apple_p2p_link(name("en0").as_ptr()));
+        assert!(!super::is_apple_p2p_link(name("bridge0").as_ptr()));
     }
 
     /// A phone's mobile data, by each maker's name for it — and nothing
