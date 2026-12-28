@@ -218,7 +218,7 @@ pub async fn greet(conn: &mut AuthenticatedConnection, keys: crate::transport::K
             conn.remote_user = me.user;
             conn.remote_device = me.device;
             conn.peer_version = version;
-            conn.seen_as = seen_as.parse().ok();
+            conn.seen_as = seen_as.parse().ok().filter(|addr| crate::addressbook::candidate(*addr));
             conn.datagram_opener = Some(crate::datagram::Opener::new(&datagram_key));
             Ok(())
         }

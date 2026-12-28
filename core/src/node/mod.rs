@@ -630,6 +630,9 @@ impl Ctx {
     /// Keeps what `key`'s side said it saw our connection come from.
     pub(crate) fn note_seen_as(&self, key: &[u8; 32], seen_as: Option<SocketAddr>) {
         let Some(addr) = seen_as else { return };
+        if !crate::addressbook::candidate(addr) {
+            return;
+        }
         let before = self.seen_as.locked().insert(*key, addr);
         if before.map(|b| b.ip()) != Some(addr.ip()) {
             use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -920,6 +923,7 @@ impl NodeHandle {
     /// IPv6 link-local address is tried on.
     pub fn set_my_addresses(&self, addresses: Vec<String>, link_scopes: Vec<u32>) {
         *self.ctx.link_scopes.locked() = link_scopes;
+        let addresses: Vec<String> = addresses.into_iter().filter_map(|a| crate::addressbook::checked(&a)).collect();
         let moved = self.ctx.my_addresses.send_if_modified(|current| {
             let changed = *current != addresses;
             *current = addresses;

@@ -229,7 +229,7 @@ pub(super) fn shared_address(ctx: &Ctx, key: &[u8; 32], typed: &str) -> String {
     let mut told: Vec<crate::addressbook::Told> = keys.iter().filter_map(|k| crate::addressbook::told(&dir, k)).collect();
     told.sort_by_key(|t| std::cmp::Reverse(t.at));
     let seen = keys.iter().flat_map(|k| crate::addressbook::load(&dir, k));
-    let routed = told.into_iter().flat_map(|t| t.addresses).chain(seen).filter(|a| !a.starts_with("fe80:") && !a.starts_with("[fe80:") && !a.starts_with("169.254."));
+    let routed = told.into_iter().flat_map(|t| t.addresses).chain(seen).filter(|a| crate::addressbook::checked(a).is_some());
     let mut all: Vec<String> = Vec::new();
     for a in routed.chain(crate::peers::address_items(typed).map(str::to_string)) {
         if !all.contains(&a) {

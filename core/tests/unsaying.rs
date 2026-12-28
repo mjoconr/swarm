@@ -2,6 +2,8 @@
 //! sent goes from both sides, on every device, once the other side has
 //! heard; anything else, from the user's own devices only.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 use swarm_core::history::{self, Direction, LineRef};
@@ -27,7 +29,7 @@ async fn start_as(label: &str, identity: Arc<Identity>, paths: Paths) -> TestNod
     let log: node::Logger = if std::env::var_os("SWARM_TEST_LOG").is_some() { Arc::new(move |line| eprintln!("[{label}] {line}")) } else { Arc::new(|_| {}) };
     let config = NodeConfig { paths: paths.clone(), port: 0, cover_bits_per_second: None, log };
     let (handle, _calls) = node::start(identity.clone(), config).await.unwrap();
-    handle.set_my_addresses(vec![format!("[::1]:{}", handle.local_addr().unwrap().port())], Vec::new());
+    handle.set_my_addresses(vec![support::at(handle.local_addr().unwrap().port())], Vec::new());
     TestNode { handle, identity, paths }
 }
 
@@ -50,7 +52,7 @@ async fn second_device(first: &TestNode, label: &str) -> TestNode {
 fn add(from: &TestNode, to: &TestNode, name: &str) {
     let peer = Peer {
         name: name.to_string(),
-        address: format!("[::1]:{}", to.handle.local_addr().unwrap().port()),
+        address: support::at(to.handle.local_addr().unwrap().port()),
         public_key: to.identity.public_key_bytes(),
         cover_bits_per_second: None,
         cover_required: false,
@@ -136,7 +138,7 @@ async fn a_message_deleted_before_it_reached_them_never_does() {
     let desk = start("desk2").await;
     let laptop = start("laptop2").await;
     let alice = laptop.identity.public_key_bytes();
-    let nowhere = Peer { name: "alice".to_string(), address: "[::1]:9".to_string(), public_key: alice, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "alice".to_string(), address: support::nowhere().to_string(), public_key: alice, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
 

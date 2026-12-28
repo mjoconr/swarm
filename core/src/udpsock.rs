@@ -1009,7 +1009,7 @@ fn finish_send(shared: &SendShared, transmit: &Transmit, sent: io::Result<()>) -
 /// mistake on a dual-stack socket.
 fn usable_src_ip(dest: SocketAddr, src_ip: Option<IpAddr>) -> Option<IpAddr> {
     let src = src_ip?;
-    if src.is_unspecified() || src.is_multicast() {
+    if src.is_unspecified() || src.is_multicast() || (src.is_loopback() && !dest.ip().is_loopback()) {
         return None;
     }
     let dest_ip = canonical_ip(dest.ip());
@@ -1017,6 +1017,8 @@ fn usable_src_ip(dest: SocketAddr, src_ip: Option<IpAddr>) -> Option<IpAddr> {
     if src_ip.is_ipv4() != dest_ip.is_ipv4() {
         return None;
     }
+    // Routed traffic must not leave from a link-local address: the
+    // relay then sees this device at `fe80::`.
     if is_link_local_ip(src_ip) && !is_link_local_ip(dest_ip) {
         return None;
     }

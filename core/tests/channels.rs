@@ -4,6 +4,8 @@
 //! two who aren't contacts), someone away hears when they're back, and
 //! leaving, coming back, a name and a timer reach everyone.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 use swarm_core::channel::{self, ChannelId};
@@ -19,7 +21,7 @@ struct TestNode {
 
 impl TestNode {
     fn address(&self) -> String {
-        format!("[::1]:{}", self.handle.local_addr().unwrap().port())
+        support::at(self.handle.local_addr().unwrap().port())
     }
 
     fn key(&self) -> [u8; 32] {

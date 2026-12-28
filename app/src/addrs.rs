@@ -453,17 +453,18 @@ fn is_apple_p2p_link(name: *const libc::c_char) -> bool {
 }
 
 /// Where peers can reach this device, for them to keep (see
-/// `swarm_core::addressbook`): every global address, every local one
-/// (unique-local IPv6, private and shared IPv4 — a big LAN or VPN is
-/// still a way through), then link-local ones (IPv4 `169.254/16`, IPv6
-/// `fe80::/10` without its interface), each with `port` when it isn't
-/// the default. Peers are people you know; there's no reason to keep any
-/// of these from them.
+/// `swarm_core::addressbook`): every global address, then every local
+/// one (unique-local IPv6, private and shared IPv4 — a big LAN or VPN
+/// is still a way through), each with `port` when it isn't the default.
+/// Loopback and link-local addresses are left out: they do not reach a
+/// peer across the routed network. LAN discovery still uses the link
+/// itself; the address it hands on is one of these.
 pub fn for_peers(port: u16) -> Vec<String> {
-    let link_v4 = host_ipv4_addresses().into_iter().filter(|a| a.is_link_local()).map(IpAddr::V4);
-    let link_v6 = link_local_ipv6().into_iter().map(|(a, _)| IpAddr::V6(a));
     let mut all: Vec<String> = Vec::new();
-    for ip in global_addresses().into_iter().chain(local_addresses()).chain(link_v4).chain(link_v6) {
+    for ip in global_addresses().into_iter().chain(local_addresses()) {
+        if !swarm_core::addressbook::usable_ip(ip) {
+            continue;
+        }
         let text = swarm_core::peers::address_for(std::net::SocketAddr::new(ip, port));
         if !all.contains(&text) {
             all.push(text);
@@ -599,7 +600,7 @@ pub fn seen_from_outside(node: &swarm_core::node::NodeHandle, peers: &std::colle
     let mut seen: Vec<(IpAddr, Vec<String>)> = Vec::new();
     for (key, addr) in node.seen_as() {
         let ip = addr.ip();
-        if own.contains(&ip) || ip.is_loopback() {
+        if own.contains(&ip) || !swarm_core::addressbook::usable_ip(ip) {
             continue;
         }
         let who = peers.get(&key).cloned().unwrap_or_else(|| crate::names::published_or_key(&key));

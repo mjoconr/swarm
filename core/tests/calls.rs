@@ -1,6 +1,8 @@
 //! Calls between whole nodes: one carried on over a new connection when
 //! a side moves.
 
+mod support;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,7 +27,7 @@ impl TestNode {
     }
 
     fn address(&self) -> String {
-        format!("[::1]:{}", self.handle.local_addr().unwrap().port())
+        support::at(self.handle.local_addr().unwrap().port())
     }
 
     fn logged(&self, what: &str) -> bool {
@@ -173,7 +175,7 @@ async fn a_call_carries_on_when_a_side_moves() {
     let (mut a, b) = (talk(to_bob), talk(from_alice));
     both_hear(&a, &b, "the call to start").await;
 
-    let elsewhere = vec!["[2001:db8::99]:1977".to_string()];
+    let elsewhere = vec![support::elsewhere()];
     alice.handle.set_my_addresses(elsewhere.clone(), Vec::new());
     bob.handle.set_my_addresses(elsewhere, Vec::new());
     wait_for("the call to be carried on", || alice.logged("call carried on") && bob.logged("call carried on")).await;
@@ -301,8 +303,9 @@ async fn control_of_a_screen_reaches_the_front_end_in_order() {
 /// trip over the internet, say). While `down`, nothing goes either way —
 /// a Wi-Fi roam, the address unchanged.
 async fn relay(node: std::net::SocketAddr, delay: Duration, down: Arc<std::sync::atomic::AtomicBool>) -> std::net::SocketAddr {
-    let front = Arc::new(tokio::net::UdpSocket::bind("[::1]:0").await.unwrap());
-    let back = Arc::new(tokio::net::UdpSocket::bind("[::1]:0").await.unwrap());
+    let bind = std::net::SocketAddr::new(support::local_ip(), 0);
+    let front = Arc::new(tokio::net::UdpSocket::bind(bind).await.unwrap());
+    let back = Arc::new(tokio::net::UdpSocket::bind(bind).await.unwrap());
     let at = front.local_addr().unwrap();
     let client = Arc::new(Mutex::new(None));
     let later = |socket: Arc<tokio::net::UdpSocket>| {
@@ -528,7 +531,7 @@ async fn a_user_calls_another_of_their_devices() {
     both_hear(&a, &b, "the call to start").await;
     assert!(laptop.calls.lock().unwrap().as_mut().unwrap().try_recv().is_err(), "the laptop wasn't rung");
 
-    let elsewhere = vec!["[2001:db8::99]:1977".to_string()];
+    let elsewhere = vec![support::elsewhere()];
     desk.handle.set_my_addresses(elsewhere.clone(), Vec::new());
     phone.handle.set_my_addresses(elsewhere, Vec::new());
     wait_for("the call to be carried on", || desk.logged("call carried on") && phone.logged("call carried on")).await;

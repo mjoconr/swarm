@@ -9,9 +9,9 @@
 //! One file per peer (`~/.swarm/addresses/<key hex>`), one address per
 //! line, most recently seen first, at most `MAX_PER_PEER`. Addresses are
 //! literal IPs only (never a name to look up), in the peers file's form:
-//! the bare IP on the default port, `[ip]:port` otherwise. An IPv6
-//! link-local address is kept without its interface, which only means
-//! something on the device that sent it; it's tried on each of ours.
+//! the bare IP on the default port, `[ip]:port` otherwise. Loopback,
+//! link-local, multicast, unspecified and documentation addresses are
+//! not kept: none of them reaches a peer across the routed network.
 //!
 //! What they last said they're at, and when, is a first line of its own
 //! (`told <unix secs> <address>,<address>...`) — so their details can
@@ -32,10 +32,46 @@ pub fn checked(text: &str) -> Option<String> {
         Ok(addr) => addr,
         Err(_) => SocketAddr::new(text.split('%').next()?.parse::<IpAddr>().ok()?, crate::transport::DEFAULT_PORT),
     };
-    if addr.port() == 0 {
+    if addr.port() == 0 || !candidate(addr) {
         return None;
     }
     Some(form(addr)).filter(|a| !a.is_empty())
+}
+
+/// Whether `addr` is somewhere a peer can be reached across the network
+/// this device is on. Loopback, link-local, and the other ranges in
+/// `usable_ip` are left out, including their IPv4-mapped forms.
+pub fn candidate(addr: SocketAddr) -> bool {
+    addr.port() != 0 && usable_ip(crate::transport::canonical(addr).ip())
+}
+
+/// Whether `ip` can be a peer's address. Same-link discovery still uses
+/// multicast and link-local on the wire; those addresses are not kept
+/// or dialled. A LAN peer is reached at its private IPv4, unique-local
+/// IPv6, or global address.
+pub fn usable_ip(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast() && !v4.is_documentation() && v4.octets()[0] != 0,
+        IpAddr::V6(v6) => !v6.is_unicast_link_local() && !documentation_v6(v6),
+    }
+}
+
+/// `2001:db8::/32`, the IPv6 documentation range.
+fn documentation_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[0] == 0x2001 && s[1] == 0x0db8
+}
+
+/// `addrs` with every address that is not a candidate left out.
+pub fn only_candidates(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addrs.into_iter().filter(|addr| candidate(*addr)).collect()
 }
 
 /// Where a connection someone dialled came from, as somewhere to find
@@ -45,14 +81,17 @@ pub fn checked(text: &str) -> Option<String> {
 /// only ever gets "port unreachable". They say where they are as soon as
 /// the link's up anyway.
 pub fn came_from(remote: SocketAddr) -> Vec<String> {
-    if remote.port() == crate::transport::DEFAULT_PORT { vec![form(remote)] } else { Vec::new() }
+    if remote.port() != crate::transport::DEFAULT_PORT {
+        return Vec::new();
+    }
+    let kept = form(remote);
+    if kept.is_empty() { Vec::new() } else { vec![kept] }
 }
 
 /// The kept form of `addr` (see the module docs).
 pub fn form(addr: SocketAddr) -> String {
     let addr = crate::transport::canonical(addr);
-    let ip = addr.ip();
-    if ip.is_unspecified() || ip.is_multicast() {
+    if !usable_ip(addr.ip()) {
         return String::new();
     }
     let bare = match addr {
@@ -142,21 +181,14 @@ pub fn see(dir: &Path, key: &[u8; 32], seen: &[String]) -> std::io::Result<bool>
     Ok(new)
 }
 
-/// `key`'s addresses to dial: each kept one as socket addresses, a
-/// link-local IPv6 one once per interface in `scopes`.
-pub fn dialable(addresses: &[String], scopes: &[u32]) -> Vec<SocketAddr> {
+/// `key`'s addresses to dial: each kept candidate as a socket address.
+/// Link-local addresses are not expanded onto `scopes`.
+pub fn dialable(addresses: &[String], _scopes: &[u32]) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for a in addresses {
         for addr in crate::peers::literal_addresses(a) {
-            match addr {
-                SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0 => {
-                    for scope in scopes {
-                        let mut scoped = v6;
-                        scoped.set_scope_id(*scope);
-                        out.push(SocketAddr::V6(scoped));
-                    }
-                }
-                addr => out.push(addr),
+            if candidate(addr) && !out.contains(&addr) {
+                out.push(addr);
             }
         }
     }
@@ -264,22 +296,24 @@ mod tests {
     fn where_a_connection_came_from_is_kept_only_from_swarms_own_port() {
         assert_eq!(came_from("192.168.5.1:1977".parse().unwrap()), ["192.168.5.1"]);
         assert!(came_from("192.168.5.1:35024".parse().unwrap()).is_empty(), "a port of the moment");
-        assert!(came_from("[2001:db8::1]:51234".parse().unwrap()).is_empty());
+        assert!(came_from("[2001:db9::1]:51234".parse().unwrap()).is_empty());
+        assert!(came_from("[fe80::1]:1977".parse().unwrap()).is_empty(), "link-local is not somewhere to find them again");
+        assert!(came_from("127.0.0.1:1977".parse().unwrap()).is_empty(), "loopback is not somewhere to find them again");
     }
 
     #[test]
     fn newest_first_capped_and_literal_only() {
         let dir = std::env::temp_dir().join(format!("swarm-addressbook-test-{}", std::process::id()));
         let key = [1u8; 32];
-        assert!(see(&dir, &key, &["2001:db8::1".into(), "192.168.1.5".into()]).unwrap());
-        assert!(see(&dir, &key, &["[2001:db8::2]:5000".into(), "example.com".into(), "0.0.0.0".into(), "ff02::1".into(), "fe80::1%3".into()]).unwrap());
-        assert_eq!(load(&dir, &key), vec!["[2001:db8::2]:5000", "fe80::1", "2001:db8::1", "192.168.1.5"]);
+        assert!(see(&dir, &key, &["2001:db9::1".into(), "192.168.1.5".into()]).unwrap());
+        assert!(see(&dir, &key, &["[2001:db9::2]:5000".into(), "example.com".into(), "0.0.0.0".into(), "ff02::1".into(), "fe80::1%3".into(), "127.0.0.1".into(), "169.254.1.1".into()]).unwrap());
+        assert_eq!(load(&dir, &key), vec!["[2001:db9::2]:5000", "2001:db9::1", "192.168.1.5"]);
         assert!(!see(&dir, &key, &["192.168.1.5".into()]).unwrap());
         assert_eq!(load(&dir, &key)[0], "192.168.1.5");
-        let many: Vec<String> = (0..100).map(|i| format!("2001:db8::{i:x}")).collect();
+        let many: Vec<String> = (0..100).map(|i| format!("2001:db9::{i:x}")).collect();
         see(&dir, &key, &many).unwrap();
         assert_eq!(load(&dir, &key).len(), MAX_PER_PEER);
-        assert_eq!(load(&dir, &key)[0], "2001:db8::");
+        assert_eq!(load(&dir, &key)[0], "2001:db9::");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -288,12 +322,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("swarm-addressbook-told-{}", std::process::id()));
         let key = [2u8; 32];
         assert!(told(&dir, &key).is_none());
-        assert!(hear(&dir, &key, &["2001:db8:1::1".into(), "192.168.1.5".into()], 100).unwrap());
-        assert!(!hear(&dir, &key, &["2001:db8:1::1".into(), "192.168.1.5".into()], 110).unwrap());
-        assert_eq!(told(&dir, &key), Some(Told { at: 110, addresses: vec!["2001:db8:1::1".into(), "192.168.1.5".into()] }));
+        assert!(hear(&dir, &key, &["2001:db9:1::1".into(), "192.168.1.5".into()], 100).unwrap());
+        assert!(!hear(&dir, &key, &["2001:db9:1::1".into(), "192.168.1.5".into()], 110).unwrap());
+        assert_eq!(told(&dir, &key), Some(Told { at: 110, addresses: vec!["2001:db9:1::1".into(), "192.168.1.5".into()] }));
         assert!(hear(&dir, &key, &["fd06::1".into(), "fe80::9%3".into()], 200).unwrap());
-        assert_eq!(told(&dir, &key).unwrap().addresses, vec!["fd06::1", "fe80::9"]);
-        assert_eq!(load(&dir, &key), vec!["fd06::1", "fe80::9", "2001:db8:1::1", "192.168.1.5"]);
+        assert_eq!(told(&dir, &key).unwrap().addresses, vec!["fd06::1"]);
+        assert_eq!(load(&dir, &key), vec!["fd06::1", "2001:db9:1::1", "192.168.1.5"]);
         see(&dir, &key, &["192.168.1.5".into()]).unwrap();
         assert_eq!(told(&dir, &key).unwrap().at, 200);
         assert_eq!(load(&dir, &key)[0], "192.168.1.5");
@@ -330,10 +364,51 @@ mod tests {
     }
 
     #[test]
-    fn link_local_is_tried_on_each_interface() {
-        let addrs = dialable(&["fe80::1".into(), "2001:db8::1".into()], &[2, 5]);
+    fn link_local_is_not_dialled_on_any_interface() {
+        let addrs = dialable(&["fe80::1".into(), "169.254.1.1".into(), "2001:db9::1".into()], &[2, 5]);
         let shown: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-        assert_eq!(shown, vec!["[fe80::1%2]:1977", "[fe80::1%5]:1977", "[2001:db8::1]:1977"]);
+        assert_eq!(shown, vec!["[2001:db9::1]:1977"]);
+    }
+
+    #[test]
+    fn only_addresses_a_peer_can_be_reached_at_are_candidates() {
+        let kept = [
+            "192.168.1.5:1977",
+            "10.0.0.8:1977",
+            "100.64.1.2:1977",
+            "8.8.8.8:1977",
+            "[fd12:3456::1]:1977",
+            "[2001:db9::1]:1977",
+            "[::ffff:192.168.1.5]:1977",
+        ];
+        for text in kept {
+            assert!(candidate(text.parse().unwrap()), "{text}");
+            assert!(checked(text).is_some(), "{text}");
+        }
+        let dropped = [
+            "127.0.0.1:1977",
+            "[::1]:1977",
+            "169.254.24.27:1977",
+            "[fe80::1]:1977",
+            "[fe80::1%4]:1977",
+            "0.0.0.0:1977",
+            "[::]:1977",
+            "224.0.0.1:1977",
+            "[ff02::1]:1977",
+            "255.255.255.255:1977",
+            "192.0.2.1:1977",
+            "198.51.100.2:1977",
+            "203.0.113.9:1977",
+            "[2001:db8::1]:1977",
+            "[::ffff:127.0.0.1]:1977",
+            "[::ffff:169.254.1.1]:1977",
+            "[::ffff:192.0.2.1]:1977",
+        ];
+        for text in dropped {
+            assert!(!candidate(text.parse().unwrap()), "{text}");
+            assert!(checked(text).is_none(), "{text}");
+        }
+        assert!(usable_ip("::ffff:192.168.1.5".parse().unwrap()));
     }
 
     #[test]

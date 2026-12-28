@@ -57,7 +57,7 @@ pub fn line(key: &[u8; 32], manual: &[String], addresses: &[IpAddr], name: &str)
     }
     for a in addresses {
         let text = a.to_string();
-        if !all.contains(&text) && !a.is_loopback() && !a.is_unspecified() && !is_link_local(a) {
+        if !all.contains(&text) && swarm_core::addressbook::usable_ip(*a) {
             all.push(text);
         }
     }
@@ -80,13 +80,6 @@ pub fn line(key: &[u8; 32], manual: &[String], addresses: &[IpAddr], name: &str)
 pub fn peer_line(key: &[u8; 32], address_field: &str, name: &str) -> String {
     let addresses: Vec<IpAddr> = swarm_core::peers::literal_addresses(address_field).into_iter().map(|a| a.ip()).collect();
     line(key, &[], &addresses, name)
-}
-
-fn is_link_local(a: &IpAddr) -> bool {
-    match a {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
-    }
 }
 
 /// A contact line taken apart, if `text` is one.
@@ -261,15 +254,15 @@ mod tests {
     /// A line carries key, addresses and name, and comes back as it went.
     #[test]
     fn a_contact_line_comes_back_as_it_went() {
-        let addresses: Vec<IpAddr> = ["2001:db8::5", "203.0.113.7", "192.168.1.20"].iter().map(|a| a.parse().unwrap()).collect();
+        let addresses: Vec<IpAddr> = ["2001:db9::5", "8.8.4.4", "192.168.1.20"].iter().map(|a| a.parse().unwrap()).collect();
         let text = line(&key(), &[], &addresses, "Ann & Bob ✓");
         assert!(text.starts_with("swarm:"));
         assert!(!text.contains(' '), "one unbroken line: {text}");
         let back = parse(&text).expect("a contact line");
         assert_eq!(back.key, key());
-        assert_eq!(back.addresses, ["2001:db8::5", "203.0.113.7", "192.168.1.20"]);
+        assert_eq!(back.addresses, ["2001:db9::5", "8.8.4.4", "192.168.1.20"]);
         assert_eq!(back.name, "Ann & Bob ✓");
-        assert_eq!(back.address_text(), "2001:db8::5,203.0.113.7,192.168.1.20");
+        assert_eq!(back.address_text(), "2001:db9::5,8.8.4.4,192.168.1.20");
         assert!(swarm_core::peers::validate_address(&back.address_text()).is_ok(), "taken as it is");
         assert_eq!(peerbook_key(&back.key_text()), key());
     }
@@ -298,12 +291,12 @@ mod tests {
         let addresses: Vec<IpAddr> = ["127.0.0.1", "fe80::1", "::1", "169.254.3.3", "10.0.0.2", "10.0.0.2"]
             .iter()
             .map(|a| a.parse().unwrap())
-            .chain((1..=9).map(|i| format!("2001:db8::{i}").parse().unwrap()))
+            .chain((1..=9).map(|i| format!("2001:db9::{i}").parse().unwrap()))
             .collect();
         let back = parse(&line(&key(), &[], &addresses, "")).unwrap();
         assert_eq!(back.addresses.len(), MOST_ADDRESSES);
         assert_eq!(back.addresses[0], "10.0.0.2");
-        assert_eq!(back.addresses[1], "2001:db8::1");
+        assert_eq!(back.addresses[1], "2001:db9::1");
     }
 
     /// The address set by hand comes first, as typed (port, host name
@@ -311,28 +304,28 @@ mod tests {
     /// given twice. Read back, it fills in an address field as it is.
     #[test]
     fn the_address_set_by_hand_comes_first() {
-        let manual: Vec<String> = vec!["home.example.org:5000".into(), "203.0.113.7".into()];
-        let addresses: Vec<IpAddr> = ["203.0.113.7"].iter().map(|a| a.parse().unwrap()).chain((1..=9).map(|i| format!("2001:db8::{i}").parse().unwrap())).collect();
+        let manual: Vec<String> = vec!["home.example.org:5000".into(), "8.8.4.4".into()];
+        let addresses: Vec<IpAddr> = ["8.8.4.4"].iter().map(|a| a.parse().unwrap()).chain((1..=9).map(|i| format!("2001:db9::{i}").parse().unwrap())).collect();
         let back = parse(&line(&key(), &manual, &addresses, "Ann")).unwrap();
         assert_eq!(back.addresses.len(), MOST_ADDRESSES);
-        assert_eq!(&back.addresses[..3], ["home.example.org:5000", "203.0.113.7", "2001:db8::1"]);
+        assert_eq!(&back.addresses[..3], ["home.example.org:5000", "8.8.4.4", "2001:db9::1"]);
         assert!(swarm_core::peers::validate_address(&back.address_text()).is_ok());
-        let ipv6 = parse(&line(&key(), &["[2001:db8::9]:5000".to_string()], &[], "")).unwrap();
-        assert_eq!(ipv6.addresses, ["[2001:db8::9]:5000"]);
+        let ipv6 = parse(&line(&key(), &["[2001:db9::9]:5000".to_string()], &[], "")).unwrap();
+        assert_eq!(ipv6.addresses, ["[2001:db9::9]:5000"]);
     }
 
     /// A peer's line, from their entry: the IPs in their address field,
     /// without ports (a line has none) or host names (not IPs), and their name.
     #[test]
     fn a_peers_contact_line_comes_from_their_entry() {
-        let back = parse(&peer_line(&key(), "2001:db8::5, [2001:db8::6]:9000, 203.0.113.7:9000, home.example", "Ann")).unwrap();
-        assert_eq!(back, Contact { key: key(), addresses: vec!["2001:db8::5".into(), "2001:db8::6".into(), "203.0.113.7".into()], name: "Ann".into() });
+        let back = parse(&peer_line(&key(), "2001:db9::5, [2001:db9::6]:9000, 8.8.4.4:9000, home.example", "Ann")).unwrap();
+        assert_eq!(back, Contact { key: key(), addresses: vec!["2001:db9::5".into(), "2001:db9::6".into(), "8.8.4.4".into()], name: "Ann".into() });
     }
 
     /// Anything else isn't taken for one.
     #[test]
     fn what_isnt_a_contact_line_isnt_read_as_one() {
-        assert_eq!(parse("2001:db8::5"), None);
+        assert_eq!(parse("2001:db9::5"), None);
         assert_eq!(parse("swarm:notbase64!"), None);
         assert_eq!(parse(&format!("swarm:{}", STANDARD.encode([1u8; 31]))), None, "a key's 32 bytes");
         assert_eq!(parse(&format!("swarm:{}?n=%ZZ", STANDARD.encode(key()))), None);
@@ -368,7 +361,7 @@ mod tests {
     /// a large picture too.
     #[test]
     fn a_contact_lines_code_is_read_from_a_picture() {
-        let addresses: Vec<IpAddr> = ["2001:db8:1234:5678:9abc:def0:1234:5678", "203.0.113.7", "192.168.1.20", "fd00::20"].iter().map(|a| a.parse().unwrap()).collect();
+        let addresses: Vec<IpAddr> = ["2001:db9:1234:5678:9abc:def0:1234:5678", "8.8.4.4", "192.168.1.20", "fd00::20"].iter().map(|a| a.parse().unwrap()).collect();
         let text = line(&key(), &[], &addresses, "Ann");
         assert_eq!(read(&photographed(&text, 4, Format::Rgb)), parse(&text));
         assert_eq!(read(&photographed(&text, 4, Format::I420)), parse(&text));
@@ -382,7 +375,7 @@ mod tests {
     #[test]
     fn a_device_codes_qr_code_is_read_from_a_picture() {
         use swarm_core::node::joining::JoinCode;
-        let addresses = "[2001:db8:1234:5678:9abc:def0:1234:5678]:1977,[fd00::20]:1977,203.0.113.7:1977,192.168.1.20:1977".to_string();
+        let addresses = "[2001:db9:1234:5678:9abc:def0:1234:5678]:1977,[fd00::20]:1977,8.8.4.4:1977,192.168.1.20:1977".to_string();
         let code = JoinCode { user: key(), addresses, secret: std::array::from_fn(|i| i as u8) };
         let read = qr_texts(&photographed(&code.line(), 4, Format::I420));
         assert_eq!(read.iter().find_map(|t| JoinCode::parse(t).ok()), Some(code));
@@ -391,7 +384,7 @@ mod tests {
     /// For a terminal: half blocks, two rows of the code to a line.
     #[test]
     fn a_contact_lines_code_is_drawn_for_a_terminal() {
-        let text = line(&key(), &[], &["203.0.113.7".parse().unwrap()], "Ann");
+        let text = line(&key(), &[], &["8.8.4.4".parse().unwrap()], "Ann");
         let side = qr(&text).len() + 4;
         let lines = qr_lines(&text);
         assert_eq!(lines.len(), side.div_ceil(2));
@@ -414,8 +407,8 @@ mod tests {
 
     #[test]
     fn a_device_code_gives_its_addresses_only_to_a_device_of_the_same_user() {
-        let code = parse(&line(&key(), &["home.example.org:5000".to_string()], &["203.0.113.7".parse().unwrap()], "Ann")).unwrap();
-        assert_eq!(own_device_addresses(&code, &key()).unwrap(), "203.0.113.7:1977");
+        let code = parse(&line(&key(), &["home.example.org:5000".to_string()], &["8.8.4.4".parse().unwrap()], "Ann")).unwrap();
+        assert_eq!(own_device_addresses(&code, &key()).unwrap(), "8.8.4.4:1977");
         assert!(own_device_addresses(&code, &[3; 32]).unwrap_err().contains("someone else's"));
         let bare = parse(&line(&key(), &[], &[], "")).unwrap();
         assert!(own_device_addresses(&bare, &key()).unwrap_err().contains("no IP"));
@@ -430,7 +423,7 @@ mod tests {
     fn a_name_with_spaces_from_a_contact_code_can_be_saved() {
         use swarm_core::peers::Peer;
         for name in ["Mike O Connor", "O'Connor", "Zoë Ångström", "山田 太郎"] {
-            let text = line(&key(), &["home.example:5000".into()], &["203.0.113.7".parse().unwrap()], name);
+            let text = line(&key(), &["home.example:5000".into()], &["8.8.4.4".parse().unwrap()], name);
             assert!(!text.contains(' '), "one line, the name escaped: {text}");
             let back = parse(&text).expect("a contact line");
             assert_eq!(back.name, *name);
@@ -442,7 +435,7 @@ mod tests {
             assert_eq!(swarm_core::peers::find(&saved, name).unwrap().public_key, key());
         }
         let key_text = STANDARD.encode(key());
-        let older = format!("swarm:{key_text}?a=203.0.113.7&n=Mike O Connor");
+        let older = format!("swarm:{key_text}?a=8.8.4.4&n=Mike O Connor");
         assert_eq!(parse(&older).unwrap().name, "Mike O Connor", "a code from before escapes");
         let lower = format!("swarm:{key_text}?n=o%27connor");
         assert_eq!(parse(&lower).unwrap().name, "o'connor", "lowercase escapes");
@@ -450,11 +443,11 @@ mod tests {
 
     #[test]
     fn a_pasted_code_is_read_and_checked_against_the_contact_edited() {
-        let line = line(&key(), &[], &["203.0.113.7".parse().unwrap()], "Ann");
+        let line = line(&key(), &[], &["8.8.4.4".parse().unwrap()], "Ann");
         let Pasted::Theirs(read) = read_pasted(&format!("  {line}\n"), None) else { panic!("a code") };
-        assert_eq!((read.address_text().as_str(), read.name.as_str()), ("203.0.113.7", "Ann"));
+        assert_eq!((read.address_text().as_str(), read.name.as_str()), ("8.8.4.4", "Ann"));
         assert_eq!(read_pasted("", None), Pasted::Blank);
-        assert_eq!(read_pasted("203.0.113.7", None), Pasted::NotACode);
+        assert_eq!(read_pasted("8.8.4.4", None), Pasted::NotACode);
         assert!(matches!(read_pasted(&line, Some(&STANDARD.encode(key()))), Pasted::Theirs(_)), "theirs");
         assert_eq!(read_pasted(&line, Some(&STANDARD.encode([3u8; 32]))), Pasted::SomeoneElse);
         assert_eq!(read_pasted(&line, Some("")), Pasted::SomeoneElse, "a contact always has a key");

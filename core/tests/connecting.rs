@@ -1,6 +1,8 @@
 //! How connections to a contact are made and kept: dialling one of their devices where
 //! another of theirs answers.
 
+mod support;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use swarm_core::identity::Identity;
@@ -40,7 +42,7 @@ async fn start_as(label: &str, identity: Arc<Identity>) -> TestNode {
 }
 
 fn address(handle: &NodeHandle) -> String {
-    format!("[::1]:{}", handle.local_addr().unwrap().port())
+    support::at(handle.local_addr().unwrap().port())
 }
 
 /// `from` adds `to`'s user as `name`, at `to`'s address.
