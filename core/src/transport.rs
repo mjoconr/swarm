@@ -340,6 +340,14 @@ pub async fn watch_socket(endpoint: Endpoint, log: crate::node::Logger) {
                 recovery.send_report()
             ));
         }
+        if recovery.would_block_stuck() {
+            recovery.request();
+            log(format!(
+                "QUIC socket kept returning WouldBlock: opening it again (no successful send for {} ms; {})",
+                recovery.silent_for_ms(),
+                recovery.send_report()
+            ));
+        }
         if recovery.tx_stuck() {
             recovery.request();
             log(format!(

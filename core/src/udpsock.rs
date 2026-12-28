@@ -71,6 +71,20 @@
 //! socket. A link-local source address is not used toward a routed
 //! peer: the relay then sees the Mac at `fe80::`, and that path
 //! does not carry the reply.
+//!
+//! The soak of that send thread never logged a `sendmsg` still in
+//! the kernel. Each long Finder drop lasted about 90 s, `failed` was
+//! 0, and `blocked` was about equal to `attempts`, at hundreds of
+//! attempts a second. `blocked` counts four things: the send-thread
+//! queue was full, `try_send` waited 100 ms, the kernel returned
+//! `WouldBlock`, or `ENOBUFS` was retried and then reported as
+//! `WouldBlock`. A 100 ms wait cannot produce 80,000 attempts in
+//! 90 s, and `in_flight` was none or 0 ms, so those attempts were
+//! immediate kernel `WouldBlock` (or `ENOBUFS` reported that way).
+//! The receive-burst detector still waited about 90 s, so a socket
+//! that only returns `WouldBlock` to a routed peer is now treated as
+//! dead after `TX_STUCK_AFTER`, without waiting for a receive burst.
+//! `WouldBlock` to `fe80::/10` or `169.254/16` alone does not rebind.
 
 use std::future::Future;
 use std::io::{self, IoSliceMut};
@@ -107,6 +121,20 @@ const SEND_WAIT: Duration = Duration::from_millis(100);
 const RECENT_DESTS: usize = 6;
 /// Immediate `sendmsg` retries when the stack reports `ENOBUFS`.
 const ENOBUFS_RETRIES: u32 = 3;
+/// quinn-udp's control-message buffer on Unix. A send carries at most
+/// this much ancillary data beside the datagram.
+const QUINN_CMSG_LEN: usize = 88;
+/// Smallest UDP send buffer asked for. quinn-udp 0.6 raises an Apple
+/// socket to 65535 plus its control-message space: a non-blocking
+/// `sendmsg` with ancillary data can return `EWOULDBLOCK` forever when
+/// the datagram sits near `SO_SNDBUF`. This tree vendors quinn-udp
+/// 0.5.16, which does not raise the buffer. A QUIC datagram is about
+/// 1200 to 1452 bytes, so one datagram plus `QUINN_CMSG_LEN` is well
+/// under a typical macOS default of 9216. The raise still leaves room
+/// if a content filter holds data against send space.
+const MIN_SEND_BUFFER: usize = 65_535 + QUINN_CMSG_LEN;
+/// Errno counts kept for the rebind log.
+const ERRNO_SLOTS: usize = 6;
 /// Receiving this long with no successful send means the transmit
 /// side is wedged, even if nothing returned a hard error.
 #[cfg(not(test))]
@@ -147,8 +175,29 @@ struct Flags {
     attempts_since_ok: u32,
     /// Completed sends the kernel refused since the last success.
     failed_since_ok: u32,
-    /// `WouldBlock` / `ENOBUFS` since the last completed send.
+    /// Every immediate refusal since the last completed send: kernel
+    /// `WouldBlock`, `ENOBUFS`, a full send-thread queue, and a 100 ms
+    /// wait. The soak log's `blocked` is this total.
     blocked_since_ok: u32,
+    /// Kernel `EAGAIN` / `EWOULDBLOCK` since the last completed send.
+    wouldblock_since_ok: u32,
+    /// Kernel `ENOBUFS` since the last completed send, including the
+    /// retries that were then reported to Quinn as `WouldBlock`.
+    enobufs_since_ok: u32,
+    /// Send-thread queue was full. Not a kernel result.
+    queue_since_ok: u32,
+    /// `try_send` waited `SEND_WAIT` and the kernel still had the datagram.
+    wait_since_ok: u32,
+    /// Raw errnos seen since the last completed send.
+    errnos: [Option<(i32, u32)>; ERRNO_SLOTS],
+    /// When kernel `WouldBlock` / `ENOBUFS` to a routed peer started.
+    /// 0: none since the last completed send. Link-local destinations
+    /// do not start this clock.
+    routed_block_start_ms: u64,
+    /// Last kernel `WouldBlock` / `ENOBUFS` to a routed peer. 0: none.
+    last_routed_block_ms: u64,
+    /// A routed `WouldBlock` stall has already asked for a rebind.
+    would_block_asked: bool,
     /// Recent destinations, oldest first.
     recent_dests: [Option<SocketAddr>; RECENT_DESTS],
     recent_len: usize,
@@ -199,6 +248,14 @@ impl Recovery {
                 attempts_since_ok: 0,
                 failed_since_ok: 0,
                 blocked_since_ok: 0,
+                wouldblock_since_ok: 0,
+                enobufs_since_ok: 0,
+                queue_since_ok: 0,
+                wait_since_ok: 0,
+                errnos: [None; ERRNO_SLOTS],
+                routed_block_start_ms: 0,
+                last_routed_block_ms: 0,
+                would_block_asked: false,
                 recent_dests: [None; RECENT_DESTS],
                 recent_len: 0,
                 in_flight_since_ms: 0,
@@ -244,11 +301,7 @@ impl Recovery {
         flags.last_send_ok_ms = self.now_ms().max(1);
         flags.recv_burst_start_ms = 0;
         flags.tx_stuck_asked = false;
-        flags.attempts_since_ok = 0;
-        flags.failed_since_ok = 0;
-        flags.blocked_since_ok = 0;
-        flags.recent_len = 0;
-        flags.recent_dests = [None; RECENT_DESTS];
+        clear_send_counts(&mut flags);
         flags.send_stuck_asked = false;
     }
 
@@ -279,14 +332,48 @@ impl Recovery {
         flags.in_flight_src = None;
     }
 
-    fn note_send_refused(&self) {
+    fn note_send_refused(&self, error: &io::Error) {
         let mut flags = self.flags();
         flags.failed_since_ok = flags.failed_since_ok.saturating_add(1);
+        note_errno(&mut flags, error);
     }
 
-    fn note_send_would_block(&self) {
+    /// The send-thread queue was full. Quinn is told to try again.
+    /// This is not a kernel `WouldBlock`, and it does not start the
+    /// routed stall clock.
+    fn note_send_queue_full(&self) {
         let mut flags = self.flags();
         flags.blocked_since_ok = flags.blocked_since_ok.saturating_add(1);
+        flags.queue_since_ok = flags.queue_since_ok.saturating_add(1);
+    }
+
+    /// `try_send` waited `SEND_WAIT` and the kernel still had the datagram.
+    fn note_send_wait(&self) {
+        let mut flags = self.flags();
+        flags.blocked_since_ok = flags.blocked_since_ok.saturating_add(1);
+        flags.wait_since_ok = flags.wait_since_ok.saturating_add(1);
+    }
+
+    /// The kernel returned `WouldBlock` or `ENOBUFS`. A routed
+    /// destination starts the stall clock. `fe80::/10` and `169.254/16`
+    /// are counted and left off that clock.
+    fn note_kernel_block(&self, dest: SocketAddr, error: &io::Error) {
+        let mut flags = self.flags();
+        flags.blocked_since_ok = flags.blocked_since_ok.saturating_add(1);
+        if is_enobufs(error) {
+            flags.enobufs_since_ok = flags.enobufs_since_ok.saturating_add(1);
+        } else {
+            flags.wouldblock_since_ok = flags.wouldblock_since_ok.saturating_add(1);
+        }
+        note_errno(&mut flags, error);
+        if link_local_dest(dest) {
+            return;
+        }
+        let now = self.now_ms().max(1);
+        if flags.routed_block_start_ms == 0 {
+            flags.routed_block_start_ms = now;
+        }
+        flags.last_routed_block_ms = now;
     }
 
     /// True once when a `sendmsg` has been in the kernel for
@@ -334,13 +421,65 @@ impl Recovery {
             )
         };
         format!(
-            "attempts={} failed={} blocked={} dests={} in_flight={}",
+            "attempts={} failed={} blocked={} wouldblock={} enobufs={} queue={} wait={} errno={} dests={} in_flight={} {}",
             flags.attempts_since_ok,
             flags.failed_since_ok,
             flags.blocked_since_ok,
+            flags.wouldblock_since_ok,
+            flags.enobufs_since_ok,
+            flags.queue_since_ok,
+            flags.wait_since_ok,
+            errno_report(&flags),
             dests,
-            in_flight
+            in_flight,
+            self.socket_buffer_report()
         )
+    }
+
+    /// `SO_SNDBUF` and unsent bytes on the live socket. On Darwin the
+    /// unsent count is `SO_NWRITE`. On Linux it is `SIOCOUTQ`.
+    fn socket_buffer_report(&self) -> String {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        let Some(seen) = live else {
+            return "sndbuf=none nwrite=none".into();
+        };
+        let Some(sock) = seen.socket() else {
+            return "sndbuf=none nwrite=none".into();
+        };
+        socket_buffer_report(&sock)
+    }
+
+    /// True once when the kernel has returned only `WouldBlock` or
+    /// `ENOBUFS` to a routed peer for `TX_STUCK_AFTER`, and no send
+    /// has succeeded in that time. A receive burst is not required:
+    /// the soak of the send thread stayed silent for about 90 s while
+    /// every send returned immediately. Link-local destinations do
+    /// not start this clock. A queue-full or 100 ms wait does not
+    /// either; those are not a kernel result.
+    pub fn would_block_stuck(&self) -> bool {
+        let mut flags = self.flags();
+        if flags.would_block_asked || flags.routed_block_start_ms == 0 || flags.last_routed_block_ms == 0 {
+            return false;
+        }
+        let now = self.now_ms();
+        let stuck_after = TX_STUCK_AFTER.as_millis() as u64;
+        let block_gap = RECV_BURST_GAP.as_millis() as u64;
+        if now.saturating_sub(flags.last_routed_block_ms) > block_gap {
+            return false;
+        }
+        if now.saturating_sub(flags.routed_block_start_ms) < stuck_after {
+            return false;
+        }
+        let silent_since = if flags.last_send_ok_ms == 0 {
+            0
+        } else {
+            flags.last_send_ok_ms
+        };
+        if now.saturating_sub(silent_since) < stuck_after {
+            return false;
+        }
+        flags.would_block_asked = true;
+        true
     }
 
     /// A datagram arrived. Used with `tx_stuck` to notice a socket
@@ -441,11 +580,7 @@ impl Recovery {
         flags.last_recv_ms = 0;
         flags.recv_burst_start_ms = 0;
         flags.tx_stuck_asked = false;
-        flags.attempts_since_ok = 0;
-        flags.failed_since_ok = 0;
-        flags.blocked_since_ok = 0;
-        flags.recent_len = 0;
-        flags.recent_dests = [None; RECENT_DESTS];
+        clear_send_counts(&mut flags);
         flags.in_flight_since_ms = 0;
         flags.in_flight_dest = None;
         flags.in_flight_src = None;
@@ -539,6 +674,7 @@ impl std::fmt::Debug for SeenSocket {
 impl SeenSocket {
     pub fn new(socket: std::net::UdpSocket, recovery: Arc<Recovery>) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
+        ensure_send_buffer(&socket);
         let local = socket.local_addr()?;
         let state = UdpSocketState::new((&socket).into())?;
         let io = tokio::net::UdpSocket::from_std(socket)?;
@@ -758,6 +894,121 @@ fn shutdown_socket(sock: &tokio::net::UdpSocket) {
     }
 }
 
+fn clear_send_counts(flags: &mut Flags) {
+    flags.attempts_since_ok = 0;
+    flags.failed_since_ok = 0;
+    flags.blocked_since_ok = 0;
+    flags.wouldblock_since_ok = 0;
+    flags.enobufs_since_ok = 0;
+    flags.queue_since_ok = 0;
+    flags.wait_since_ok = 0;
+    flags.errnos = [None; ERRNO_SLOTS];
+    flags.recent_len = 0;
+    flags.recent_dests = [None; RECENT_DESTS];
+    flags.routed_block_start_ms = 0;
+    flags.last_routed_block_ms = 0;
+    flags.would_block_asked = false;
+}
+
+fn note_errno(flags: &mut Flags, error: &io::Error) {
+    let code = error.raw_os_error().unwrap_or(0);
+    for slot in &mut flags.errnos {
+        match slot {
+            Some((seen, count)) if *seen == code => {
+                *count = count.saturating_add(1);
+                return;
+            }
+            None => {
+                *slot = Some((code, 1));
+                return;
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+fn errno_report(flags: &Flags) -> String {
+    let mut text = String::new();
+    for (code, count) in flags.errnos.iter().flatten() {
+        if !text.is_empty() {
+            text.push(',');
+        }
+        text.push_str(&format!("{code}:{count}"));
+    }
+    if text.is_empty() {
+        text.push_str("none");
+    }
+    text
+}
+
+/// Raise a small UDP send buffer. See `MIN_SEND_BUFFER`.
+fn ensure_send_buffer(socket: &std::net::UdpSocket) {
+    let sock = socket2::SockRef::from(socket);
+    let Ok(current) = sock.send_buffer_size() else {
+        return;
+    };
+    if current < MIN_SEND_BUFFER {
+        let _ = sock.set_send_buffer_size(MIN_SEND_BUFFER);
+    }
+}
+
+fn socket_buffer_report(sock: &tokio::net::UdpSocket) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = sock.as_raw_fd();
+        let sndbuf = getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_SNDBUF)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "none".into());
+        let nwrite = unsent_bytes(fd)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "n/a".into());
+        format!("sndbuf={sndbuf} nwrite={nwrite}")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock;
+        "sndbuf=none nwrite=none".into()
+    }
+}
+
+#[cfg(unix)]
+fn getsockopt_i32(fd: std::os::fd::RawFd, level: i32, name: i32) -> Option<i32> {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            name,
+            &mut value as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(value)
+}
+
+/// Unsent bytes. Darwin reports them as `SO_NWRITE`. Linux reports
+/// them as `SIOCOUTQ` (`0x5411`).
+#[cfg(unix)]
+fn unsent_bytes(fd: std::os::fd::RawFd) -> Option<i32> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_NWRITE)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut value: libc::c_int = 0;
+        let rc = unsafe { libc::ioctl(fd, 0x5411, &mut value) };
+        (rc == 0).then_some(value)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
 fn is_enobufs(error: &io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -798,7 +1049,6 @@ impl AsyncUdpSocket for SeenSocket {
             // A link-local destination with no interface cannot be
             // routed. Calling `sendmsg` has sat in the kernel on
             // macOS; drop the datagram here instead.
-            self.shared.recovery.note_send_refused();
             let error = io::Error::from_raw_os_error({
                 #[cfg(unix)]
                 {
@@ -809,6 +1059,7 @@ impl AsyncUdpSocket for SeenSocket {
                     10065
                 }
             });
+            self.shared.recovery.note_send_refused(&error);
             let _ = send_failure_recovers(dest, &error, &self.shared.recovery);
             self.shared.recovery.note_send_ok();
             return Ok(());
@@ -830,7 +1081,7 @@ impl AsyncUdpSocket for SeenSocket {
             }
         };
         if !queued {
-            self.shared.recovery.note_send_would_block();
+            self.shared.recovery.note_send_queue_full();
             self.note_send_blocked();
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -847,7 +1098,7 @@ impl AsyncUdpSocket for SeenSocket {
                         "QUIC send still in the kernel"
                     );
                 }
-                self.shared.recovery.note_send_would_block();
+                self.shared.recovery.note_send_wait();
                 self.note_send_blocked();
                 Err(io::ErrorKind::WouldBlock.into())
             }
@@ -957,7 +1208,9 @@ fn send_now(
                 attempt += 1;
             }
             Err(error) if is_enobufs(&error) => {
-                return Err(io::ErrorKind::WouldBlock.into());
+                // Keep the errno so the rebind log can tell `ENOBUFS`
+                // from `WouldBlock`. Quinn is still given `WouldBlock`.
+                return Err(error);
             }
             Err(error) => return Err(error),
         }
@@ -971,10 +1224,10 @@ fn finish_send(shared: &SendShared, transmit: &Transmit, sent: io::Result<()>) -
             shared.recovery.note_send_ok();
             Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            shared.recovery.note_send_would_block();
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock || is_enobufs(&e) => {
+            shared.recovery.note_kernel_block(transmit.destination, &e);
             shared.send_blocked.store(true, Ordering::Release);
-            Err(e)
+            Err(io::ErrorKind::WouldBlock.into())
         }
         Err(_) if shared.retired.load(Ordering::Acquire) => Err(io::ErrorKind::WouldBlock.into()),
         Err(e) => {
@@ -992,7 +1245,7 @@ fn finish_send(shared: &SendShared, transmit: &Transmit, sent: io::Result<()>) -
                     return Ok(());
                 }
             }
-            shared.recovery.note_send_refused();
+            shared.recovery.note_send_refused(&e);
             if send_failure_recovers(transmit.destination, &e, &shared.recovery) {
                 shared.recovery.note_send_failure();
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -2013,6 +2266,9 @@ mod tests {
         let v4: IpAddr = "203.33.246.99".parse().unwrap();
         assert_eq!(usable_src_ip(mapped, Some(v4)), Some(v4));
         assert_eq!(usable_src_ip(mapped, Some(global)), None);
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let routed: SocketAddr = "203.33.246.93:1977".parse().unwrap();
+        assert_eq!(usable_src_ip(routed, Some(loopback)), None);
     }
 
     /// A kernel send that has not returned is a stuck transmit side,
@@ -2107,19 +2363,179 @@ mod tests {
         let recovery = Recovery::new();
         let first: SocketAddr = "169.254.24.27:1977".parse().unwrap();
         let second: SocketAddr = "203.33.246.93:1977".parse().unwrap();
+        let refused = io::Error::from_raw_os_error({
+            #[cfg(unix)]
+            {
+                libc::EHOSTUNREACH
+            }
+            #[cfg(not(unix))]
+            {
+                10065
+            }
+        });
+        let blocked = io::Error::from(io::ErrorKind::WouldBlock);
         recovery.note_send_attempt(first, None);
-        recovery.note_send_refused();
+        recovery.note_send_refused(&refused);
         recovery.note_send_attempt(second, None);
-        recovery.note_send_would_block();
+        recovery.note_kernel_block(second, &blocked);
         let report = recovery.send_report();
         assert!(report.contains("attempts=2"), "{report}");
         assert!(report.contains("failed=1"), "{report}");
         assert!(report.contains("blocked=1"), "{report}");
+        assert!(report.contains("wouldblock=1"), "{report}");
+        assert!(report.contains("queue=0"), "{report}");
+        assert!(report.contains("wait=0"), "{report}");
         assert!(report.contains("169.254.24.27:1977"), "{report}");
         assert!(report.contains("203.33.246.93:1977"), "{report}");
+        assert!(report.contains("sndbuf="), "{report}");
+        assert!(report.contains("nwrite="), "{report}");
         recovery.note_send_ok();
         let cleared = recovery.send_report();
         assert!(cleared.contains("attempts=0"), "{cleared}");
         assert!(cleared.contains("dests=none"), "{cleared}");
+        assert!(cleared.contains("errno=none"), "{cleared}");
+    }
+
+    /// Soak 2: for about 90 s every send returned at once, `failed` was
+    /// 0, and `blocked` matched `attempts`. That is the kernel saying
+    /// `WouldBlock`, not the 100 ms wait. A routed peer in that state
+    /// is a dead socket.
+    #[test]
+    fn sustained_wouldblock_to_a_routed_peer_asks_for_a_rebind() {
+        let recovery = Recovery::new();
+        let dest: SocketAddr = "203.33.246.93:1977".parse().unwrap();
+        let blocked = io::Error::from(io::ErrorKind::WouldBlock);
+        recovery.note_send_attempt(dest, None);
+        recovery.note_kernel_block(dest, &blocked);
+        assert!(
+            !recovery.would_block_stuck(),
+            "one WouldBlock is not yet a dead socket"
+        );
+        let until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(40);
+        while Instant::now() < until {
+            recovery.note_send_attempt(dest, None);
+            recovery.note_kernel_block(dest, &blocked);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            recovery.would_block_stuck(),
+            "WouldBlock to a routed peer with no successful send must rebind"
+        );
+        recovery.request();
+        assert!(recovery.due());
+        assert!(
+            !recovery.would_block_stuck(),
+            "the stall is reported once until a rebind or a send"
+        );
+        let report = recovery.send_report();
+        assert!(report.contains("failed=0"), "{report}");
+        assert!(report.contains("wouldblock="), "{report}");
+        assert!(!report.contains("wouldblock=0"), "{report}");
+    }
+
+    /// `fe80::/10` and `169.254/16` can refuse every send. That must
+    /// not reopen the socket the relay is using.
+    #[test]
+    fn wouldblock_only_to_link_local_does_not_rebind() {
+        for dest in ["169.254.24.27:1977", "[fe80::1]:1977"] {
+            let recovery = Recovery::new();
+            let dest: SocketAddr = dest.parse().unwrap();
+            let blocked = io::Error::from(io::ErrorKind::WouldBlock);
+            let until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(40);
+            while Instant::now() < until {
+                recovery.note_send_attempt(dest, None);
+                recovery.note_kernel_block(dest, &blocked);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !recovery.would_block_stuck(),
+                "{dest} WouldBlock must not rebind"
+            );
+            assert!(!recovery.due());
+        }
+    }
+
+    /// A full send-thread queue and a 100 ms wait both increment
+    /// `blocked`. Neither is the kernel returning `WouldBlock`.
+    #[test]
+    fn a_full_send_queue_is_not_a_kernel_wouldblock_stall() {
+        let recovery = Recovery::new();
+        let until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(40);
+        while Instant::now() < until {
+            recovery.note_send_queue_full();
+            recovery.note_send_wait();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!recovery.would_block_stuck());
+        let report = recovery.send_report();
+        assert!(report.contains("wouldblock=0"), "{report}");
+        assert!(!report.contains("queue=0"), "{report}");
+        assert!(!report.contains("wait=0"), "{report}");
+    }
+
+    #[test]
+    fn a_successful_send_clears_a_wouldblock_stall() {
+        let recovery = Recovery::new();
+        let dest: SocketAddr = "203.33.246.93:1977".parse().unwrap();
+        let blocked = io::Error::from(io::ErrorKind::WouldBlock);
+        let until = Instant::now() + TX_STUCK_AFTER + Duration::from_millis(40);
+        while Instant::now() < until {
+            recovery.note_kernel_block(dest, &blocked);
+            recovery.note_send_ok();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !recovery.would_block_stuck(),
+            "a successful send means the socket is alive"
+        );
+    }
+
+    #[test]
+    fn one_wouldblock_that_then_goes_quiet_is_not_a_stall() {
+        let recovery = Recovery::new();
+        let dest: SocketAddr = "203.33.246.93:1977".parse().unwrap();
+        recovery.note_kernel_block(dest, &io::Error::from(io::ErrorKind::WouldBlock));
+        std::thread::sleep(TX_STUCK_AFTER + Duration::from_millis(40));
+        assert!(
+            !recovery.would_block_stuck(),
+            "a WouldBlock that stopped must not rebind an idle socket"
+        );
+    }
+
+    /// The rebind log has to show the send buffer, so a soak can tell
+    /// a full buffer from a socket the kernel will not write.
+    #[tokio::test]
+    async fn a_rebind_report_reads_the_live_send_buffer() {
+        let recovery = Recovery::new();
+        let socket = reuse_socket("127.0.0.1:0".parse().unwrap());
+        let seen = Arc::new(SeenSocket::new(socket, recovery.clone()).unwrap());
+        recovery.swap_live(&seen);
+        let report = recovery.send_report();
+        assert!(report.contains("sndbuf="), "{report}");
+        assert!(!report.contains("sndbuf=none"), "{report}");
+        assert!(report.contains("nwrite="), "{report}");
+        assert!(!report.contains("nwrite=none"), "{report}");
+    }
+
+    /// A QUIC datagram plus quinn-udp's control message is well under
+    /// 9216 bytes. The buffer is still raised to quinn-udp 0.6's Apple
+    /// floor, because this tree vendors 0.5.16 and a content filter
+    /// can hold data against send space.
+    #[test]
+    fn a_small_send_buffer_is_raised_before_quic_uses_the_socket() {
+        let socket = reuse_socket("127.0.0.1:0".parse().unwrap());
+        let sock = socket2::SockRef::from(&socket);
+        sock.set_send_buffer_size(2048).expect("shrink the send buffer");
+        let small = sock.send_buffer_size().expect("send buffer");
+        ensure_send_buffer(&socket);
+        let raised = sock.send_buffer_size().expect("raised send buffer");
+        assert!(
+            small >= MIN_SEND_BUFFER || raised > small,
+            "send buffer stayed at {raised} after asking for {MIN_SEND_BUFFER} (was {small})"
+        );
+        assert!(
+            1452 + QUINN_CMSG_LEN < 9216,
+            "one QUIC datagram plus control data is not near a 9216-byte buffer"
+        );
     }
 }
