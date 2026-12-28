@@ -406,12 +406,12 @@ async fn a_contacts_address_is_set_alone() {
     assert_eq!(on_file().name, "frank", "name kept");
     assert_eq!(actions::set_contact_address(&node, &row, "").kind, Kind::Error, "a contact needs an address");
     assert_eq!(actions::set_contact_address(&node, &row, "not an address!").kind, Kind::Error);
-    let theirs = swarm_app::contact::line(&row.public_key, &[], &["198.51.100.4".parse().unwrap()], "Frank");
+    let theirs = swarm_app::contact::line(&row.public_key, &[], &["8.8.4.4".parse().unwrap()], "Frank");
     assert_eq!(actions::set_contact_address(&node, &row, &theirs).kind, Kind::Success);
-    assert_eq!(on_file().address, "198.51.100.4", "from their code");
-    let someone_else = swarm_app::contact::line(&[9; 32], &[], &["198.51.100.5".parse().unwrap()], "Mallory");
+    assert_eq!(on_file().address, "8.8.4.4", "from their code");
+    let someone_else = swarm_app::contact::line(&[9; 32], &[], &["1.1.1.1".parse().unwrap()], "Mallory");
     assert_eq!(actions::set_contact_address(&node, &row, &someone_else).kind, Kind::Error);
-    assert_eq!(on_file().address, "198.51.100.4", "unchanged");
+    assert_eq!(on_file().address, "8.8.4.4", "unchanged");
 }
 
 #[tokio::test(flavor = "multi_thread")]
