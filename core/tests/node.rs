@@ -1,6 +1,8 @@
 //! Whole nodes, in-process, talking to each other over loopback through
 //! the same `NodeHandle` API every front end uses.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 use swarm_core::identity::Identity;
@@ -31,7 +33,7 @@ async fn start_as(identity: Arc<Identity>, paths: Paths) -> TestNode {
     let config = NodeConfig { paths: paths.clone(), port: 0, cover_bits_per_second: None, log };
     let (handle, call_events) = node::start(identity.clone(), config).await.unwrap();
     drop(call_events);
-    handle.set_my_addresses(vec![format!("[::1]:{}", handle.local_addr().unwrap().port())], Vec::new());
+    handle.set_my_addresses(vec![support::at(handle.local_addr().unwrap().port())], Vec::new());
     TestNode { handle, identity, paths }
 }
 
@@ -39,7 +41,7 @@ async fn start_as(identity: Arc<Identity>, paths: Paths) -> TestNode {
 fn add(from: &TestNode, to: &TestNode, name: &str) {
     let peer = Peer {
         name: name.to_string(),
-        address: format!("[::1]:{}", to.handle.local_addr().unwrap().port()),
+        address: support::at(to.handle.local_addr().unwrap().port()),
         public_key: to.identity.public_key_bytes(),
         cover_bits_per_second: None,
         cover_required: false,
@@ -337,16 +339,16 @@ async fn nodes_reach_each_other_over_ipv4_past_an_address_that_does_not_answer()
         cover_bits_per_second: None,
         cover_required: false,
     };
-    let for_bob = peer("bob", format!("[::1]:9,127.0.0.1:{}", port(&bob)), &bob);
+    let for_bob = peer("bob", format!("{},{}", support::nowhere(), support::at(port(&bob))), &bob);
     peers::add(&alice.paths.peers(), &for_bob).unwrap();
     alice.handle.add_peer_live(for_bob);
-    let for_alice = peer("alice", format!("127.0.0.1:{}", port(&alice)), &alice);
+    let for_alice = peer("alice", support::at(port(&alice)), &alice);
     peers::add(&bob.paths.peers(), &for_alice).unwrap();
     bob.handle.add_peer_live(for_alice);
     wait_for("alice to see bob online", || alice.handle.peer_status("bob").is_some_and(|s| s.online && !s.not_added)).await;
     assert_eq!(alice.handle.send_message("bob", "over IPv4").await.unwrap(), Delivery::Delivered);
     let seen: Vec<_> = alice.handle.seen_as().into_iter().map(|(_, a)| a.ip()).collect();
-    assert_eq!(seen, vec![std::net::IpAddr::from([127, 0, 0, 1])]);
+    assert_eq!(seen, vec![support::local_ip()]);
 }
 
 fn transfer_state(node: &TestNode, id: &swarm_core::transfer::TransferId) -> swarm_core::transfer::State {
@@ -462,7 +464,7 @@ async fn a_transfer_cut_off_part_way_carries_on_from_where_it_stopped() {
     let bob = start("bob4").await;
     let mut to_bob = Peer {
         name: "bob".into(),
-        address: format!("[::1]:{}", bob.handle.local_addr().unwrap().port()),
+        address: support::at(bob.handle.local_addr().unwrap().port()),
         public_key: bob.identity.public_key_bytes(),
         cover_bits_per_second: Some(64_000),
         cover_required: false,
@@ -507,13 +509,13 @@ async fn peers_who_move_one_at_a_time_keep_finding_each_other() {
 
     bob.handle.shutdown().await;
     let bob = start_as(bob.identity.clone(), bob.paths.clone()).await;
-    let bob_now = format!("[::1]:{}", bob.handle.local_addr().unwrap().port());
+    let bob_now = support::at(bob.handle.local_addr().unwrap().port());
     wait_for("alice to learn where bob is now", || alice.handle.learned_addresses(&bob.identity.public_key_bytes()).first() == Some(&bob_now)).await;
 
     alice.handle.shutdown().await;
     let alice = start_as(alice.identity.clone(), alice.paths.clone()).await;
     wait_for("alice to reach bob again", || alice.handle.peer_status("bob").is_some_and(|s| s.online && !s.not_added)).await;
-    let alice_now = format!("[::1]:{}", alice.handle.local_addr().unwrap().port());
+    let alice_now = support::at(alice.handle.local_addr().unwrap().port());
     wait_for("bob to learn where alice is now", || bob.handle.learned_addresses(&alice.identity.public_key_bytes()).first() == Some(&alice_now)).await;
 }
 
@@ -572,7 +574,7 @@ async fn peers_starting_together_never_see_each_other_go_offline() {
         }
         let peer = |to: &TestNode, name: &str| Peer {
             name: name.to_string(),
-            address: format!("[::1]:{}", to.handle.local_addr().unwrap().port()),
+            address: support::at(to.handle.local_addr().unwrap().port()),
             public_key: to.identity.public_key_bytes(),
             cover_bits_per_second: None,
             cover_required: false,
@@ -600,17 +602,17 @@ async fn asking_for_a_file_far_past_its_end_doesnt_count_as_progress() {
     use swarm_core::protocol::{self, Incoming, Reply, Request};
     let alice = start("alice8").await;
     let bob = Arc::new(Identity::generate());
-    let bob_endpoint = swarm_core::transport::bind("[::1]:0".parse().unwrap()).unwrap();
+    let bob_endpoint = swarm_core::transport::bind(std::net::SocketAddr::new(support::local_ip(), 0)).unwrap();
     let to_bob = Peer {
         name: "bob".into(),
-        address: format!("[::1]:{}", bob_endpoint.local_addr().unwrap().port()),
+        address: support::at(bob_endpoint.local_addr().unwrap().port()),
         public_key: bob.public_key_bytes(),
         cover_bits_per_second: None,
         cover_required: false,
     };
     peers::add(&alice.paths.peers(), &to_bob).unwrap();
     alice.handle.add_peer_live(to_bob);
-    let alice_addr: std::net::SocketAddr = format!("[::1]:{}", alice.handle.local_addr().unwrap().port()).parse().unwrap();
+    let alice_addr: std::net::SocketAddr = support::at(alice.handle.local_addr().unwrap().port()).parse().unwrap();
     let mut conn = swarm_core::transport::dial(&bob_endpoint, alice_addr, swarm_core::transport::Keys::new_device(&bob), alice.identity.public_key_bytes()).await.unwrap();
     wait_for("alice to take bob's connection", || alice.handle.peer_status("bob").is_some_and(|s| s.online)).await;
 
@@ -658,8 +660,8 @@ fn dials_seen(socket: std::net::UdpSocket) -> Arc<std::sync::Mutex<Vec<std::time
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_never_answers_is_tried_less_and_less_often_and_at_once_after_a_move() {
     let alice = start("alice-backoff").await;
-    let nobody = std::net::UdpSocket::bind("[::1]:0").unwrap();
-    let address = format!("[::1]:{}", nobody.local_addr().unwrap().port());
+    let nobody = std::net::UdpSocket::bind(std::net::SocketAddr::new(support::local_ip(), 0)).unwrap();
+    let address = support::at(nobody.local_addr().unwrap().port());
     let seen = dials_seen(nobody);
     let ghost = Peer {
         name: "ghost".to_string(),
@@ -684,7 +686,7 @@ async fn a_peer_that_never_answers_is_tried_less_and_less_often_and_at_once_afte
 
     tokio::time::sleep(Duration::from_millis(3500)).await;
     let moved = std::time::Instant::now();
-    alice.handle.set_my_addresses(vec!["[::1]:1".to_string()], Vec::new());
+    alice.handle.set_my_addresses(vec![support::at(1)], Vec::new());
     while seen.lock().unwrap().len() < 5 && moved.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -706,9 +708,9 @@ async fn each_side_tells_the_connection_in_use() {
     add(&bob, &alice, "alice");
     wait_for("alice to see bob online", || alice.handle.peer_status("bob").is_some_and(|s| s.online && !s.not_added)).await;
     wait_for("bob to see alice online", || bob.handle.peer_status("alice").is_some_and(|s| s.online && !s.not_added)).await;
-    let at = |n: &TestNode| std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, n.handle.local_addr().unwrap().port()));
+    let at = |n: &TestNode| std::net::SocketAddr::new(support::local_ip(), n.handle.local_addr().unwrap().port());
     let dialled = |from: &TestNode, to: &TestNode, key: &[u8; 32]| match from.handle.connection_to(key) {
-        Some(InUse::Direct { here, port, there, dialled }) if here == Some(std::net::Ipv6Addr::LOCALHOST.into()) && port == at(from).port() && there == at(to) => Some(dialled),
+        Some(InUse::Direct { here, port, there, dialled }) if here == Some(support::local_ip()) && port == at(from).port() && there == at(to) => Some(dialled),
         _ => None,
     };
     wait_for("each side to tell the one connection, dialled by one of them", || {
@@ -756,7 +758,7 @@ async fn a_request_cancelled_while_they_are_away_goes_when_they_are_back() {
     assert_eq!(swarm_core::requests::pending(&requests).unwrap().len(), 1, "she hasn't heard yet");
 
     let back = start_as(alice.identity.clone(), alice.paths.clone()).await;
-    let address = format!("[::1]:{}", back.handle.local_addr().unwrap().port());
+    let address = support::at(back.handle.local_addr().unwrap().port());
     swarm_core::withdrawals::add(&carol.paths.withdrawals(), swarm_core::withdrawals::What::ContactRequest, alice.identity.public_key_bytes(), &address, swarm_core::unix_now()).unwrap();
     wait_for("carol to reach her", || {
         carol.handle.try_withdrawals_now();
@@ -779,7 +781,7 @@ async fn adding_them_again_keeps_the_new_request() {
     carol.handle.forget_contact("alice", alice.identity.public_key_bytes(), false);
     assert_eq!(carol.handle.withdrawals_waiting().len(), 1);
 
-    let peer = Peer { name: "alice".to_string(), address: "[::1]:9".to_string(), public_key: alice.identity.public_key_bytes(), cover_bits_per_second: None, cover_required: false };
+    let peer = Peer { name: "alice".to_string(), address: support::nowhere().to_string(), public_key: alice.identity.public_key_bytes(), cover_bits_per_second: None, cover_required: false };
     peers::add(&carol.paths.peers(), &peer).unwrap();
     carol.handle.add_peer_live(peer);
     assert!(carol.handle.withdrawals_waiting().is_empty());

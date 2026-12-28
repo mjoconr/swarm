@@ -147,8 +147,8 @@ mod tests {
 
     #[test]
     fn only_ips_are_told() {
-        let manual = Manual { at: 1, items: vec!["203.0.113.7".into(), "home.example.org".into(), "[2001:db8::1]:5000".into(), "198.51.100.2:1977".into()] };
-        assert_eq!(manual.literal(), ["203.0.113.7", "[2001:db8::1]:5000", "198.51.100.2"]);
+        let manual = Manual { at: 1, items: vec!["203.0.113.7".into(), "home.example.org".into(), "8.8.4.4".into(), "[2001:db9::1]:5000".into(), "169.254.1.1".into()] };
+        assert_eq!(manual.literal(), ["8.8.4.4", "[2001:db9::1]:5000"]);
     }
 
     #[test]

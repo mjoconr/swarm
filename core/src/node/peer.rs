@@ -623,7 +623,7 @@ impl PeerTask {
         let scopes = self.ctx.link_scopes.locked().clone();
         let typed = if self.device.is_some() { Vec::new() } else { crate::peers::resolve_address(&peer.address).await.unwrap_or_default() };
         let mut resolved = crate::addressbook::dialable(&learned, &scopes);
-        for addr in typed {
+        for addr in crate::addressbook::only_candidates(typed) {
             if !resolved.contains(&addr) {
                 resolved.push(addr);
             }
@@ -649,7 +649,7 @@ impl PeerTask {
         let known = super::peerdevices::known(&self.ctx, &peer.public_key);
         let met: std::collections::HashSet<SocketAddr> = known.iter().flat_map(|d| crate::addressbook::dialable(&crate::addressbook::load(&dir, d), &scopes)).collect();
         let learned = crate::addressbook::dialable(&crate::addressbook::load(&dir, &peer.public_key), &scopes);
-        let typed = crate::peers::resolve_address(&peer.address).await.unwrap_or_default();
+        let typed = crate::addressbook::only_candidates(crate::peers::resolve_address(&peer.address).await.unwrap_or_default());
         let own = self.ctx.my_addresses.borrow().clone();
         let learned = crate::addressbook::without_own(learned, &own);
         let typed = crate::addressbook::without_own(typed, &own);

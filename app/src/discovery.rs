@@ -375,7 +375,7 @@ fn on_packet(packet: &[u8], from: SocketAddr, said: &Option<Advert>, last_answer
                 IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
                 ip => ip,
             };
-            if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+            if !swarm_core::addressbook::usable_ip(ip) {
                 continue;
             }
             let text = swarm_core::peers::address_for(SocketAddr::new(ip, heard.port));
@@ -561,14 +561,14 @@ mod tests {
         let advert = Advert { instance: "Ann (phone)".into(), host: "swarm-01".into(), port: 1977, key: [3; 32], name: "Ann".into(), addresses: vec!["192.168.1.9".parse().unwrap()] };
         let from: SocketAddr = "192.168.1.9:5353".parse().unwrap();
         on_packet(&mdns::answer(&advert, mdns::TTL), from, &None, &mut None);
-        let laptop = Advert { instance: "Ann (laptop)".into(), addresses: vec!["fe80::9".parse().unwrap()], port: 5000, ..advert.clone() };
+        let laptop = Advert { instance: "Ann (laptop)".into(), addresses: vec!["fe80::9".parse().unwrap(), "192.168.1.10".parse().unwrap()], port: 5000, ..advert.clone() };
         on_packet(&mdns::answer(&laptop, mdns::TTL), "[fe80::9]:5353".parse().unwrap(), &None, &mut None);
         {
             let s = shared();
             let phone = &s.heard[&([3; 32], "Ann (phone)".to_string())];
             assert_eq!(phone.1, ["192.168.1.9"]);
             let laptop = &s.heard[&([3; 32], "Ann (laptop)".to_string())];
-            assert_eq!(laptop.1, ["[fe80::9]:5000"]);
+            assert_eq!(laptop.1, ["192.168.1.10:5000"], "link-local is not a candidate address");
         }
         on_packet(&mdns::answer(&advert, 0), from, &None, &mut None);
         assert!(!shared().heard.contains_key(&([3; 32], "Ann (phone)".to_string())));

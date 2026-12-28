@@ -4,6 +4,8 @@
 //! `cargo test -p swarm-core --test idle_traffic -- --ignored --nocapture`
 //! (`IDLE_SECS` for how long, 120 by default).
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 use swarm_core::identity::Identity;
@@ -28,7 +30,7 @@ async fn start_as(label: &str, identity: Arc<Identity>, paths: Paths) -> TestNod
     let log: node::Logger = Arc::new(move |line| eprintln!("[{label}] {line}"));
     let config = NodeConfig { paths: paths.clone(), port: 0, cover_bits_per_second: None, log };
     let (handle, _calls) = node::start(identity.clone(), config).await.unwrap();
-    handle.set_my_addresses(vec![format!("[::1]:{}", handle.local_addr().unwrap().port())], Vec::new());
+    handle.set_my_addresses(vec![support::at(handle.local_addr().unwrap().port())], Vec::new());
     TestNode { handle, identity, paths }
 }
 
@@ -45,7 +47,7 @@ async fn second_device(first: &TestNode, label: &str) -> TestNode {
 fn add(from: &TestNode, to: &TestNode, name: &str) {
     let peer = Peer {
         name: name.to_string(),
-        address: format!("[::1]:{}", to.handle.local_addr().unwrap().port()),
+        address: support::at(to.handle.local_addr().unwrap().port()),
         public_key: to.identity.public_key_bytes(),
         cover_bits_per_second: None,
         cover_required: false,

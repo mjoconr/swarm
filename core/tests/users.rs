@@ -1,6 +1,8 @@
 //! A user on several devices, as a peer of
 //! theirs sees them: one peer, reached on every device.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 use swarm_core::identity::Identity;
@@ -27,7 +29,7 @@ async fn start_as(label: &str, identity: Arc<Identity>, paths: Paths) -> TestNod
     let log: node::Logger = if std::env::var_os("SWARM_TEST_LOG").is_some() { Arc::new(move |line| eprintln!("[{label}] {line}")) } else { Arc::new(|_| {}) };
     let config = NodeConfig { paths: paths.clone(), port: 0, cover_bits_per_second: None, log };
     let (handle, call_events) = node::start(identity.clone(), config).await.unwrap();
-    handle.set_my_addresses(vec![format!("[::1]:{}", handle.local_addr().unwrap().port())], Vec::new());
+    handle.set_my_addresses(vec![support::at(handle.local_addr().unwrap().port())], Vec::new());
     TestNode { handle, identity, paths, calls: std::sync::Mutex::new(Some(call_events)) }
 }
 
@@ -39,7 +41,7 @@ async fn start(label: &str) -> TestNode {
 fn add(from: &TestNode, to: &TestNode, name: &str) {
     let peer = Peer {
         name: name.to_string(),
-        address: format!("[::1]:{}", to.handle.local_addr().unwrap().port()),
+        address: support::at(to.handle.local_addr().unwrap().port()),
         public_key: to.identity.public_key_bytes(),
         cover_bits_per_second: None,
         cover_required: false,
@@ -275,7 +277,7 @@ async fn a_message_waits_on_every_device_until_one_of_theirs_has_it() {
     let alice = start("alice40").await;
     let desk = start("desk40").await;
     let alice_key = alice.identity.public_key_bytes();
-    let nowhere = Peer { name: "alice".to_string(), address: "[::1]:9".to_string(), public_key: alice_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "alice".to_string(), address: support::nowhere().to_string(), public_key: alice_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
 
@@ -349,12 +351,12 @@ async fn an_address_typed_for_a_device_links_to_it() {
     assert!(phone.handle.set_device_address(phone.handle.device().public_key_bytes(), "::1").is_err(), "not this device");
     assert!(phone.handle.set_device_address([7; 32], "::1").is_err(), "not one of theirs");
 
-    let kept = phone.handle.set_device_address(desk_key, "2001:db8::1, swarm.example.org").unwrap();
-    assert_eq!(kept, ["2001:db8::1", "swarm.example.org"]);
+    let kept = phone.handle.set_device_address(desk_key, "2001:db9::1, swarm.example.org").unwrap();
+    assert_eq!(kept, ["2001:db9::1", "swarm.example.org"]);
     let port = desk.handle.local_addr().unwrap().port();
-    let kept = phone.handle.set_device_address(desk_key, &format!("localhost:{port}")).unwrap();
-    assert_eq!(kept, [format!("localhost:{port}")]);
-    assert_eq!(typed(&phone), format!("localhost:{port}"), "in place of what was typed before");
+    let kept = phone.handle.set_device_address(desk_key, &support::at(port)).unwrap();
+    assert_eq!(kept, [support::at(port)]);
+    assert_eq!(typed(&phone), support::at(port), "in place of what was typed before");
     wait_for("the phone and desktop to link", || linked(&phone) && linked(&desk)).await;
     assert_eq!(phone.handle.set_device_address(desk_key, " , ").unwrap(), Vec::<String>::new());
     assert_eq!(typed(&phone), "", "cleared");
@@ -371,7 +373,7 @@ async fn a_device_added_reaches_a_peer_only_known_from_where_they_said() {
     let tim = start("tim7").await;
     let desk = start("desk7").await;
     let tim_key = tim.identity.public_key_bytes();
-    let wrong = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let wrong = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &wrong).unwrap();
     desk.handle.add_peer_live(wrong);
     add(&tim, &desk, "owen");
@@ -400,10 +402,10 @@ async fn a_device_added_reaches_a_peer_only_known_from_where_they_said() {
 async fn a_device_sends_through_another_that_reaches_a_peer() {
     use swarm_core::node::InUse;
     let tim = start("tim20").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk20").await;
     let (tim_key, paul_key) = (tim.identity.public_key_bytes(), desk.identity.public_key_bytes());
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -439,10 +441,10 @@ async fn a_device_sends_through_another_that_reaches_a_peer() {
 async fn a_relaying_device_tells_a_contact_where_the_others_are_and_they_connect_directly() {
     use swarm_core::node::{joining, InUse};
     let tim = start("tim32").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk32").await;
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -472,14 +474,14 @@ async fn a_relaying_device_tells_a_contact_where_the_others_are_and_they_connect
 async fn a_picture_and_a_group_go_through_another_device() {
     use swarm_core::channel;
     let tim = start("tim-invite").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let mut avatar = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 2, 128, 2, 128, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xFF, 0xDA, 0, 2];
     avatar.resize(swarm_core::profile::MAX_AVATAR_BYTES - 2, 0x55);
     avatar.extend_from_slice(&[0xFF, 0xD9]);
     tim.handle.set_profile("at the beach", &avatar).unwrap();
     let desk = start("desk-invite").await;
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -587,11 +589,11 @@ async fn a_group_is_on_every_device_and_leaving_it_on_one_leaves_it_on_all() {
 async fn a_picture_kept_on_one_device_comes_to_another_with_the_contact_offline() {
     use swarm_core::node::joining;
     let tim = start("tim-offline").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     tim.handle.set_profile("at the beach", &[]).unwrap();
     let desk = start("desk-offline").await;
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -668,10 +670,10 @@ async fn rung(node: &TestNode, rings: &mut tokio::sync::mpsc::UnboundedReceiver<
 async fn a_call_goes_through_another_device_that_reaches_a_peer() {
     use swarm_core::call::{self, CallLink};
     let tim = start("tim21").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk21").await;
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -723,11 +725,11 @@ async fn a_call_through_another_device_moves_onto_a_direct_connection() {
     use swarm_core::call::{self, CallLink};
     use swarm_core::node::InUse;
     let tim = start("tim42").await;
-    let tim_at = format!("[::1]:{}", tim.handle.local_addr().unwrap().port());
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    let tim_at = support::at(tim.handle.local_addr().unwrap().port());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk42").await;
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -801,10 +803,10 @@ async fn a_conference_goes_through_another_device_that_reaches_a_peer() {
     use swarm_core::call::{self, CallCommand, CallLink, CallSignal};
     use swarm_core::conference::Roster;
     let tim = start("tim23").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk23").await;
     let (tim_key, paul_key) = (tim.identity.public_key_bytes(), desk.identity.public_key_bytes());
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -918,11 +920,11 @@ async fn a_link_asked_for_in_a_conference_reaches_only_the_device_in_it() {
     use swarm_core::conference::Roster;
     let carol = start("carol24").await;
     let tim = start("tim24").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk24").await;
     let paul_key = desk.identity.public_key_bytes();
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -996,10 +998,10 @@ async fn a_link_asked_for_in_a_conference_reaches_only_the_device_in_it() {
 async fn a_file_goes_through_another_device_that_reaches_a_peer() {
     use swarm_core::transfer::{Direction, State};
     let tim = start("tim22").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk22").await;
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -1068,9 +1070,9 @@ async fn two_devices_added_from_a_third_find_each_other() {
     desk.handle.shutdown().await;
 
     let tim = start("tim9").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&server.paths.peers(), &nowhere).unwrap();
     server.handle.add_peer_live(nowhere);
     add(&tim, server, "owen");
@@ -1111,7 +1113,7 @@ async fn a_device_away_never_holds_up_linking_the_rest() {
     phone.handle.shutdown().await;
     let (identity, paths) = (desk.identity.clone(), desk.paths.clone());
     desk.handle.shutdown().await;
-    let nowhere: Vec<String> = (0..20).map(|i| format!("[::1]:{}", 9 + i)).collect();
+    let nowhere: Vec<String> = (0..20).map(|i| support::at(9 + i)).collect();
     swarm_core::addressbook::see(&paths.addresses(), &phone_device.public_key_bytes(), &nowhere).unwrap();
     let desk = start_as("desk13", identity, paths).await;
     let server_key = server_device.public_key_bytes();
@@ -1220,7 +1222,7 @@ async fn a_contact_request_to_one_device_is_on_every_one() {
     wait_for("the desktop to hear tim ask", || asking(&desk)).await;
     wait_for("the phone to have tim's request", || asking(&phone)).await;
     let on_phone = requests::pending(&phone.paths.requests()).unwrap().into_iter().find(|r| r.public_key == tim_key).unwrap();
-    assert_eq!(on_phone.address, format!("[::1]:{}", tim.handle.local_addr().unwrap().port()));
+    assert_eq!(on_phone.address, support::at(tim.handle.local_addr().unwrap().port()));
     assert_eq!(swarm_core::displayname::cached_one(&phone.paths.displaynames(), &tim_key).unwrap().map(|n| n.name).as_deref(), Some("Tim"));
     requests::remove(&phone.paths.requests(), &tim_key).unwrap();
     wait_for("the desktop to have it dismissed", || !asking(&desk)).await;
@@ -1268,7 +1270,7 @@ async fn a_contact_deleted_on_one_device_leaves_nothing_on_any() {
     peers::remove(&phone.paths.peers(), "tim").unwrap();
     phone.handle.forget_contact("tim", tim_key, false);
     let tim_port = tim.handle.local_addr().unwrap().port();
-    tim.handle.set_my_addresses(vec![format!("[::1]:{tim_port}"), "[::1]:7".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::at(tim_port), support::at(7)], Vec::new());
     for _ in 0..150 {
         if !has_tim(&desk) && chat(&desk) == 0 {
             break;
@@ -1489,10 +1491,10 @@ async fn voices_passed_on_through_another_device_share_its_room() {
     use std::sync::atomic::Ordering;
     use swarm_core::call::{self, CallLink};
     let tim = start("tim25").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk25").await;
     let tim_key = tim.identity.public_key_bytes();
-    let covered = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: Some(48_000), cover_required: false };
+    let covered = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: Some(48_000), cover_required: false };
     peers::add(&desk.paths.peers(), &covered).unwrap();
     desk.handle.add_peer_live(covered);
     add(&tim, &desk, "owen");
@@ -1595,11 +1597,11 @@ async fn leaving_removing_and_losing_someone_through_another_device() {
     use swarm_core::call::{CallCommand, CallSignal};
     use swarm_core::conference::Roster;
     let tim = start("tim26").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let rupert = start("stefan26").await;
     let desk = start("desk26").await;
     let (tim_key, stefan_key, paul_key) = (tim.identity.public_key_bytes(), rupert.identity.public_key_bytes(), desk.identity.public_key_bytes());
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -1735,10 +1737,10 @@ async fn video_goes_through_another_device_that_reaches_a_peer() {
     use swarm_core::video::Picture;
     use tokio::sync::{mpsc, watch};
     let tim = start("tim28").await;
-    tim.handle.set_my_addresses(vec!["[::1]:9".to_string()], Vec::new());
+    tim.handle.set_my_addresses(vec![support::nowhere().to_string()], Vec::new());
     let desk = start("desk28").await;
     let tim_key = tim.identity.public_key_bytes();
-    let nowhere = Peer { name: "tim".to_string(), address: "[::1]:9".to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
+    let nowhere = Peer { name: "tim".to_string(), address: support::nowhere().to_string(), public_key: tim_key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &nowhere).unwrap();
     desk.handle.add_peer_live(nowhere);
     add(&tim, &desk, "owen");
@@ -1921,7 +1923,7 @@ async fn the_manual_address_is_the_same_on_every_device() {
     add(&tim, &desk, "owen");
     wait_for("tim to reach owen", || desk.handle.peer_status("tim").is_some_and(|s| s.online)).await;
     wait_for("tim to have seen the desktop", || !desk.handle.seen_by(&tim_key).is_empty()).await;
-    assert_eq!(desk.handle.seen_by(&tim_key), ["::1".parse::<std::net::IpAddr>().unwrap()]);
+    assert_eq!(desk.handle.seen_by(&tim_key), [support::local_ip()]);
     assert!(desk.handle.seen_by(&[9; 32]).is_empty(), "nobody else's");
 }
 
@@ -2005,7 +2007,7 @@ async fn names_are_shared_between_a_users_devices_as_labels() {
     wait_for("the devices to link", || desk.handle.devices().devices.iter().all(|d| d.online) && desk.handle.devices().devices.len() == 2).await;
 
     let (one, two) = ([1u8; 32], [2u8; 32]);
-    let bob = |key: [u8; 32]| Peer { name: "bob".to_string(), address: "[::1]:9".to_string(), public_key: key, cover_bits_per_second: None, cover_required: false };
+    let bob = |key: [u8; 32]| Peer { name: "bob".to_string(), address: support::nowhere().to_string(), public_key: key, cover_bits_per_second: None, cover_required: false };
     for key in [one, two] {
         peers::add(&desk.paths.peers(), &bob(key)).unwrap();
         desk.handle.add_peer_live(bob(key));
@@ -2014,7 +2016,7 @@ async fn names_are_shared_between_a_users_devices_as_labels() {
     wait_for("the phone to have both, as bob", || name_of(&phone, one).as_deref() == Some("bob") && name_of(&phone, two).as_deref() == Some("bob")).await;
 
     let handle = peers::handle_of(&two);
-    peers::update(&desk.paths.peers(), &handle, "robert", "[::1]:9".to_string(), two).unwrap();
+    peers::update(&desk.paths.peers(), &handle, "robert", support::nowhere().to_string(), two).unwrap();
     desk.handle.update_peer_live(&handle, Peer { name: "robert".to_string(), ..bob(two) });
     wait_for("the rename to reach the phone", || name_of(&phone, two).as_deref() == Some("robert")).await;
     assert_eq!(name_of(&phone, one).as_deref(), Some("bob"));
@@ -2041,7 +2043,7 @@ async fn a_rename_on_one_device_isnt_undone_by_another_following_their_name() {
 
     let bob_id = Identity::generate();
     let key = bob_id.public_key_bytes();
-    let bob = |name: &str| Peer { name: name.to_string(), address: "[::1]:9".to_string(), public_key: key, cover_bits_per_second: None, cover_required: false };
+    let bob = |name: &str| Peer { name: name.to_string(), address: support::nowhere().to_string(), public_key: key, cover_bits_per_second: None, cover_required: false };
     peers::add(&desk.paths.peers(), &bob("bob")).unwrap();
     desk.handle.add_peer_live(bob("bob"));
     let name_of = |node: &TestNode| peers::load(&node.paths.peers()).unwrap_or_default().into_iter().find(|p| p.public_key == key).map(|p| p.name);
@@ -2055,7 +2057,7 @@ async fn a_rename_on_one_device_isnt_undone_by_another_following_their_name() {
     wait_for("both to call him Bobby", || name_of(&phone).as_deref() == Some("Bobby") && name_of(&desk).as_deref() == Some("Bobby")).await;
 
     let handle = peers::handle_of(&key);
-    peers::update(&desk.paths.peers(), &handle, "robert", "[::1]:9".to_string(), key).unwrap();
+    peers::update(&desk.paths.peers(), &handle, "robert", support::nowhere().to_string(), key).unwrap();
     desk.handle.update_peer_live(&handle, bob("robert"));
     wait_for("the rename to reach the phone", || name_of(&phone).as_deref() == Some("robert")).await;
     tokio::time::sleep(Duration::from_secs(8)).await;
@@ -2063,7 +2065,7 @@ async fn a_rename_on_one_device_isnt_undone_by_another_following_their_name() {
     assert_eq!(name_of(&desk).as_deref(), Some("robert"), "nor on the desktop");
     assert!(!swarm_core::settings::named_after_them(&phone.paths.settings(), &key), "named by hand now");
 
-    peers::update(&desk.paths.peers(), &handle, "Bobby", "[::1]:9".to_string(), key).unwrap();
+    peers::update(&desk.paths.peers(), &handle, "Bobby", support::nowhere().to_string(), key).unwrap();
     desk.handle.update_peer_live(&handle, bob("Bobby"));
     wait_for("the phone to call him Bobby, and follow it", || name_of(&phone).as_deref() == Some("Bobby") && swarm_core::settings::named_after_them(&phone.paths.settings(), &key)).await;
 }

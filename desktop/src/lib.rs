@@ -1651,14 +1651,14 @@ mod tests {
         redraw();
         assert!(labelled(&ui, "That isn't a swarm: code. A code starts swarm: and is one line.").is_some());
         code.set_accessible_value("");
-        let line = swarm_app::contact::line(&[9; 32], &[], &["203.0.113.7".parse().unwrap()], "Mike O'Connor");
+        let line = swarm_app::contact::line(&[9; 32], &[], &["8.8.4.4".parse().unwrap()], "Mike O'Connor");
         code.set_accessible_value(&line);
         redraw();
         let key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
-        assert_eq!(ui.get_form_filled(), format!("Mike O'Connor|203.0.113.7|{key}"));
+        assert_eq!(ui.get_form_filled(), format!("Mike O'Connor|8.8.4.4|{key}"));
         assert!(labelled(&ui, "Filled in from it: check, then Save.").is_some());
         click(ui.window(), middle(&labelled(&ui, "Save").expect("Save")));
-        assert_eq!(*added.borrow(), ["Mike O'Connor", "203.0.113.7", &key]);
+        assert_eq!(*added.borrow(), ["Mike O'Connor", "8.8.4.4", &key]);
 
         let bob = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         app.set_pd(crate::PeerDetails { shown: true, name: "Bobby".into(), address: "198.51.100.1".into(), key: bob.as_str().into(), ..app.get_pd() });
@@ -1705,13 +1705,13 @@ mod tests {
         click(ui.window(), middle(&labelled(&ui, "Add a contact").expect("Add a contact")));
         draw();
         assert!(labelled(&ui, "Their code (paste a swarm: code)").is_some());
-        let line = swarm_app::contact::line(&[4; 32], &[], &["203.0.113.7".parse().unwrap()], "Zoë Ångström");
+        let line = swarm_app::contact::line(&[4; 32], &[], &["8.8.4.4".parse().unwrap()], "Zoë Ångström");
         ui.invoke_paste_code(line.into());
         draw();
         let key = base64::engine::general_purpose::STANDARD.encode([4u8; 32]);
-        assert_eq!(ui.get_form_filled(), format!("Zoë Ångström|203.0.113.7|{key}"));
+        assert_eq!(ui.get_form_filled(), format!("Zoë Ångström|8.8.4.4|{key}"));
         click(ui.window(), middle(&labelled(&ui, "Save").expect("Save")));
-        assert_eq!(*added.borrow(), ["Zoë Ångström", "203.0.113.7", &key]);
+        assert_eq!(*added.borrow(), ["Zoë Ångström", "8.8.4.4", &key]);
     }
 
     /// Whether something with this label (a button's text, say) is on the window.
@@ -1985,7 +1985,7 @@ mod tests {
         let app = ui.global::<App>();
         app.set_view(Pane::Peers);
         app.set_pd(crate::PeerDetails { me: true, ..app.get_pd() });
-        let line = swarm_app::contact::line(&[7; 32], &[], &["203.0.113.7".parse().unwrap()], "Ann");
+        let line = swarm_app::contact::line(&[7; 32], &[], &["8.8.4.4".parse().unwrap()], "Ann");
         app.set_my_qr(snapshot::qr_image(&line));
         app.set_me(crate::YouShown { contact: line.as_str().into(), ..app.get_me() });
         redraw();
@@ -2003,7 +2003,7 @@ mod tests {
         let app = ui.global::<App>();
         app.set_view(Pane::Peers);
         app.set_pd(crate::PeerDetails { me: true, ..app.get_pd() });
-        let line = swarm_app::contact::line(&[7; 32], &[], &["203.0.113.7".parse().unwrap()], "Ann");
+        let line = swarm_app::contact::line(&[7; 32], &[], &["8.8.4.4".parse().unwrap()], "Ann");
         app.set_my_qr(snapshot::qr_image(&line));
         app.set_me(crate::YouShown { contact: line.as_str().into(), ..app.get_me() });
         ui.window().set_size(slint::LogicalSize::new(1400.0, 700.0));
@@ -2033,7 +2033,7 @@ mod tests {
         let app = ui.global::<App>();
         app.set_view(Pane::Peers);
         app.set_pd(crate::PeerDetails { shown: true, ..app.get_pd() });
-        let line = swarm_app::contact::line(&[9; 32], &[], &["203.0.113.8".parse().unwrap()], "Bob");
+        let line = swarm_app::contact::line(&[9; 32], &[], &["8.8.4.4".parse().unwrap()], "Bob");
         app.set_pd_qr(snapshot::qr_image(&line));
         app.set_pd(crate::PeerDetails { contact: line.as_str().into(), ..app.get_pd() });
         redraw();

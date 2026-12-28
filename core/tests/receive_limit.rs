@@ -2,6 +2,8 @@
 //! wants sent to it. Set mid-connection, a contact is told at once, and
 //! the cover it sends there comes down under it.
 
+mod support;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use swarm_core::identity::Identity;
@@ -34,14 +36,14 @@ async fn start(label: &str) -> TestNode {
     });
     let config = NodeConfig { paths: paths.clone(), port: 0, cover_bits_per_second: None, log: logger };
     let (handle, _calls) = node::start(identity.clone(), config).await.unwrap();
-    handle.set_my_addresses(vec![format!("[::1]:{}", handle.local_addr().unwrap().port())], Vec::new());
+    handle.set_my_addresses(vec![support::at(handle.local_addr().unwrap().port())], Vec::new());
     TestNode { handle, identity, paths, log }
 }
 
 fn add(from: &TestNode, to: &TestNode, name: &str, cover: Option<u64>) {
     let peer = Peer {
         name: name.to_string(),
-        address: format!("[::1]:{}", to.handle.local_addr().unwrap().port()),
+        address: support::at(to.handle.local_addr().unwrap().port()),
         public_key: to.identity.public_key_bytes(),
         cover_bits_per_second: cover,
         cover_required: false,

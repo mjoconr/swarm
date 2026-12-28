@@ -681,7 +681,7 @@ fn addresses_of(ctx: &Ctx, device: &[u8; 32]) -> Vec<std::net::SocketAddr> {
 async fn dial_list(ctx: &Ctx, device: &[u8; 32], learned: Vec<std::net::SocketAddr>, typed: &str) -> Vec<std::net::SocketAddr> {
     let mut all = learned;
     if !typed.is_empty() {
-        for addr in crate::peers::resolve_address(typed).await.unwrap_or_default() {
+        for addr in crate::addressbook::only_candidates(crate::peers::resolve_address(typed).await.unwrap_or_default()) {
             if !all.contains(&addr) {
                 all.push(addr);
             }

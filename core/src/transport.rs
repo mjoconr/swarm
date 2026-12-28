@@ -333,9 +333,28 @@ pub async fn watch_socket(endpoint: Endpoint, log: crate::node::Logger) {
             recovery.request();
             log("the computer woke: opening the QUIC socket again".into());
         }
+        if recovery.send_stuck() {
+            recovery.request();
+            log(format!(
+                "QUIC socket send stayed in the kernel: opening it again ({})",
+                recovery.send_report()
+            ));
+        }
+        if recovery.would_block_stuck() {
+            recovery.request();
+            log(format!(
+                "QUIC socket kept returning WouldBlock: opening it again (no successful send for {} ms; {})",
+                recovery.silent_for_ms(),
+                recovery.send_report()
+            ));
+        }
         if recovery.tx_stuck() {
             recovery.request();
-            log("QUIC socket is receiving but not sending: opening it again".into());
+            log(format!(
+                "QUIC socket is receiving but not sending: opening it again (no successful send for {} ms; {})",
+                recovery.silent_for_ms(),
+                recovery.send_report()
+            ));
         }
         if !recovery.due() {
             continue;

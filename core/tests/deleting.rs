@@ -2,6 +2,8 @@
 //! every one of their devices, for good, and whatever else goes wrong,
 //! nobody else is.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 use swarm_core::identity::Identity;
@@ -27,7 +29,7 @@ async fn start_as(label: &str, identity: Arc<Identity>, paths: Paths) -> TestNod
     let log: node::Logger = if std::env::var_os("SWARM_TEST_LOG").is_some() { Arc::new(move |line| eprintln!("[{label}] {line}")) } else { Arc::new(|_| {}) };
     let config = NodeConfig { paths: paths.clone(), port: 0, cover_bits_per_second: None, log };
     let (handle, _calls) = node::start(identity.clone(), config).await.unwrap();
-    handle.set_my_addresses(vec![format!("[::1]:{}", handle.local_addr().unwrap().port())], Vec::new());
+    handle.set_my_addresses(vec![support::at(handle.local_addr().unwrap().port())], Vec::new());
     TestNode { handle, identity, paths, _calls }
 }
 
@@ -62,7 +64,7 @@ async fn restart(label: &str, node: TestNode) -> TestNode {
 }
 
 fn someone(name: &str, key: [u8; 32]) -> Peer {
-    Peer { name: name.to_string(), address: "[::1]:9".to_string(), public_key: key, cover_bits_per_second: None, cover_required: false }
+    Peer { name: name.to_string(), address: support::nowhere().to_string(), public_key: key, cover_bits_per_second: None, cover_required: false }
 }
 
 fn add(node: &TestNode, peer: &Peer) {
@@ -224,7 +226,7 @@ async fn added_again_after_a_deletion_elsewhere_stays_added() {
     wait_for("the desktop's deletion to be in its book", || gone_at(&desk.paths).is_some()).await;
     let later = gone_at(&desk.paths).unwrap() + 10;
     let book = swarm_core::store::read(phone_paths.dir().join("peersbook")).unwrap();
-    let book: String = book.lines().map(|l| if l.starts_with(&text) { format!("{text}\t{later}\tyes\ttim\t[::1]:9\n") } else { format!("{l}\n") }).collect();
+    let book: String = book.lines().map(|l| if l.starts_with(&text) { format!("{text}\t{later}\tyes\ttim\t{}\n", support::nowhere()) } else { format!("{l}\n") }).collect();
     swarm_core::store::write_atomic(&phone_paths.dir().join("peersbook"), book).unwrap();
 
     let phone = start_as("again-phone", phone_identity, phone_paths).await;
@@ -312,14 +314,14 @@ async fn a_new_key_replaces_only_that_contact_and_a_rename_deletes_nobody() {
     let sam = shared_contact(&desk, &phone, "sam").await;
     a_few_looks().await;
 
-    peers::update(&desk.paths.peers(), "sam", "samuel", "[::1]:9".to_string(), sam).unwrap();
+    peers::update(&desk.paths.peers(), "sam", "samuel", support::nowhere().to_string(), sam).unwrap();
     desk.handle.update_peer_live("sam", peers::load(&desk.paths.peers()).unwrap().into_iter().find(|p| p.public_key == sam).unwrap());
     assert_eq!(name_of(&desk, &sam).as_deref(), Some("samuel"));
     a_few_looks().await;
     assert!(has(&desk, &sam) && has(&phone, &sam) && has(&desk, &tim) && has(&phone, &tim), "a rename deleted someone");
 
     let new = Identity::generate().public_key_bytes();
-    peers::update(&desk.paths.peers(), "tim", "tim", "[::1]:9".to_string(), new).unwrap();
+    peers::update(&desk.paths.peers(), "tim", "tim", support::nowhere().to_string(), new).unwrap();
     desk.handle.update_peer_live("tim", peers::load(&desk.paths.peers()).unwrap().into_iter().find(|p| p.public_key == new).unwrap());
     wait_for("the phone to swap the key", || has(&phone, &new) && !has(&phone, &tim)).await;
     a_few_looks().await;

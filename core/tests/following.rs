@@ -1,6 +1,8 @@
 //! Following someone's public posts without being their peer: whole
 //! nodes, one following the other.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 use swarm_core::identity::Identity;
@@ -19,7 +21,7 @@ impl TestNode {
     }
 
     fn address(&self) -> String {
-        format!("[::1]:{}", self.handle.local_addr().unwrap().port())
+        support::at(self.handle.local_addr().unwrap().port())
     }
 }
 
