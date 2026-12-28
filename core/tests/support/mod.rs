@@ -23,12 +23,14 @@ pub fn at(port: u16) -> String {
 }
 
 /// A candidate address nothing listens on.
+#[allow(dead_code)]
 pub fn nowhere() -> String {
     at(9)
 }
 
 /// A candidate address on another machine, so a call treats the change
 /// as a move off the address the connection is on.
+#[allow(dead_code)]
 pub fn elsewhere() -> String {
     "1.1.1.1:9".to_string()
 }
