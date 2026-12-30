@@ -52,9 +52,15 @@ minisign-verify = "0.2"
 # The passphrase, remembered on this computer: the login keychain, the
 # Windows credential store, or the Secret Service. Not the kernel
 # keyring, which doesn't follow a login.
-# async-secret-service talks to the Secret Service through zbus. The
-# sync feature links libdbus, which the release build doesn't install.
-keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust"] }
+# keyring 4's v1 wrapper talks to the Secret Service through zbus.
+# iPhone is not in that wrapper, so it uses the Keychain store below.
+keyring = { version = "4", default-features = false, features = ["v1"] }
+
+# iPhone Keychain: keyring 4's v1 wrapper stops at Mac, Windows and
+# desktop Linux, so the phone talks to the protected store itself.
+[target.'cfg(target_os = "ios")'.dependencies]
+keyring-core = "1"
+apple-native-keyring-store = { version = "1", default-features = false, features = ["protected"] }
 
 # Android: to ask how many channels the microphone really opened with
 # and to open it as a call's (the same version cpal uses; API 28 is the
@@ -72,7 +78,7 @@ x11rb = { version = "0.13.2", features = ["randr", "xfixes", "xtest", "xinput"] 
 # The screen on Wayland: the desktop's portal over D-Bus (the version the
 # window already uses), and PipeWire's library, loaded when sharing
 # starts rather than linked (see `screen_wayland.rs`).
-zbus = "5.19"
+zbus = "5.19.2"
 serde = "1"
 futures-lite = "2.6"
 libloading = "0.8"
