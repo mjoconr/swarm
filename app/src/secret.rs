@@ -78,12 +78,38 @@ pub fn legacy_account_name(dir: &Path) -> String {
 
 /// A Keychain read: missing is `Ok(None)`, anything else is an error
 /// rather than "not remembered".
-pub fn password_from_read(result: Result<String, keyring::Error>) -> Result<Option<String>, String> {
+pub fn password_from_read(result: Result<String, KeyringError>) -> Result<Option<String>, String> {
     match result {
         Ok(passphrase) => Ok(Some(passphrase)),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(KeyringError::NoEntry) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+#[cfg(not(target_os = "ios"))]
+use keyring::{Entry as KeyringEntry, Error as KeyringError};
+
+#[cfg(target_os = "ios")]
+use keyring_core::{Entry as KeyringEntry, Error as KeyringError};
+
+/// Open the platform store, then an entry in it. iPhone has to pick
+/// the Keychain store first: keyring 4's v1 wrapper does not.
+fn open_entry(account: &str) -> Result<KeyringEntry, String> {
+    #[cfg(target_os = "ios")]
+    ensure_ios_store()?;
+    KeyringEntry::new(SERVICE, account).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "ios")]
+fn ensure_ios_store() -> Result<(), String> {
+    use std::sync::OnceLock;
+    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let store = apple_native_keyring_store::protected::Store::new().map_err(|e| e.to_string())?;
+        keyring_core::set_default_store(store);
+        Ok(())
+    })
+    .clone()
 }
 
 /// The operating system's store, for this data folder (two folders
@@ -109,14 +135,14 @@ impl OsStore {
     }
 
     fn read_account(account: &str) -> Result<Option<String>, String> {
-        let entry = keyring::Entry::new(SERVICE, account).map_err(|e| e.to_string())?;
+        let entry = open_entry(account)?;
         password_from_read(entry.get_password())
     }
 
     fn delete_account(account: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(SERVICE, account).map_err(|e| e.to_string())?;
+        let entry = open_entry(account)?;
         match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
     }
@@ -140,7 +166,7 @@ impl Store for OsStore {
     }
 
     fn save(&self, passphrase: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(SERVICE, &self.account).map_err(|e| e.to_string())?;
+        let entry = open_entry(&self.account)?;
         entry.set_password(passphrase).map_err(|e| e.to_string())?;
         set_remembered(true);
         Ok(())
@@ -301,10 +327,10 @@ mod tests {
     #[test]
     fn a_missing_keychain_item_is_not_remembered_and_other_errors_are_errors() {
         assert_eq!(password_from_read(Ok("secret".into())).unwrap().as_deref(), Some("secret"));
-        assert_eq!(password_from_read(Err(keyring::Error::NoEntry)).unwrap(), None);
-        let err = password_from_read(Err(keyring::Error::Invalid("account".into(), "empty".into()))).unwrap_err();
+        assert_eq!(password_from_read(Err(KeyringError::NoEntry)).unwrap(), None);
+        let err = password_from_read(Err(KeyringError::Invalid("account".into(), "empty".into()))).unwrap_err();
         assert!(!err.is_empty(), "a Keychain error is reported");
-        assert_eq!(password_from_read(Err(keyring::Error::NoEntry)).unwrap(), None);
+        assert_eq!(password_from_read(Err(KeyringError::NoEntry)).unwrap(), None);
     }
 
     #[test]
